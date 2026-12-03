@@ -1,0 +1,1799 @@
+"""Takes queued tickets and walks each one through its pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+
+from ..adapters import RunSpec
+from ..adapters.base import MODE_AUTHOR, MODE_READONLY
+from . import context, deliveries, events as E, gitops, models as M
+from .events import Ev, redact, shorten
+from .exploracion import SHADOW_ROLE
+from .fleet import QUOTA
+from .hub import Hub, LaunchRefused
+from .labs import labs_signing
+from .mailbox import MailboxError, atomic_write_text
+from .quota import QUOTA_WORDS
+from .models import AgentReq, ReviewReq, RunRecord, Ticket
+from .review import (
+    VERDICT_SCHEMA,
+    authorship,
+    commit_text,
+    lab_rule_violation,
+    out_of_scope,
+    render_verdict,
+    blocking_by_round,
+    finding_items,
+    stalled,
+    next_number,
+    verify_findings,
+    _glob,
+)
+from .kit import kit_for
+from .runner import Outcome
+
+#: what an agent that writes may run without asking, on top of the project's own list
+AUTHOR_GIT_TOOLS = [
+    f"{shell}(git {verb}*)"
+    for shell in ("Bash", "PowerShell")
+    for verb in ("status", "diff", "log", "show", "add", "commit", "restore", "mv", "rm")
+]
+
+
+
+#: how long, after the real reviewer finished, the ticket waits for its shadow
+SHADOW_GRACE_S = 600
+
+
+class ShadowSkipped(Exception):
+    """A shadow reviewer could not give its verdict: the ticket goes on as if it had never been there."""
+
+
+class TicketStopped(Exception):
+    """The ticket was cancelled, paused or could not continue; the state is already saved."""
+
+
+def claim_tickets(state_dir: Path, ids: list[str]) -> Path:
+    """`orq run` says which tickets it is working, so that an interface opened meanwhile on the same
+    project neither marks them interrupted nor launches them a second time."""
+    path = state_dir / "claims" / f"{os.getpid()}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"pid": os.getpid(), "ids": list(ids)}), encoding="utf-8")
+    return path
+
+
+def claimed_elsewhere(state_dir: Path) -> set[str]:
+    """Tickets another live orq process is working; claims of dead processes are cleared."""
+    from .lock import pid_alive
+
+    out: set[str] = set()
+    folder = state_dir / "claims"
+    if not folder.is_dir():
+        return out
+    for path in folder.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(data.get("pid", 0))
+        except (OSError, ValueError):
+            continue
+        if pid == os.getpid():
+            continue
+        if pid and pid_alive(pid):
+            out.update(data.get("ids", []))
+        else:
+            path.unlink(missing_ok=True)
+    return out
+
+
+def _kill_tree(pid: int) -> None:
+    """End a process and everything it started. Killing only a shell leaves its build running, holding
+    the folder it works in."""
+    import psutil
+
+    try:
+        children = psutil.Process(pid).children(recursive=True)
+    except (psutil.Error, OSError):
+        return
+    for child in children:
+        try:
+            child.kill()
+        except (psutil.Error, OSError):
+            continue
+
+
+def _notes_file(state_dir: Path, ticket_id: str) -> Path:
+    return state_dir / "notes" / f"{ticket_id}.jsonl"
+
+
+def leave_note(state_dir: Path, ticket_id: str, text: str, by: str = "humano") -> None:
+    """A note for a ticket's author, from a person or another session; it may be working right now.
+    Notes go to their own file, appended, so that they never race with the scheduler's saves of the ticket."""
+    path = _notes_file(state_dir, ticket_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": time.time(), "by": by, "text": text}, ensure_ascii=False) + "\n")
+
+
+def take_notes(state_dir: Path, ticket_id: str) -> list[dict]:
+    """The pending notes, once: they are moved aside so that each reaches the author a single time."""
+    path = _notes_file(state_dir, ticket_id)
+    if not path.is_file():
+        return []
+    taken = path.with_name(f"{ticket_id}-{int(time.time() * 1000)}.entregadas.jsonl")
+    try:
+        path.replace(taken)
+    except OSError:
+        return []
+    out = []
+    for line in taken.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def notes_message(notes: list[dict]) -> str:
+    body = "\n\n".join(f"De {n.get('by', 'humano')}:\n{n.get('text', '').strip()}" for n in notes)
+    return ("Mientras trabajabas llegaron estas notas de quien lleva el proyecto. Tenlas en cuenta: si cambian lo "
+            "que hiciste, corrígelo y confirma en tu rama; después entrega otra vez, con tu informe completo.\n\n" + body)
+
+
+class Scheduler:
+    def __init__(self, hub: Hub) -> None:
+        self.hub = hub
+        self.active: dict[str, asyncio.Task] = {}
+        self._told: dict[str, str] = {}
+        #: why a ticket that could start does not, for whoever shows it (a lock someone holds): by ticket id
+        self.waiting: dict[str, str] = {}
+        #: ticket id -> the whole output of its last gate run, for the reviewer's evidence (core/evidencia.py)
+        self._gate_text: dict[str, str] = {}
+        #: tests replace the ComfyUI server and the asset job through these hooks
+        self.comfy_starter = None
+        self.comfy_stopper = None
+        self.asset_argv = None
+        #: reviews of assets running while the next asset generates
+        self.background: set[asyncio.Task] = set()
+        from .resume import QuotaWatch
+        #: tells the person when quota stops the work and when it goes on; resumes the Maestro's turn
+        self.watch = QuotaWatch(hub, self._first_agent)
+
+    # -- loop ------------------------------------------------------------
+
+    def reconcile(self) -> list[str]:
+        """Tickets left mid-flight by a previous session become INTERRUPTED."""
+        changed = []
+        elsewhere = claimed_elsewhere(self.hub.state_dir)
+        for ticket in self.hub.mailbox.list():
+            if ticket.state == M.MERGING and ticket.id not in self.active and ticket.id not in elsewhere:
+                # An integration that was cut is not for an author to resume: the ticket waits for the person
+                # again, and says whether the project's branch had already moved.
+                done = f"ya estaba integrado como {ticket.merged_commit[:7]}" if ticket.merged_commit else \
+                    "la rama del proyecto no cambió"
+                try:
+                    self.hub.mailbox.transition(ticket.id, M.AWAITING_HUMAN,
+                                                f"la integración se cortó al cerrarse orq; {done}. Repítela con orq ticket integrate")
+                except MailboxError:
+                    pass
+                continue
+            if ticket.state in M.ACTIVE_STATES and ticket.id not in self.active and ticket.id not in elsewhere:
+                try:
+                    self.hub.mailbox.transition(ticket.id, M.INTERRUPTED, "orq se cerró con el ticket en marcha")
+                    changed.append(ticket.id)
+                except MailboxError:
+                    continue
+        return changed
+
+    def resume_assets(self, interrupted: list[str]) -> list[str]:
+        """Pick up asset tickets a closed session left half done, for unattended work: one cut during its
+        review gets its review again on what was already generated; one cut while generating goes back to
+        the queue (generating again is cheap and gives the same result)."""
+        resumed = []
+        for ticket_id in interrupted:
+            ticket = self.hub.mailbox.get(ticket_id)
+            if ticket.kind != "asset" or ticket.asset is None:
+                continue
+            before = ticket.history[-2].state if len(ticket.history) > 1 else None
+            out = self._deliveries() / ticket.id
+            if ticket.round:
+                out = out / f"intento-{ticket.round + 1}"
+            result_file = out / "resultado.json"
+            result = None
+            if before == M.REVIEW and result_file.is_file():
+                try:
+                    result = json.loads(result_file.read_text(encoding="utf-8"))
+                except ValueError:
+                    result = None
+            if result and result.get("ok"):
+                self._move(ticket.id, M.REVIEW, "se retoma la revisión interrumpida")
+                task = asyncio.create_task(self._guarded(ticket.id, self._finish_asset_review(ticket.id, ticket.asset, out, result)))
+                self.background.add(task)
+                task.add_done_callback(self.background.discard)
+            else:
+                self._move(ticket.id, M.QUEUED, "se genera otra vez tras la interrupción")
+            resumed.append(ticket.id)
+        return resumed
+
+    def tick(self) -> None:
+        """Start whatever can start. Cheap enough to call every second or two."""
+        try:
+            self.hub.refresh_profile()
+        except Exception as exc:        # a profile being edited by hand must never stop the queue
+            self.hub.note(f"No se pudo releer el perfil: {exc}")
+        self._tick()
+        try:
+            self.watch.tick()
+        except Exception as exc:        # a notice must never stop the queue
+            self.hub.note(f"Error al vigilar la cuota: {exc}")
+        try:
+            self._health()
+        except Exception:
+            pass                        # watching must never stop the queue
+        try:
+            self._tell_maestro()
+            self._compact_in_a_pause()
+            self._learn()
+        except Exception:
+            pass
+
+    def _learn(self) -> None:
+        """Every five closed tickets, orq rsi looks again (core/rsi.py): new proposals reach the person and the
+        Maestro; nothing is applied by itself."""
+        from . import retro, rsi
+
+        now = time.time()
+        if now - getattr(self, "_learn_checked", 0.0) < 600:
+            return
+        self._learn_checked = now
+        closed = len(retro.cards(self.hub.state_dir))
+        mark = self.hub.state_dir / "rsi-visto.json"
+        try:
+            seen = int(json.loads(mark.read_text(encoding="utf-8")).get("cards") or 0)
+        except (OSError, ValueError, AttributeError):
+            seen = 0
+        if closed < seen + 5:
+            return
+        atomic_write_text(mark, json.dumps({"cards": closed, "ts": now}))
+        fresh, _ = rsi.analyse(self.hub.profile)
+        if not fresh:
+            return
+        rsi.propose(self.hub.profile, fresh)
+        text = (f"orq rsi tiene {len(fresh)} propuesta(s) nueva(s) a partir de los últimos tickets: "
+                + "; ".join(p.title for p in fresh[:4]) + ". Míralas con `orq rsi`.")
+        self.hub.note(text)
+        maestro = getattr(self.hub, "maestro_session", None)
+        if maestro is not None and getattr(maestro, "run", None) is not None:
+            try:
+                asyncio.get_running_loop().create_task(maestro.send(f"[aviso de orq] {text}", internal="aviso"))
+            except RuntimeError:
+                pass
+
+    def _compact_in_a_pause(self) -> None:
+        """``[maestro] compact_at``: a Maestro past that share of its window, with nothing running and waiting for
+        a message for a while, goes on in a clean session with a summary (the same as /compactar)."""
+        share = self.hub.profile.maestro_compact_at
+        maestro = getattr(self.hub, "maestro_session", None)
+        if not share or maestro is None or getattr(maestro, "run", None) is None or maestro.busy or self.active:
+            return
+        now = time.time()
+        if now - getattr(self, "_compact_checked", 0.0) < 60:
+            return
+        self._compact_checked = now
+        view = self.hub.fleet.agents.get("maestro")
+        if view is None or view.state != "LISTO" or now - (view.state_since or now) < 120:
+            return
+        tokens, window = maestro.context()
+        if not tokens or not window or tokens / window < share:
+            return
+        self.hub.note(f"El Maestro lee {tokens // 1000}k tokens en cada llamada ({tokens / window:.0%} de su ventana) y no "
+                      f"hay nada en marcha: sigue en una sesión limpia con un resumen ([maestro] compact_at = {share:g}).")
+        try:
+            asyncio.get_running_loop().create_task(maestro.compact())
+        except RuntimeError:
+            pass
+
+    def _tell_maestro(self) -> None:
+        """Messages from other sessions, and what the Maestro used to poll for, in one message (core/eventos.py)."""
+        from . import eventos
+
+        now = time.time()
+        if now - getattr(self, "_events_at", 0.0) < 10:
+            return
+        self._events_at = now
+        if not hasattr(self, "_eventos"):
+            self._eventos = eventos.Watcher(self.hub.profile.name)
+        maestro = getattr(self.hub, "maestro_session", None)
+        letters = eventos.take(self.hub.state_dir) if maestro is not None else []
+        events = self._eventos.events(self.hub.state_dir, now)
+        if maestro is None or not (letters or (events and getattr(maestro, "run", None) is not None)):
+            if letters:
+                for letter in letters:      # nobody to read them yet: back to the inbox
+                    eventos.post(self.hub.state_dir, letter.get("text") or "", letter.get("from") or "?")
+            return
+        text = eventos.message(events if getattr(maestro, "run", None) is not None else [], letters)
+        for letter in letters:
+            self.hub.note(f"Mensaje de {letter.get('from')}: {shorten(letter.get('text') or '', 160)}")
+        try:
+            asyncio.get_running_loop().create_task(maestro.send(text, internal="aviso"))
+        except RuntimeError:
+            pass
+
+    def _health(self) -> None:
+        """orq watches itself (core/salud.py): each new problem, once, to the person and to the Maestro."""
+        from . import salud
+
+        if not hasattr(self, "_salud"):
+            self._salud = salud.Watch()
+        if not self._salud.due():
+            return
+        maestro = getattr(self.hub, "maestro_session", None)
+        for problem in self._salud.new(salud.session_checks(self.hub, maestro)):
+            self.hub.note(f"Salud de orq: {problem.text}")
+            if maestro is not None and getattr(maestro, "run", None) is not None and "maestro-busy" not in problem.key:
+                try:
+                    asyncio.get_running_loop().create_task(
+                        maestro.send(f"[aviso de orq] Salud: {problem.text}", internal="aviso"))
+                except RuntimeError:
+                    pass
+
+    def _tick(self) -> None:
+        from .resume import auto_resume
+        resume = auto_resume(self.hub)
+        elsewhere = claimed_elsewhere(self.hub.state_dir)
+        # integrations first, in the order they were asked for; the rest as they were created
+        tickets = sorted(self.hub.mailbox.list(),
+                         key=lambda t: (0, t.merge_requested_at or t.updated) if self.wants_integration(t) else (1, 0.0))
+        claimed: set[str] = set()       # locks an integration started in this same pass is about to take
+        for ticket in tickets:
+            if ticket.id in self.active or ticket.id in elsewhere:      # another orq (orq run) has it
+                continue
+            if ticket.state == M.PAUSED_QUOTA:
+                req = self._first_agent(ticket)
+                if resume and req and self.hub.quota.can_dispatch(req.engine, req.model, self.hub.profile.stop_for(req.engine))[0]:
+                    self._safe_transition(ticket.id, M.QUEUED, "la cuota vuelve a permitirlo")
+                continue
+            if ticket.state == M.WAITING_LOCK and ticket.kind == "asset":
+                if self._card_free_for_assets()[0]:
+                    self._safe_transition(ticket.id, M.QUEUED, "la tarjeta gráfica quedó libre")
+                continue
+            if self.wants_integration(ticket):
+                needed = set(self.locks_needed(ticket))
+                if not (needed & claimed) and self._locks_free(ticket):
+                    claimed |= needed
+                    self._told.pop(ticket.id, None)
+                    self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+                continue
+            if ticket.state != M.QUEUED:
+                continue
+            if ticket.locks and not self._locks_free(ticket):
+                continue
+            if ticket.kind == "asset":
+                waiting_for = self._asset_dependency(ticket)
+                if waiting_for:
+                    self._tell(ticket.id, f"{ticket.id} espera {waiting_for}")
+                    continue
+                free, why = self._card_free_for_assets()
+                if not free:
+                    self._tell(ticket.id, f"{ticket.id} espera la tarjeta gráfica: {why}. Sale solo cuando quede libre.")
+                    continue
+                if any(self._is_asset(t) for t in self.active):
+                    continue                    # one generation at a time: they share the card and the server
+                self._told.pop(ticket.id, None)
+                self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+                continue
+            req = self._first_agent(ticket)
+            if req is None:
+                self._safe_transition(ticket.id, M.FAILED, "el ticket no dice qué agente lo ejecuta")
+                continue
+            quota_ok, why = self.hub.quota.can_dispatch(req.engine, req.model, self.hub.profile.stop_for(req.engine))
+            if not quota_ok:
+                self._safe_transition(ticket.id, M.PAUSED_QUOTA, why)
+                continue
+            busy, cap, who = self.hub.load(req.engine, req.model)
+            starting = self._starting(req)
+            if busy + starting >= cap:
+                self._tell(ticket.id, f"{ticket.id} espera en cola: ya hay {busy + starting} agentes {who} "
+                                      f"en marcha (tope {cap})")
+                continue
+            free, why = self.hub.gpu_free(req.engine)
+            if not free:
+                self._tell(ticket.id, f"{ticket.id} espera la tarjeta gráfica: {why}. Sale solo cuando quede libre.")
+                continue
+            self._told.pop(ticket.id, None)
+            self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+
+    def _starting(self, wanted: AgentReq) -> int:
+        """Tickets already picked up, competing for the same slots, whose agent is not in the fleet yet."""
+        def group(req: AgentReq) -> str:
+            return "local" if req.engine == "ollama" else req.lab
+
+        count = 0
+        for ticket_id in self.active:
+            if not any(v.ticket_id == ticket_id for v in self.hub.fleet.agents.values()):
+                try:
+                    req = self._first_agent(self.hub.mailbox.get(ticket_id))
+                except Exception:
+                    continue
+                if req and group(req) == group(wanted):
+                    count += 1
+        return count
+
+    def _first_agent(self, ticket: Ticket) -> AgentReq | None:
+        if ticket.kind in ("audit_only", "spec_review"):
+            return ticket.reviews[0] if ticket.reviews else ticket.author
+        return ticket.author or (ticket.reviews[0] if ticket.reviews else None)
+
+    def _tell(self, key: str, text: str) -> None:
+        if self._told.get(key) != text:
+            self._told[key] = text
+            self.hub.note(text)
+
+    def _safe_transition(self, ticket_id: str, state: str, note: str = "") -> None:
+        try:
+            self.hub.mailbox.transition(ticket_id, state, note)
+            if note:
+                self.hub.note(f"{ticket_id}: {M.STATE_LABEL.get(state, state)}. {note}")
+        except MailboxError:
+            pass
+
+    def _lock_holder(self, ticket_id: str) -> str:
+        return f"orq {self.hub.profile.name} {ticket_id}"
+
+    def _lend_locks(self, ticket_id: str) -> None:
+        """Give a working ticket's locks back while it does not need them (its review)."""
+        from . import locks
+        names = self.hub.mailbox.get(ticket_id).locks
+        holder = self._lock_holder(ticket_id)
+        held = [n for n in names if (h := locks.holder_of(n)) is not None and h.holder == holder]
+        if held:
+            locks.release_all(held, holder)
+            self.hub.note(f"{ticket_id}: suelta {', '.join(held)} mientras lo revisan")
+
+    async def _hold_locks(self, ticket_id: str) -> None:
+        """Before an author round: the ticket's locks, waiting for them if someone took them meanwhile."""
+        from . import locks
+        ticket = self.hub.mailbox.get(ticket_id)
+        if not ticket.locks:
+            return
+        holder = self._lock_holder(ticket_id)
+        said = ""
+        while True:
+            ok, why = locks.take_all(ticket.locks, holder, f"{ticket_id} {ticket.title}"[:80], pid=os.getpid())
+            if ok:
+                self.waiting.pop(ticket_id, None)
+                return
+            self.waiting[ticket_id] = why
+            if why != said:
+                said = why
+                self.hub.note(f"{ticket_id} espera para seguir: {why}")
+            await asyncio.sleep(float(os.environ.get("ORQ_LOCK_POLL", "20")))
+
+    def _locks_free(self, ticket: Ticket) -> bool:
+        from . import locks
+        holder = self._lock_holder(ticket.id)
+        for name in self.locks_needed(ticket):
+            ok, why = locks.can_take(name, holder)
+            if not ok:
+                self.waiting[ticket.id] = why
+                self._tell(f"{ticket.id}:cerrojo", f"{ticket.id} espera: {why}")
+                return False
+        self.waiting.pop(ticket.id, None)
+        return True
+
+    async def _guard(self, ticket_id: str) -> None:
+        from . import locks
+        held: list[str] = []
+        try:
+            ticket = self.hub.mailbox.get(ticket_id)
+            needed = self.locks_needed(ticket)
+            if needed:
+                ok, why = locks.take_all(needed, self._lock_holder(ticket_id), f"{ticket_id} {ticket.title}"[:80],
+                                         pid=os.getpid())
+                if not ok:
+                    self.waiting[ticket_id] = why
+                    self._tell(f"{ticket_id}:cerrojo", f"{ticket_id} espera: {why}")
+                    return
+                self.waiting.pop(ticket_id, None)
+                held = needed
+                self.hub.note(f"{ticket_id}: toma {', '.join(held)}")
+            await self.run_ticket(ticket_id)
+        except TicketStopped:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # a broken pipeline must leave a readable trace, not a silent hang
+            self._fail(ticket_id, f"error interno: {type(exc).__name__}: {exc}")
+        finally:
+            if held:
+                locks.release_all(held, self._lock_holder(ticket_id))
+                self.hub.note(f"{ticket_id}: suelta {', '.join(held)}")
+            self.active.pop(ticket_id, None)
+
+    def _check_budget(self, ticket_id: str) -> None:
+        """Before another run: a ticket that spent its budget stops for the person; at 80 % orq says so."""
+        ticket = self.hub.mailbox.get(ticket_id)
+        limits = self.hub.profile.limits
+        dollars = ticket.budget_usd or limits.ticket_budget_usd
+        tokens = ticket.budget_tokens or limits.ticket_budget_tokens
+        # a shadow reviewer's runs are orq's measurement, not the ticket's work: they never stop it (method v3)
+        own = [r for r in ticket.runs if r.role != SHADOW_ROLE]
+        spent = sum(r.cost_usd or 0 for r in own)
+        used = sum((r.tokens_in or 0) + (r.tokens_out or 0) for r in own)
+        over = []
+        if dollars and spent >= dollars:
+            over.append(f"{spent:.2f} $ de {dollars:g} $")
+        if tokens and used >= tokens:
+            over.append(f"{used:,} tokens de {tokens:,}".replace(",", "."))
+        if over:
+            note = (f"presupuesto agotado ({'; '.join(over)}). Para que siga, súbelo (orq ticket budget {ticket_id} …) "
+                    f"y devuélvelo a la cola; o cancélalo")
+            try:
+                self._move(ticket_id, M.ESCALATED, note)
+            except MailboxError:
+                self._fail(ticket_id, note)
+            raise TicketStopped()
+        near = (dollars and spent >= 0.8 * dollars) or (tokens and used >= 0.8 * tokens)
+        if near:
+            self._tell(f"{ticket_id}:presupuesto", f"{ticket_id} lleva más del 80 % de su presupuesto "
+                                                     f"({spent:.2f} $" + (f" de {dollars:g} $" if dollars else "") + ")")
+
+    def _fail(self, ticket_id: str, note: str) -> None:
+        try:
+            ticket = self.hub.mailbox.get(ticket_id)
+            if ticket.state not in M.TERMINAL_STATES:
+                ticket.state = M.FAILED
+                ticket.history.append(M.HistoryItem(state=M.FAILED, note=note))
+                ticket.result_summary = note
+                self.hub.mailbox.save(ticket)
+                self._tell_person("failed", ticket, "falló", note)
+        except MailboxError:
+            pass
+        self.hub.note(f"{ticket_id}: FALLO. {note}")
+
+    def merge_queue(self, tickets: list[Ticket] | None = None) -> list[str]:
+        """The tickets waiting to be integrated, in the order they were asked for."""
+        tickets = tickets if tickets is not None else self.hub.mailbox.list()
+        waiting = [t for t in tickets if self.wants_integration(t)]
+        return [t.id for t in sorted(waiting, key=lambda t: t.merge_requested_at or t.updated)]
+
+    def wants_integration(self, ticket: Ticket) -> bool:
+        return ticket.state == M.AWAITING_HUMAN and ticket.merge_requested
+
+    def locks_needed(self, ticket: Ticket) -> list[str]:
+        """The locks a ticket takes for what it is about to do: its own, plus those of an integration."""
+        names = list(ticket.locks)
+        if self.wants_integration(ticket):
+            names = [n.strip().lower() for n in self.hub.profile.integrate.locks if n.strip()] + names
+        return list(dict.fromkeys(names))
+
+    async def run_ticket(self, ticket_id: str) -> Ticket:
+        try:
+            await self._run_ticket(ticket_id)
+        except TicketStopped:
+            pass                    # cancelled, out of budget or rescued: the ticket says what happened
+        return self.hub.mailbox.get(ticket_id)
+
+    async def _run_ticket(self, ticket_id: str) -> None:
+        ticket = self.hub.mailbox.get(ticket_id)
+        if self.wants_integration(ticket):
+            from .integrate import integrate
+            await integrate(self, ticket_id)
+        elif ticket.kind == "research":
+            await self._research(ticket)
+        elif ticket.kind in ("audit_only", "spec_review"):
+            await self._review_only(ticket)
+        elif ticket.kind in ("implement", "spike", "validator"):
+            await self._implement(ticket)
+        elif ticket.kind == "asset":
+            await self._asset(ticket)
+        else:
+            self._fail(ticket_id, f"el tipo {ticket.kind} todavía no tiene flujo")
+
+    # -- shared steps ----------------------------------------------------
+
+    def _move(self, ticket_id: str, state: str, note: str = "") -> Ticket:
+        ticket = self.hub.mailbox.get(ticket_id)
+        if ticket.state == M.CANCELLED:
+            raise TicketStopped()
+        ticket = self.hub.mailbox.transition(ticket_id, state, note)
+        self.hub.note(f"{ticket_id}: {M.STATE_LABEL.get(state, state)}" + (f". {note}" if note else ""))
+        if state in (M.ESCALATED, M.REWORK) and ticket.explored:
+            from . import exploracion
+
+            cause = exploracion.rescue_cause(ticket)
+            if cause:
+                # an explored ticket that went wrong goes back to what the Maestro asked for, without asking
+                # anyone (method v3): the person is not told of an escalation orq has already answered
+                ticket = exploracion.rescue(self.hub.mailbox, ticket_id, cause, self.hub.state_dir)
+                self.hub.note(f"{ticket_id}: {ticket.history[-1].note}")
+                raise TicketStopped()
+        if state in (M.AWAITING_HUMAN, M.ESCALATED, M.DONE):
+            event, what = {M.AWAITING_HUMAN: ("awaiting", "te espera"), M.ESCALATED: ("escalated", "necesita que decidas"),
+                           M.DONE: ("done", "terminó")}[state]
+            self._tell_person(event, ticket, what, note)
+        return ticket
+
+    def _tell_person(self, event: str, ticket: Ticket, what: str, note: str = "") -> None:
+        """A notice for the person away from the screen ([notify] in the profile); silent without it."""
+        from . import notices, notify
+        told = notices.for_ticket(ticket, note)       # the same words the phone gets (core/notices.py)
+        if told is not None:
+            notify.send(self.hub.profile, told.event, told.title, told.text, ticket=ticket.id)
+
+    def _free_stem(self, stem: str, suffix: str) -> str:
+        """A delivery name not used yet: a ticket put back in the queue after its last round (notes, a
+        requeue) answers again in the same round, and must not overwrite what the earlier pass said."""
+        folder = self._deliveries()
+        if not (folder / f"{stem}{suffix}").exists():
+            return stem
+        n = 2
+        while (folder / f"{stem}-{n}{suffix}").exists():
+            n += 1
+        return f"{stem}-{n}"
+
+    def _deliveries(self) -> Path:
+        path = self.hub.state_dir / "deliveries"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    async def _wait_slot(self, ticket_id: str, req: AgentReq) -> None:
+        while True:
+            ok, why = self.hub.can_launch(req.engine, req.model)
+            if ok:
+                return
+            self._tell(f"{ticket_id}:slot", f"{ticket_id} espera para lanzar {req.role}: {why}")
+            await asyncio.sleep(5)
+            if self.hub.mailbox.get(ticket_id).state == M.CANCELLED:
+                raise TicketStopped()
+
+    def _reading(self, ticket: Ticket, req: AgentReq, kind: str, touched: list[str] | None = None) -> context.Reading:
+        """The reading list for one agent of a ticket, saying so when the profile names a file that is not there."""
+        reading = context.reading_list(ticket, self.hub.profile, kind=kind, role=req.role, engine=req.engine, touched=touched,
+                                       persona=req.native_agent)
+        if reading.missing:
+            self._tell(f"{ticket.id}:lectura:{req.role}",
+                       f"{ticket.id}: el perfil manda leer {', '.join(reading.missing)} y no está en el proyecto; "
+                       f"{req.role} empieza sin ello")
+        return reading
+
+    async def _run_agent(self, ticket_id: str, req: AgentReq, brief: str, *, cwd: Path, mode: str,
+                         schema: dict | None = None, resume: str | None = None,
+                         allowed_tools: list[str] | None = None, reading: context.Reading | None = None,
+                         denied_tools: list[str] | None = None, add_dirs: list[Path] | None = None,
+                         shadow: bool = False) -> Outcome:
+        """Launch one agent for a ticket, wait for it and record the run on the ticket. A ``shadow`` run never
+        stops or pauses the ticket: what goes wrong with it only ends the shadow (``ShadowSkipped``)."""
+        from .autopilot import autopilot
+
+        if req.role != "integrador" and not shadow:   # the closing agent of an integration done is never held back
+            self._check_budget(ticket_id)
+        await self._wait_slot(ticket_id, req)
+        spec = RunSpec(
+            agent_id=self.hub.new_agent_id(req.role, ticket_id),
+            engine=req.engine, model=req.model, effort=req.effort, cwd=cwd, role=req.role, mode=mode,
+            # A role runs as Claude Code's own subagent; other engines get it in the brief (core/kit.py).
+            ticket_id=ticket_id, native_agent=req.native_agent if req.engine == "claude" else None,
+            resume=resume, json_schema=schema, denied_tools=denied_tools or [], add_dirs=add_dirs or [],
+            max_turns=req.max_turns, max_budget_usd=req.max_budget_usd,
+            timeout_s=req.timeout_min * 60 if req.timeout_min else None,
+            allowed_tools=allowed_tools or [],
+            # an author asks the person mid-turn for what its rules do not allow (Claude Code can)
+            ask_host=mode == MODE_AUTHOR and req.engine == "claude",
+            autopilot=mode == MODE_AUTHOR and autopilot(self.hub),
+        )
+        if mode == MODE_READONLY and req.engine == "agy":
+            # a Claude reviewer greps and globs; an agy one runs read-only commands through orq's hook
+            from .agy_hook import install_reader
+            spec.read_hook = install_reader(cwd, self.hub.state_dir, spec) is not None
+        if mode == MODE_AUTHOR and req.engine == "agy":
+            # what a Claude author gets through stdio, an agy author gets through a hook in its worktree: the
+            # guard that keeps its writes inside, and the person's answer to what no rule allows
+            from .agy_hook import install_author
+            if install_author(cwd, self.hub.state_dir, spec, persona=req.native_agent) is None:
+                self.hub.note(f"{ticket_id}: no se pudo poner el hook de orq en la carpeta de trabajo; el autor de agy "
+                              "trabaja sin el freno a escribir fuera de ella ni la pregunta de permisos")
+        record = RunRecord(agent_id=spec.agent_id, role=req.role, engine=req.engine, model=req.model, effort=req.effort,
+                           round=self.hub.mailbox.get(ticket_id).round)
+        # What orq itself puts in front of the agent: the brief and what it tells it to read.
+        record.brief_tokens = context.estimate_tokens(brief) + (reading.tokens if reading else 0)
+        limit = self.hub.profile.context.warn_tokens
+        if limit and record.brief_tokens > limit:
+            self.hub.note(f"{ticket_id}: el encargo de {req.role} y su lectura pesan unos {record.brief_tokens} tokens "
+                          f"(aviso a partir de {limit}). Revisa qué archivos manda leer el perfil o el ticket.")
+        try:
+            run = await self.hub.spawn(spec, brief)
+        except LaunchRefused as exc:
+            if shadow:
+                raise ShadowSkipped(f"no se pudo lanzar: {exc}") from exc
+            self._fail(ticket_id, f"no se pudo lanzar {req.role}: {exc}")
+            raise TicketStopped() from exc
+        cancelled = False
+        waiter = asyncio.create_task(run.wait())
+        try:
+            while True:
+                done, _ = await asyncio.wait({waiter}, timeout=3)
+                if done:
+                    break
+                if not cancelled and self.hub.mailbox.get(ticket_id).state == M.CANCELLED:
+                    cancelled = True
+                    await run.stop("cancelado")
+        except asyncio.CancelledError:
+            await run.stop("detenido")
+            raise
+        outcome = waiter.result()
+        from . import denials
+
+        outcome.denials.extend(denials.take(self.hub.state_dir, spec.agent_id))   # what orq's own hooks refused
+        view = self.hub.fleet.agents.get(spec.agent_id)
+        record.session_id = outcome.session_id
+        record.ended = time.time()
+        record.exit_code = outcome.exit_code
+        record.ok = outcome.ok
+        record.turns = outcome.turns
+        record.cost_usd = outcome.cost_usd
+        record.cost_total_usd = outcome.cost_total_usd
+        record.tokens_in = outcome.input_tokens
+        record.tokens_out = outcome.output_tokens
+        record.tokens_total_in = outcome.input_total
+        record.tokens_total_out = outcome.output_total
+        record.cache_read_tokens = outcome.cache_read_tokens
+        record.thinking_tokens = outcome.thinking_tokens
+        record.tokens_total_cache = outcome.cache_total
+        record.tokens_total_thinking = outcome.thinking_total
+        record.note = shorten(outcome.error, 200) if not outcome.ok else ""
+        if view is not None and view.context_cut:
+            record.note = (record.note + " " if record.note else "") + "se quedó sin ventana de contexto a mitad del trabajo"
+        ticket = self.hub.mailbox.get(ticket_id)
+        ticket.runs.append(record)
+        self.hub.mailbox.save(ticket)
+        if cancelled:
+            raise TicketStopped()
+        if not outcome.ok:
+            text = (outcome.error or "").lower()
+            if (view is not None and (view.quota_hit or view.state == QUOTA)) or any(word in text for word in QUOTA_WORDS):
+                self.hub.quota.mark_hit(req.engine, req.model)
+                if shadow:
+                    raise ShadowSkipped("cortado por cuota")
+                self._pause_for_quota(ticket_id, outcome.error or "límite de uso")
+                raise TicketStopped()
+        return outcome
+
+    def _pause_for_quota(self, ticket_id: str, why: str) -> None:
+        ticket = self.hub.mailbox.get(ticket_id)
+        ticket.state = M.PAUSED_QUOTA
+        ticket.history.append(M.HistoryItem(state=M.PAUSED_QUOTA, note=shorten(why, 160)))
+        self.hub.mailbox.save(ticket)
+        from .resume import auto_resume
+        self.hub.note(f"{ticket_id}: cortado por cuota; " + ("se reanuda solo cuando vuelva a haber margen" if auto_resume(self.hub)
+                      else "la reanudación automática está apagada: devuélvelo a la cola cuando haya margen"))
+
+    def _last_session(self, ticket: Ticket, role: str) -> str | None:
+        rescued = ((ticket.explored or {}).get("rescued") or {}).get("at") or 0
+        for record in reversed(ticket.runs):
+            if record.started < rescued:
+                break                       # the explored author's sessions are not the rescuer's
+            if record.role == role and record.session_id:
+                return record.session_id
+        return None
+
+    # -- research --------------------------------------------------------
+
+    async def _research(self, ticket: Ticket) -> None:
+        req = ticket.author or (ticket.reviews[0] if ticket.reviews else None)
+        assert req is not None
+        root = self.hub.profile.root
+        self._move(ticket.id, M.AUTHORING)
+        cwd, snapshot = root, None
+        if req.engine == "agy" and await gitops.is_repo(root):
+            # Claude Code can be held to read-only tools (also when it runs a local model); agy cannot,
+            # so it works on a copy.
+            snapshot = self.hub.state_dir / "snapshots" / ticket.id
+            await gitops.export_snapshot(root, "HEAD", snapshot)
+            cwd = snapshot
+        try:
+            reading = self._reading(ticket, req, "research")
+            # a context file outside the project is denied unless its folder is in the session (not for agy,
+            # which would work inside that folder instead: it gets a copy of the file in its own copy)
+            outside = context.outside_dirs(ticket, root) if req.engine in ("claude", "ollama") else []
+            if snapshot is not None and reading is not None:
+                reading.files = [self._bring_in(name, snapshot) for name in reading.files]
+            if snapshot is not None:
+                self._write_index(snapshot)
+            outcome = await self._run_agent(ticket.id, req, context.research_brief(ticket, self.hub.profile, reading),
+                                            cwd=cwd, mode=MODE_READONLY, reading=reading, add_dirs=outside)
+        finally:
+            if snapshot is not None:
+                shutil.rmtree(snapshot, ignore_errors=True)
+        if not outcome.ok:
+            self._fail(ticket.id, f"{req.role} no terminó: {outcome.error}")
+            return
+        path = self._deliveries() / f"{ticket.id}.md"
+        atomic_write_text(path, outcome.text.strip() + "\n")
+        ticket = self.hub.mailbox.get(ticket.id)
+        ticket.delivery = str(path)
+        ticket.result_summary = shorten(outcome.text, 300)
+        self.hub.mailbox.save(ticket)
+        asked = context.blocked_by(outcome.text, outcome.denials)
+        if asked:
+            # the report is there, but something it was asked for needs a permission: the person decides
+            self._move(ticket.id, M.ESCALATED, f"informe en {path}; pide permiso: {shorten(asked, 200)}")
+            return
+        self._move(ticket.id, M.DONE, f"informe en {path}")
+
+    @staticmethod
+    def _write_index(folder: Path) -> None:
+        """Every file of an agent's copy, one per line: read-only, agy has no tool to list a folder."""
+        names = sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*")
+                       if path.is_file() and ".git" not in path.relative_to(folder).parts)
+        target = folder / context.FILE_INDEX
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("".join(name + chr(10) for name in names), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _bring_in(self, name: str, snapshot: Path) -> str:
+        """A context file outside the project, copied into an agent's copy of it; its new relative path."""
+        path = Path(name)
+        if not path.is_absolute() or not path.is_file():
+            return name
+        target = snapshot / ".orq" / "contexto" / path.name
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+        except OSError:
+            return name
+        return target.relative_to(snapshot).as_posix()
+
+    # -- review of something that already exists --------------------------
+
+    async def _review_only(self, ticket: Ticket) -> None:
+        base_req = ticket.reviews[0] if ticket.reviews else ticket.author
+        assert base_req is not None
+        mode = "spec_review" if ticket.kind == "spec_review" else "blind_audit"
+        review = ReviewReq(**{**base_req.model_dump(), "mode": mode})
+        root = self.hub.profile.root
+        if not await gitops.is_repo(root):
+            self._fail(ticket.id, "la revisión necesita un repositorio git")
+            return
+        # Who wrote what is under review: what the ticket declares, or failing that, who signed the commits.
+        spec = ticket.kind == "spec_review"
+        signed = {} if ticket.reviewed_model else labs_signing(await asyncio.to_thread(
+            commit_text, root, None if spec else ticket.target, ticket.base, ticket.target if spec else None))
+        problem, independence = authorship(ticket.reviewed_model, review.model, signed)
+        if problem:
+            self._fail(ticket.id, problem)
+            return
+        self._move(ticket.id, M.PREPARING, "" if independence.startswith("comprobada") else f"independencia {independence}")
+        if spec:
+            ref, base = ticket.base or "HEAD", None
+        else:
+            ref, base = ticket.target or "HEAD", ticket.base
+        commit = await gitops.rev_parse(root, ref)
+        if commit is None:
+            self._fail(ticket.id, f"no existe la referencia {ref}")
+            return
+        verdict, checked, path = await self._one_review(ticket.id, review, commit, base, diff=not spec,
+                                                        independence=independence)
+        if verdict is None:
+            return
+        verified = sum(1 for f in checked if f.get("citation") == "ok")
+        if ticket.exam:
+            # a seeded exam (core/examenes.py): graded now, and it waits for nobody
+            from . import examenes
+
+            exam = next((e for e in examenes.load(self.hub.state_dir) if e["id"] == ticket.exam), None)
+            result = examenes.grade(exam, self.hub.mailbox.get(ticket.id)) if exam else None
+            said = ("detectado" + (" como bloqueante" if result["blocking"] else "") if result and result["detected"]
+                    else "no detectado") if result else "sin ficha"
+            self._move(ticket.id, M.DONE, f"examen {ticket.exam}: {said} ({len(checked)} hallazgos)")
+            return
+        self._move(ticket.id, M.AWAITING_HUMAN,
+                   f"veredicto {verdict.get('verdict')}: {len(checked)} hallazgos, {verified} con cita verificada. {path}")
+
+    async def _one_review(self, ticket_id: str, review: ReviewReq, commit: str, base: str | None, *,
+                          diff: bool, independence: str = "", shadow: bool = False
+                          ) -> tuple[dict | None, list[dict], Path | None]:
+        """Run one independent reviewer on a snapshot. Returns (verdict, checked findings, report path).
+
+        A ``shadow`` reviewer (method v3) gets the same copy and brief, but nothing it says moves the ticket: its
+        verdict goes to ``shadow_verdicts``, and a failure only ends it (``ShadowSkipped``)."""
+        def fail(why: str) -> None:
+            if shadow:
+                raise ShadowSkipped(why)
+            self._fail(ticket_id, why)
+
+        root = self.hub.profile.root
+        snapshot = self.hub.state_dir / "snapshots" / f"{ticket_id}-{review.role}"
+        # The author's own report must not reach whoever judges the change: it is kept out of the
+        # copy and out of the patch.
+        hidden = [self.hub.profile.reports_dir] if self.hub.profile.reports_dir else []
+        # Generated files (a Unity animation is tens of thousands of YAML lines) would fill the reviewer's
+        # context without anything to judge: out of the patch, still in the copy.
+        patch_hidden = hidden + list(self.hub.profile.review_exclude)
+        try:
+            count = await gitops.export_snapshot(root, commit, snapshot)
+            for folder in hidden:
+                target = (snapshot / folder).resolve()
+                if target != snapshot.resolve() and snapshot.resolve() in target.parents:
+                    shutil.rmtree(target, ignore_errors=True)
+            stat = ""
+            touched: list[str] = []
+            if diff:
+                patch = await gitops.diff_text(root, base, commit, exclude=patch_hidden)
+                (snapshot / ".orq").mkdir(exist_ok=True)
+                (snapshot / ".orq" / "DIFF.patch").write_text(patch, encoding="utf-8", newline="\n")
+                now = self.hub.mailbox.get(ticket_id)
+                if now.evidence or now.evidence_skipped:
+                    from . import evidencia
+                    (snapshot / ".orq" / "PRUEBAS.md").write_text(evidencia.render(now.evidence, now.evidence_skipped),
+                                                                  encoding="utf-8", newline="\n")
+                stat = await gitops.diff_stat(root, base, commit, exclude=hidden)
+                touched = await gitops.changed_files(root, base or f"{commit}~1", commit)
+            if review.engine == "agy":
+                self._write_index(snapshot)
+            self.hub.note(f"{ticket_id}: copia de {commit[:8]} lista ({count} archivos) para {review.role}")
+            ticket = self.hub.mailbox.get(ticket_id) if shadow else self._move(ticket_id, M.REVIEW)
+            if not diff and ticket.target:
+                touched = [ticket.target]
+            reading = self._reading(ticket, review, "reviewer", touched)
+            brief = context.review_brief(ticket, review, self.hub.profile, stat=stat, has_diff=diff, reading=reading,
+                                         has_evidence=(snapshot / ".orq" / "PRUEBAS.md").is_file())
+            outcome = await self._run_agent(ticket_id, review, brief, cwd=snapshot, mode=MODE_READONLY,
+                                            schema=VERDICT_SCHEMA, reading=reading, shadow=shadow)
+            if not outcome.ok:
+                fail(f"{review.role} no terminó: {outcome.error}")
+                return None, [], None
+            verdict = outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text)
+            if not isinstance(verdict, dict) or "verdict" not in verdict:
+                fail(f"{review.role} no entregó un veredicto con el formato pedido")
+                return None, [], None
+            checked = verify_findings(list(verdict.get("findings") or []), snapshot)
+        except gitops.GitError as exc:
+            fail(str(exc))
+            return None, [], None
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
+        ticket = self.hub.mailbox.get(ticket_id)
+        stem = self._free_stem(f"{ticket_id}-{review.role}-r{ticket.round}", ".md")
+        path = self._deliveries() / f"{stem}.md"
+        atomic_write_text(path, render_verdict(f"{ticket.id} {ticket.title}", review.label(), verdict, checked, independence))
+        atomic_write_text(self._deliveries() / f"{stem}.json",
+                          json.dumps({"verdict": verdict, "checked": checked, "independence": independence},
+                                     indent=2, ensure_ascii=False))
+        record = {
+            "reviewer": review.label(), "mode": "shadow" if shadow else review.mode, "round": ticket.round,
+            "commit": commit, "verdict": verdict.get("verdict"), "summary": shorten(verdict.get("summary") or "", 300),
+            "findings": len(checked), "verified": sum(1 for f in checked if f.get("citation") == "ok"),
+            "items": finding_items(checked, 1 if shadow else next_number(ticket.verdicts, ticket.round)),
+            "report": str(path), "independence": independence,
+        }
+        if shadow:
+            record["of"] = (ticket.shadow or {}).get("of")
+            ticket.shadow_verdicts.append(record)
+        else:
+            ticket.verdicts.append(record)
+            ticket.delivery = str(path)
+        self.hub.mailbox.save(ticket)
+        return verdict, checked, path
+
+    # -- the shadow reviewer (method v3, phase 3.2) ------------------------
+
+    def _start_shadow(self, ticket_id: str, review: ReviewReq, head: str, base: str | None) -> "asyncio.Task | None":
+        """Launch the ticket's shadow reviewer next to the real one it follows, if it has one."""
+        ticket = self.hub.mailbox.get(ticket_id)
+        if not ticket.shadow or ticket.shadow.get("of") != review.label():
+            return None
+        from .exploracion import shadow_req
+
+        req = shadow_req(ticket)
+        _, independence = authorship(ticket.author.model if ticket.author else "", req.model, {})
+
+        async def run() -> None:
+            try:
+                await self._one_review(ticket_id, req, head, base, diff=True, independence=independence, shadow=True)
+            except (ShadowSkipped, TicketStopped) as exc:
+                self.hub.note(f"{ticket_id}: el revisor sombra no dio veredicto ({exc or 'parado'}); el ticket sigue igual")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # the shadow never breaks the ticket
+                self.hub.note(f"{ticket_id}: el revisor sombra falló ({type(exc).__name__}: {exc}); el ticket sigue igual")
+
+        return asyncio.create_task(run())
+
+    async def _end_shadow(self, ticket_id: str, task: "asyncio.Task | None") -> None:
+        """Wait for the shadow a while after the real reviewer finished, then let it go: it never holds the ticket
+        back for long, and nothing else writes the ticket while it may."""
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=SHADOW_GRACE_S)
+        except asyncio.TimeoutError:
+            task.cancel()
+            self.hub.note(f"{ticket_id}: el revisor sombra tardaba demasiado; se corta sin veredicto")
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    # -- implement -------------------------------------------------------
+
+    async def _implement(self, ticket: Ticket) -> None:
+        author = ticket.author
+        if author is None:
+            self._fail(ticket.id, "un ticket de implementación necesita autor")
+            return
+        for review in ticket.reviews:
+            problem = lab_rule_violation(author.model, review.model)
+            if problem:
+                self._fail(ticket.id, problem)
+                return
+        root = self.hub.profile.root
+        if not await gitops.is_repo(root):
+            self._fail(ticket.id, "implementar necesita un repositorio git")
+            return
+        self._move(ticket.id, M.PREPARING)
+        worktree = Path(ticket.worktree) if ticket.worktree else self.hub.state_dir / "worktrees" / ticket.id
+        branch = ticket.scope.branch or f"orq/{ticket.id.lower()}"
+        base = ticket.base if ticket.base and len(ticket.base) == 40 else await gitops.rev_parse(root, ticket.base or "HEAD")
+        if base is None:
+            self._fail(ticket.id, f"no existe la referencia {ticket.base or 'HEAD'}")
+            return
+        if not worktree.exists():
+            try:
+                await gitops.add_worktree(root, worktree, branch, base)
+            except gitops.GitError as exc:
+                self._fail(ticket.id, str(exc))
+                return
+            spec_wt = self.hub.profile.worktrees
+            if spec_wt.link or spec_wt.copy_files or spec_wt.seed:
+                from . import worktrees
+                started = time.time()
+                try:
+                    done = await asyncio.to_thread(worktrees.prepare, root, worktree, self.hub.state_dir, spec_wt)
+                except OSError as exc:
+                    self._fail(ticket.id, f"no se pudo preparar la carpeta de trabajo: {exc}")
+                    return
+                if done:
+                    self.hub.note(f"{ticket.id}: carpeta de trabajo lista en {time.time() - started:.0f} s ({'; '.join(done)})")
+        if self.hub.profile.attachments_dir:
+            # every time, not only when the folder is new: one made before this existed, or before the
+            # project changed where attachments go, needs it too
+            await asyncio.to_thread(deliveries.keep_out_of_git, root, self.hub.profile.attachments_dir)
+        ticket = self.hub.mailbox.get(ticket.id)
+        ticket.worktree, ticket.base, ticket.scope.branch = str(worktree), base, branch
+        self.hub.mailbox.save(ticket)
+        # a validator that already delivered: its tests are in the branch before the author starts
+        problem = await self._bring_validators(ticket.id, worktree)
+        if problem:
+            self._move(ticket.id, M.ESCALATED, problem)
+            return
+
+        allowed = AUTHOR_GIT_TOOLS + list(self.hub.profile.author_allowed_tools)
+        denied: list[str] = []
+        # The folders the worktree shares with the main checkout (notes, a role's memory) are links: an
+        # engine that checks paths sees them outside its folder and refuses to read them, so their real
+        # place is opened explicitly.
+        extra_dirs: list[Path] = [(root / rel).resolve() for rel in self.hub.profile.worktrees.link
+                                  if (root / rel).is_dir()]
+        if author.engine != "claude":
+            # Claude Code reads the project's own permissions in the worktree; other engines get them
+            # translated, and the main repository's git folder, which a worktree's commits write to.
+            found = kit_for(self.hub.profile)
+            if found is not None and self.hub.profile.kit.permissions:
+                allowed += [r for r in found.allow if r not in allowed]
+                denied = list(found.deny)
+            # Codex writes commits to the main repository's git folder: it must be writable for it.
+            # (agy must NOT get it: with it in the workspace agy works inside .git; see adapters/agy.py.)
+            if author.engine == "codex":
+                common = await gitops.common_dir(worktree)
+                if common is not None:
+                    extra_dirs.append(common)
+        if author.engine in ("claude", "ollama"):
+            # a context file outside the project (a report in orq's deliveries) is denied unless its folder is
+            # part of the session. Not for agy: it would work inside that folder instead.
+            extra_dirs += [d for d in context.outside_dirs(ticket, root) if d not in extra_dirs]
+        session = self._last_session(ticket, author.role)
+        reading: context.Reading | None = None
+        reviewed_head: str | None = None
+        if session:
+            message = "Continúa el encargo desde donde te quedaste. Si ya terminaste, entrega."
+            pending = take_notes(self.hub.state_dir, ticket.id)
+            if pending:
+                message = notes_message(pending) + "\n\n" + message
+        else:
+            reading = self._reading(ticket, author, "author", ticket.scope.allowed_write_globs)
+            if reading is not None and author.engine not in ("claude", "ollama"):
+                # a context file outside the project reaches an agy author as it reaches its researcher: a copy
+                # in its own folder (kept out of git), since a folder added to its workspace would move its work
+                from .write_guard import keep_out_of_git
+                reading.files = [self._bring_in(name, worktree) for name in reading.files]
+                keep_out_of_git(worktree, Path(".orq"))
+            message = context.author_brief(ticket, self.hub.profile, str(worktree), branch, reading, engine=author.engine)
+        while True:
+            await self._hold_locks(ticket.id)
+            self._move(ticket.id, M.AUTHORING, f"ronda {self.hub.mailbox.get(ticket.id).round}")
+            outcome = await self._run_agent(ticket.id, author, message, cwd=worktree, mode=MODE_AUTHOR,
+                                            resume=session, allowed_tools=allowed, reading=reading,
+                                            denied_tools=denied, add_dirs=extra_dirs)
+            reading = None
+            if not outcome.ok:
+                self._fail(ticket.id, f"el autor no terminó: {outcome.error}")
+                return
+            session = outcome.session_id or session
+            ticket = self.hub.mailbox.get(ticket.id)
+            ticket.result_summary = shorten(outcome.text, 300)
+            atomic_write_text(self._deliveries() / (self._free_stem(f"{ticket.id}-autor-r{ticket.round}", ".md") + ".md"),
+                              outcome.text.strip() + "\n")
+            self.hub.mailbox.save(ticket)
+            attached = await asyncio.to_thread(deliveries.collect, worktree, self.hub.profile.attachments_dir,
+                                               self.hub.state_dir, ticket.id)
+            if attached:
+                self.hub.note(f"{ticket.id}: {len(attached)} adjunto(s) para ti en {attached[0].parent}")
+            # Notes someone left while the author worked (orq ticket note): the author reads them before its
+            # work goes to the gates, in the same session and the same round.
+            pending = take_notes(self.hub.state_dir, ticket.id)
+            if pending and session:
+                self.hub.note(f"{ticket.id}: {len(pending)} nota(s) para el autor antes de las compuertas")
+                message = notes_message(pending)
+                continue
+
+            # It says it cannot go on without a permission: another round or a review would cost the same
+            # and end the same (a ticket can go round after round on one denied `npm`). The person decides.
+            asked = context.blocked_by(outcome.text, outcome.denials)
+            if asked:
+                self._move(ticket.id, M.ESCALATED, f"el autor pide permiso: {shorten(asked, 200)}")
+                return
+            stuck = context.no_changes(outcome.text) if self.hub.mailbox.get(ticket.id).round else None
+            if stuck:
+                self._move(ticket.id, M.ESCALATED, f"el autor no pudo corregirlo: {shorten(stuck, 200)}")
+                return
+
+            if author.engine == "agy" and outcome.ok:
+                await self._backup_commit(ticket.id, worktree)
+            self._move(ticket.id, M.GATE)
+            reason, details = await self._gates(ticket, worktree, base)
+            if reason == "nothing":
+                self._move(ticket.id, M.ESCALATED, "el autor terminó sin cambiar nada")
+                return
+            if reason == "conflict":
+                self._move(ticket.id, M.ESCALATED, details)
+                return
+            base = self.hub.mailbox.get(ticket.id).base or base       # the branch may have been put on top of main
+            if reason is None:
+                head = await gitops.rev_parse(worktree, "HEAD") or base
+                if head == reviewed_head:
+                    self._move(ticket.id, M.ESCALATED, "el autor no cambió nada desde la revisión anterior: "
+                                                       + shorten(outcome.text, 200))
+                    return
+                reviewed_head = head
+                if ticket.reviews:
+                    self._lend_locks(ticket.id)     # reviewers read a copy: Unity, the phone... are free meanwhile
+                for review in ticket.reviews:
+                    _, independence = authorship(author.model, review.model, {})
+                    shadow_task = self._start_shadow(ticket.id, review, head, base)
+                    try:
+                        verdict, checked, _ = await self._one_review(ticket.id, review, head, base, diff=True,
+                                                                     independence=independence)
+                    finally:
+                        await self._end_shadow(ticket.id, shadow_task)
+                    if verdict is None:
+                        return
+                    blocking = [f for f in checked if f.get("citation") == "ok" and f.get("severity") in ("blocker", "major")]
+                    if verdict.get("verdict") == "ESCALATE":
+                        self._move(ticket.id, M.ESCALATED, f"{review.role} pide que decidas tú: {shorten(verdict.get('summary') or '', 160)}")
+                        return
+                    if verdict.get("verdict") == "REQUEST_CHANGES" and blocking:
+                        reason = f"{review.role} ({review.label()}) pide cambios"
+                        details = "\n".join(
+                            f"- {f['file']}:{f['line']} [{f['severity']}] {f['problem']}" + (f" Arreglo propuesto: {f['fix']}" if f.get("fix") else "")
+                            for f in blocking
+                        )
+                        break
+            if reason is None:
+                # A note that arrived during the gates or the review would be lost on approval: the author
+                # reads it first, and its answer goes through the gates and the review again.
+                pending = take_notes(self.hub.state_dir, ticket.id)
+                if pending and session:
+                    self.hub.note(f"{ticket.id}: {len(pending)} nota(s) llegaron durante la revisión: el autor las lee antes de entregar")
+                    self._move(ticket.id, M.REWORK, "notas de quien lleva el proyecto")
+                    reviewed_head = None        # answering a note may rightly change nothing
+                    message = notes_message(pending)
+                    continue
+                ticket = self.hub.mailbox.get(ticket.id)
+                ticket.delivered_commit = head          # what the reviewers saw: only this is integrated later
+                try:
+                    # what was delivered, for the evaluation of models (core/evaluacion.py): measured now,
+                    # because the branch and its commits go away once it is integrated
+                    ticket.diff = await gitops.numstat(worktree, ticket.base or base, head,
+                                                       exclude=self.hub.profile.review_exclude)
+                except Exception:
+                    ticket.diff = None
+                self.hub.mailbox.save(ticket)
+                self._move(ticket.id, M.AWAITING_HUMAN,
+                           f"listo para que lo revises: rama {branch} en {worktree}. Para integrarlo: orq ticket integrate {ticket.id}")
+                return
+            ticket = self.hub.mailbox.get(ticket.id)
+            counts = blocking_by_round(ticket.verdicts)
+            if reason and "pide cambios" in reason and stalled(counts):
+                # each round brings as many new findings as it fixes: more rounds only spend more
+                self._move(ticket.id, M.ESCALATED, f"no converge: {' → '.join(map(str, counts[-3:]))} hallazgos que "
+                                                   f"bloquean en las últimas rondas. {reason}. Decide si sigue, se acota o "
+                                                   f"se integra como está.")
+                return
+            if ticket.round >= ticket.max_rounds:
+                self._move(ticket.id, M.ESCALATED, f"tras {ticket.round} rondas de corrección sigue fallando: {reason}")
+                return
+            ticket.round += 1
+            self.hub.mailbox.save(ticket)
+            self._move(ticket.id, M.REWORK, reason)
+            message = context.rework_message(reason, details)
+
+    # -- assets made with ComfyUI ----------------------------------------------
+
+    def _is_asset(self, ticket_id: str) -> bool:
+        try:
+            return self.hub.mailbox.get(ticket_id).kind == "asset"
+        except MailboxError:
+            return False
+
+    def _asset_dependency(self, ticket: Ticket) -> str | None:
+        """What a prop built from another ticket's concept is still waiting for; fails it if that will never come."""
+        source_id = ticket.asset.source_ticket if ticket.asset else None
+        if not source_id:
+            return None
+        try:
+            source = self.hub.mailbox.get(source_id)
+        except MailboxError:
+            self._safe_transition(ticket.id, M.FAILED, f"no existe el ticket de partida {source_id}")
+            return None
+        if source.state in (M.FAILED, M.CANCELLED):
+            self._safe_transition(ticket.id, M.FAILED, f"el concepto de partida {source_id} no salió ({source.state_label()})")
+            return None
+        if source.state not in (M.AWAITING_HUMAN, M.DONE):
+            return f"al concepto de {source_id} ({source.state_label()})"
+        verdicts = [v for v in source.verdicts if v.get("mode") == "asset"]
+        if verdicts and verdicts[-1].get("verdict") != "APPROVE":
+            self._safe_transition(ticket.id, M.FAILED, f"el revisor rechazó los conceptos de {source_id}: "
+                                                       f"{shorten(verdicts[-1].get('summary') or '', 160)}")
+            return None
+        return None
+
+    def _source_image(self, ticket: Ticket) -> str | None:
+        """The concept a prop starts from: the variant the reviewer picked, or the first one."""
+        source_id = ticket.asset.source_ticket
+        source = self.hub.mailbox.get(source_id)
+        folder = self._deliveries() / source_id
+        if source.round:
+            folder = folder / f"intento-{source.round + 1}"
+        best = next((v.get("best") for v in reversed(source.verdicts) if v.get("mode") == "asset" and v.get("best")), None)
+        if best and (folder / Path(best).name).is_file() and Path(best).suffix.lower() == ".png":
+            return str(folder / Path(best).name)
+        concepts = sorted(folder.glob("*_concepto_*.png"))
+        return str(concepts[0]) if concepts else None
+
+    def _card_free_for_assets(self) -> tuple[bool, str]:
+        """Whether ComfyUI may use the graphics card now. The server's own reservation counts as free."""
+        from . import comfy, gpu
+
+        if not self.hub.profile.gpu.respect:
+            return True, ""
+        gpu.watch(self.hub.profile.gpu.watch)
+        current = gpu.read_lease()
+        if current is not None and current.holder == comfy.HOLDER:
+            return gpu.can_use(comfy.HOLDER)
+        return gpu.can_use(comfy.HOLDER, int(self.hub.profile.gpu.need_gb * 1024))
+
+    async def _asset(self, ticket: Ticket) -> None:
+        """Generate with ComfyUI under orq's control: wait for the card, start the server, run one job, free
+        the card, then have a model from another lab look at the result before the person decides."""
+        from .. import assets
+        from . import comfy
+
+        spec = ticket.asset
+        if spec is None:
+            self._fail(ticket.id, "un ticket asset necesita la descripción del recurso")
+            return
+        for review in ticket.reviews:
+            problem = lab_rule_violation(spec.generator, review.model)
+            if problem:
+                self._fail(ticket.id, problem)
+                return
+        profile = self.hub.profile
+        info = comfy.ComfyInfo(Path(profile.comfy.path), profile.comfy.port)
+        self._move(ticket.id, M.PREPARING, f"arranca ComfyUI en {info.path}")
+        if self.comfy_starter is None:
+            if comfy.answering(info) and await asyncio.to_thread(comfy.install_nodes, info):
+                await asyncio.to_thread(comfy.stop, info)       # new nodes only load when the server starts
+            ok, how = await asyncio.to_thread(comfy.start, info)
+        else:
+            ok, how = self.comfy_starter(info)
+        if not ok:
+            if "tarjeta" in how:
+                self._move(ticket.id, M.WAITING_LOCK, how)
+                raise TicketStopped()
+            self._fail(ticket.id, f"ComfyUI no arrancó: {how}")
+            return
+        # The server may have been up from an earlier ticket of the batch: Unity could have started since.
+        free, why = self._card_free_for_assets()
+        if not free:
+            stopped = self.comfy_stopper(info) if self.comfy_stopper else await asyncio.to_thread(comfy.stop, info)
+            self.hub.note(f"{why}: {stopped}")
+            self._move(ticket.id, M.WAITING_LOCK, why)
+            raise TicketStopped()
+        out = self._deliveries() / ticket.id
+        if ticket.round:
+            out = out / f"intento-{ticket.round + 1}"
+        out.mkdir(parents=True, exist_ok=True)
+        image = spec.image
+        if spec.source_ticket:
+            image = self._source_image(ticket)
+            if image is None:
+                self._fail(ticket.id, f"{spec.source_ticket} no dejó ningún concepto del que partir")
+                return
+            self.hub.note(f"{ticket.id} parte de {Path(image).name}, elegido en {spec.source_ticket}")
+        elif image and not Path(image).is_absolute():
+            image = str((profile.root / image).resolve())
+        job = {**spec.model_dump(), "image": image, "out_dir": str(out), "comfy_url": info.url,
+               "comfy_root": str(info.path), "blender": comfy.find_blender(), "blender_script": str(assets.BLENDER_SCRIPT)}
+        job_file = out / "trabajo.json"
+        atomic_write_text(job_file, json.dumps(job, indent=1, ensure_ascii=False))
+        self._move(ticket.id, M.AUTHORING, f"genera {spec.type} {spec.name} con {spec.generator}")
+        try:
+            result = await self._run_asset_job(ticket.id, spec, info, job_file)
+        finally:
+            # Stop when nothing else waits for the server, or when someone asked for the card: they get it
+            # after this piece, not after the whole batch (the rest of the batch waits for them).
+            from . import gpu
+            if not comfy.other_requests_waiting(self.hub.mailbox, ticket.id) or gpu.pending_requests(comfy.HOLDER):
+                stopped = self.comfy_stopper(info) if self.comfy_stopper else await asyncio.to_thread(comfy.stop, info)
+                self.hub.note(stopped)
+        ticket = self.hub.mailbox.get(ticket.id)
+        if not result.get("ok"):
+            self._fail(ticket.id, f"la generación falló: {result.get('error') or 'sin resultado'}")
+            return
+        summary = _asset_summary(spec, result)
+        atomic_write_text(out / "ENTREGA.md", summary)
+        ticket.delivery = str(out / "ENTREGA.md")
+        ticket.result_summary = shorten(" ".join(summary.splitlines()[2:4]), 300)
+        self.hub.mailbox.save(ticket)
+        if not ticket.reviews:
+            self._move(ticket.id, M.AWAITING_HUMAN,
+                       f"recurso listo en {out}. Si lo apruebas, pásalo al proyecto con un ticket implement.")
+            return
+        self._move(ticket.id, M.REVIEW, f"lo revisa {', '.join(r.label() for r in ticket.reviews)}")
+        review = self._finish_asset_review(ticket.id, spec, out, result)
+        if comfy.other_requests_waiting(self.hub.mailbox, ticket.id):
+            # A review takes minutes in the cloud; the card should not sit idle meanwhile: the next asset
+            # generates while this one is being looked at.
+            task = asyncio.create_task(self._guarded(ticket.id, review))
+            self.background.add(task)
+            task.add_done_callback(self.background.discard)
+            return
+        await review
+
+    async def _finish_asset_review(self, ticket_id: str, spec, out: Path, result: dict) -> None:
+        ticket = self.hub.mailbox.get(ticket_id)
+        rejected = None
+        for review in ticket.reviews:
+            verdict = await self._review_asset(ticket, review, spec, out, result)
+            if verdict is None:
+                return
+            if verdict.get("verdict") != "APPROVE":
+                rejected = verdict
+        ticket = self.hub.mailbox.get(ticket_id)
+        if rejected is not None and ticket.asset is not None and ticket.round < ticket.asset.retries:
+            # Another try with another seed: often enough for a generator. What it got wrong stays in the history.
+            ticket.round += 1
+            ticket.asset.seed += 1000 * ticket.round
+            more = ""
+            if ticket.asset.type == "prop":
+                # TRELLIS.2 reduced too far breaks thin parts (legs, arms) into shards: give it more room.
+                before = ticket.asset.faces
+                ticket.asset.budget = ticket.asset.budget or before    # Blender brings it back to this
+                ticket.asset.faces = min(int(before * 1.8), 8000)
+                more = f", con {ticket.asset.faces} triángulos en vez de {before}" if ticket.asset.faces > before else ""
+            self.hub.mailbox.save(ticket)
+            self._move(ticket_id, M.QUEUED, f"rechazado; se genera otra vez (intento {ticket.round + 1}{more}): "
+                                            f"{shorten(rejected.get('summary') or '', 160)}")
+            return
+        self._move(ticket_id, M.AWAITING_HUMAN,
+                   f"recurso listo en {out}. Si lo apruebas, pásalo al proyecto con un ticket implement.")
+
+    async def _guarded(self, ticket_id: str, work) -> None:
+        """Run a step of a ticket outside its own task, leaving a readable trace if it breaks."""
+        try:
+            await work
+        except TicketStopped:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._fail(ticket_id, f"error interno: {type(exc).__name__}: {exc}")
+
+    async def drain(self) -> None:
+        """Wait for the work left running in the background (asset reviews)."""
+        while self.background:
+            await asyncio.gather(*list(self.background), return_exceptions=True)
+
+    async def _run_asset_job(self, ticket_id: str, spec, info, job_file: Path) -> dict:
+        """Run the job with ComfyUI's Python, as a visible job of the fleet, and read its result."""
+        job_id = self.hub.new_agent_id(f"comfy-{spec.type}", ticket_id)
+        self.hub.fleet.register(job_id, role=f"genera {spec.type}", engine="comfy", model=spec.generator,
+                                ticket_id=ticket_id, cwd=str(job_file.parent),
+                                number=f"J{len([a for a in self.hub.fleet.agents if 'comfy-' in a]) + 1}")
+        argv = self._asset_argv(info, job_file)
+        result: dict = {}
+        log = self.hub.state_dir / "logs" / "assets" / f"{job_id}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        timeout = 3600 if spec.type == "prop" else 1800
+        code: int | None = None
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, cwd=str(job_file.parent), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            assert proc.stdout is not None
+            with log.open("w", encoding="utf-8") as fh:
+                async def read() -> None:
+                    nonlocal result
+                    step = 0
+                    while True:
+                        raw = await proc.stdout.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", errors="replace").rstrip()
+                        fh.write(line + "\n")
+                        if line.startswith("PASO "):
+                            step += 1
+                            self.hub.emit(Ev(E.TOOL_START, shorten(line[5:], 90), {"id": f"paso{step}", "name": "comfy"},
+                                             agent_id=job_id))
+                        elif line.startswith("RESULTADO "):
+                            try:
+                                result = json.loads(line[10:])
+                            except ValueError:
+                                pass
+                await asyncio.wait_for(read(), timeout)
+                code = await proc.wait()
+        except asyncio.TimeoutError:
+            if proc is not None:
+                proc.kill()
+            code, result = 124, {"ok": False, "error": f"tiempo agotado ({timeout // 60} min)"}
+        except OSError as exc:
+            code, result = 127, {"ok": False, "error": str(exc)}
+        if not result:
+            result = {"ok": False, "error": f"el trabajo terminó con código {code} sin resultado; mira {log}"}
+        text = "listo" if result.get("ok") else str(result.get("error", "falló"))
+        self.hub.emit(Ev(E.RESULT, shorten(text, 80), {"ok": bool(result.get("ok")), "text": text, "error": text},
+                         agent_id=job_id))
+        self.hub.emit(Ev(E.EXIT, shorten(text, 80), {"code": code, "ok": bool(result.get("ok"))}, agent_id=job_id))
+        return result
+
+    def _asset_argv(self, info, job_file: Path) -> list[str]:
+        """The command that runs one asset job: the job script, with ComfyUI's own Python."""
+        if self.asset_argv is not None:
+            return self.asset_argv(job_file)
+        from .. import assets
+
+        return [str(info.python), str(assets.JOB_SCRIPT), str(job_file)]
+
+    async def _review_asset(self, ticket: Ticket, review: ReviewReq, spec, out: Path, result: dict) -> dict | None:
+        images = list(result.get("review_images") or [])
+        criteria = ""
+        if ticket.acceptance_criteria:
+            criteria = "## Dirección de arte y criterios\n" + "\n".join(f"- {c}" for c in ticket.acceptance_criteria) + "\n\n"
+        brief = (
+            f"# Revisión de un recurso generado {ticket.id}: {ticket.title}\n\n"
+            f"Un modelo de imagen ({spec.generator}) generó un recurso de tipo «{spec.type}» llamado {spec.name}. "
+            "Estás en su carpeta, en solo lectura. Míralo y juzga si sirve para lo que se pidió.\n\n"
+            f"## Lo que se pidió\n{ticket.brief.strip() or spec.prompt}\n\n{criteria}"
+            "## Qué mirar\nAbre con tu herramienta de leer archivos cada una de estas imágenes (son todas: no hace "
+            "falta listar la carpeta):\n"
+            + "\n".join(f"- {name}" for name in images) +
+            "\n\nLos datos medidos están en `resultado.json` (triángulos, costura de las texturas, tiempos).\n"
+            + context.readonly_tools(review.engine, ask=False, unchecked="summary") +
+            "\n## Cómo entregar\nResponde solo con el objeto JSON del esquema pedido. En `items`, una entrada por imagen: "
+            "si sirve y por qué, en una frase concreta (forma, proporciones, materiales, costuras visibles, defectos de "
+            "la malla, dirección de arte). `best` es el archivo de la mejor variante, si hay varias. "
+            "No apruebes lo que no hayas abierto.\n")
+        outcome = await self._run_agent(ticket.id, review, brief, cwd=out, mode=MODE_READONLY, schema=ASSET_VERDICT)
+        verdict = outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text)
+        if not outcome.ok or not isinstance(verdict, dict) or "verdict" not in verdict:
+            self._fail(ticket.id, f"{review.role} no entregó una revisión con el formato pedido")
+            return None
+        lines = [f"# Revisión de {review.label()}: {verdict.get('verdict')}", "", str(verdict.get("summary") or ""), ""]
+        for item in verdict.get("items") or []:
+            lines.append(f"- **{item.get('file')}**: {'sirve' if item.get('usable') else 'no sirve'}. {item.get('reason', '')}")
+        if verdict.get("best"):
+            lines += ["", f"Mejor variante: {verdict['best']}"]
+        report = out / f"revision_{review.role}.md"
+        atomic_write_text(report, "\n".join(lines) + "\n")
+        ticket = self.hub.mailbox.get(ticket.id)
+        ticket.verdicts.append({"reviewer": review.label(), "mode": "asset", "round": ticket.round,
+                                "verdict": verdict.get("verdict"), "summary": shorten(verdict.get("summary") or "", 300),
+                                "findings": sum(1 for i in verdict.get("items") or [] if not i.get("usable")),
+                                "verified": 0, "report": str(report), "best": verdict.get("best"),
+                                "independence": f"comprobada: generó {spec.generator}, revisa {review.model}"})
+        self.hub.mailbox.save(ticket)
+        return verdict
+
+    async def _gates(self, ticket: Ticket, worktree: Path, base: str) -> tuple[str | None, str]:
+        """Deterministic checks. Returns (reason, details); reason is None when everything passed."""
+        dirty = await gitops.status_porcelain(worktree)
+        files = await gitops.changed_files(worktree, base)
+        if not files and not dirty:
+            return "nothing", ""
+        if dirty:
+            return "quedan cambios sin commit", "Archivos sin confirmar:\n" + "\n".join(dirty[:40])
+        problem = await self._bring_validators(ticket.id, worktree)
+        if problem:
+            return "conflict", problem
+        clash, moved = await self._catch_up(ticket, worktree, base)
+        if clash:
+            return "conflict", clash
+        if moved:
+            base = moved
+            files = await gitops.changed_files(worktree, base)
+        bad = out_of_scope(files, ticket.scope.allowed_write_globs, ticket.scope.forbidden_paths)
+        if bad:
+            return "hay archivos fuera del alcance del ticket", "Deshaz estos cambios:\n" + "\n".join(f"- {b}" for b in bad[:40])
+        names = list(ticket.gates) + [n for n, g in self.hub.profile.gates.items()
+                                      if g.default and n not in ticket.gates and n not in ticket.skip_gates
+                                      and ticket.kind != "validator"]   # its tests do not compile yet, on purpose
+        from . import evidencia
+
+        proved: list[dict] = []
+        skipped: list[str] = []
+
+        def keep() -> None:
+            # what this pass proved, for the reviewer (core/evidencia.py): kept whether it passed or not
+            now = self.hub.mailbox.get(ticket.id)
+            now.evidence, now.evidence_skipped = proved, skipped
+            self.hub.mailbox.save(now)
+
+        for name in names:
+            gate = self.hub.profile.gates.get(name)
+            if gate is None:
+                return f"la compuerta «{name}» no está definida en el perfil", ""
+            if gate.when and not any(_glob(f, pattern) for f in files for pattern in gate.when):
+                skipped.append(name)
+                continue            # the change does not touch what this gate checks
+            command = gate.cmd.replace("{base}", base)
+            started = time.time()
+            code, tail = await self._run_gate(ticket.id, name, command, worktree, gate.timeout_min * 60)
+            ok = code in gate.ok_exit
+            proved.append(evidencia.record(name, code, time.time() - started, self._gate_text.pop(ticket.id, tail),
+                                           worktree, started, ok))
+            if not ok:
+                keep()
+                return f"la compuerta «{name}» falló (código {code})", f"Últimas líneas de la salida:\n```\n{tail}\n```"
+        keep()
+        return None, ""
+
+    async def _backup_commit(self, ticket_id: str, worktree: Path) -> None:
+        """agy's sandbox sometimes cannot write in .git/worktrees, and its author ends with its work uncommitted
+        (the Maestro had to commit it by hand and requeue it). orq commits it for the author, in
+        the ticket's branch, so the gates and the review see it. A real limit of agy, not of the model."""
+        dirty = await gitops.status_porcelain(worktree)
+        if not dirty:
+            return
+        ticket = self.hub.mailbox.get(ticket_id)
+        await gitops.git(worktree, "add", "-A")
+        message = (f"chore({ticket_id.lower()}): {ticket.title[:60]}\n\n"
+                   "Commit de orq: el autor de agy no pudo confirmar sus cambios.")
+        code, out, err = await gitops.git(worktree, "commit", "-q", "-m", message, timeout=300)
+        if code == 0:
+            self.hub.note(f"{ticket_id}: el autor de agy dejó {len(dirty)} cambio(s) sin confirmar; orq los confirmó en su rama")
+        else:
+            await gitops.git(worktree, "reset", "-q")
+            self.hub.note(f"{ticket_id}: no se pudieron confirmar los cambios del autor de agy: {(err or out).strip()[:200]}")
+
+    async def _bring_validators(self, ticket_id: str, worktree: Path) -> str:
+        """The tests a validator wrote for this ticket, into its branch (before, the Maestro had to ask each
+        author to cherry-pick them). Returns what clashed, if anything."""
+        ticket = self.hub.mailbox.get(ticket_id)
+        if ticket.kind not in ("implement", "spike"):
+            return ""
+        for other in self.hub.mailbox.list():
+            if other.kind != "validator" or (other.validates or "").upper() != ticket.id or other.id in ticket.brought:
+                continue
+            if other.state != M.AWAITING_HUMAN or not other.scope.branch or not other.base:
+                continue                    # not delivered yet: it is brought at the next pass of the gates
+            tip = other.delivered_commit or await gitops.rev_parse(self.hub.profile.root, other.scope.branch)
+            if not tip:
+                continue
+            code, out, err = await gitops.git(worktree, "cherry-pick", "--allow-empty", f"{other.base}..{tip}", timeout=300)
+            if code != 0:
+                _, clashing, _ = await gitops.git(worktree, "diff", "--name-only", "--diff-filter=U")
+                await gitops.git(worktree, "cherry-pick", "--abort")
+                return (f"las pruebas del validador {other.id} chocan con la rama de {ticket.id} en "
+                        f"{', '.join(clashing.split()[:10]) or (err or out).strip()[:200]}: decide cómo juntarlas")
+            now = self.hub.mailbox.get(ticket_id)
+            now.brought.append(other.id)
+            self.hub.mailbox.save(now)
+            try:
+                self.hub.mailbox.transition(other.id, M.DONE, f"sus pruebas van ya en la rama de {ticket.id}")
+            except MailboxError:
+                pass
+            self.hub.note(f"{ticket.id}: trae las pruebas del validador {other.id}; sus compuertas las ejecutan")
+        return ""
+
+    async def _catch_up(self, ticket: Ticket, worktree: Path, base: str) -> tuple[str, str | None]:
+        """When the project's branch moved since the ticket started, put the ticket's commits on top of it, so that
+        the gates and the review see what would be integrated (a ticket that started from a main that moved
+        could get approved for a diff that no longer applied). Returns (what clashes, the new base)."""
+        spec = self.hub.profile.integrate
+        if not spec.catch_up or not base:
+            return "", None
+        root = self.hub.profile.root
+        target = spec.branch or await gitops.current_branch(root)
+        if not target or target == "HEAD":
+            return "", None
+        tip = await gitops.rev_parse(root, target)
+        if not tip or tip == base:
+            return "", None
+        code, _, _ = await gitops.git(worktree, "merge-base", "--is-ancestor", tip, "HEAD")
+        if code == 0:
+            return "", None                 # already on top of it
+        code, _, _ = await gitops.git(worktree, "merge-base", "--is-ancestor", base, tip)
+        if code != 0:
+            return "", None                 # the project's branch was rewritten: not orq's to guess
+        code, out, err = await gitops.git(worktree, "rebase", "--onto", tip, base, timeout=300)
+        if code != 0:
+            _, clashing, _ = await gitops.git(worktree, "diff", "--name-only", "--diff-filter=U")
+            await gitops.git(worktree, "rebase", "--abort")
+            files = ", ".join(clashing.split()[:12]) or (err or out).strip()[:300]
+            return (f"{target} avanzó desde que empezó {ticket.id} y su rama choca con él en: {files}. Decide si el autor "
+                    f"lo rehace sobre {target} (una nota y vuelta a la cola) o se resuelve a mano."), None
+        now = self.hub.mailbox.get(ticket.id)
+        now.base = tip
+        self.hub.mailbox.save(now)
+        self.hub.note(f"{ticket.id}: {target} había avanzado; su rama se puso al día encima de {tip[:7]} sin choques")
+        return "", tip
+
+    async def _gate_locks(self, ticket_id: str, name: str, on_wait=None) -> list[str]:
+        """Take the locks a gate declares, waiting for them; returns those this gate took (and must give back).
+        Locks the ticket or its integration already holds are left to them. Whoever holds ``main`` takes
+        these after it, never the other way round, so two of them never wait for each other."""
+        from . import locks
+
+        gate = self.hub.profile.gates.get(name)
+        wanted = [n.strip().lower() for n in (gate.locks if gate else []) if n.strip()]
+        if not wanted:
+            return []
+        holder = self._lock_holder(ticket_id)
+        mine = [n for n in wanted if not ((h := locks.holder_of(n)) is not None and h.holder == holder)]
+        said = ""
+        while mine:
+            ok, why = locks.take_all(mine, holder, f"{ticket_id} compuerta {name}"[:80], pid=os.getpid())
+            if ok:
+                self.waiting.pop(ticket_id, None)
+                self.hub.note(f"{ticket_id}: la compuerta «{name}» toma {', '.join(mine)}")
+                if said and on_wait is not None:
+                    on_wait("")
+                break
+            self.waiting[ticket_id] = why
+            if why != said:
+                said = why
+                self.hub.note(f"{ticket_id}: la compuerta «{name}» espera: {why}")
+                if on_wait is not None:
+                    on_wait(why)
+            await asyncio.sleep(float(os.environ.get("ORQ_LOCK_POLL", "20")))
+        return mine
+
+    async def _run_gate(self, ticket_id: str, name: str, cmd: str, worktree: Path, timeout: float,
+                        on_wait=None) -> tuple[int, str]:
+        """Run one gate command as a visible job and return (exit code, tail of its output), holding the locks
+        the gate declares while it runs."""
+        from . import locks
+
+        taken = await self._gate_locks(ticket_id, name, on_wait)
+        try:
+            return await self._run_gate_now(ticket_id, name, cmd, worktree, timeout)
+        finally:
+            if taken:
+                locks.release_all(taken, self._lock_holder(ticket_id))
+                self.hub.note(f"{ticket_id}: la compuerta «{name}» suelta {', '.join(taken)}")
+
+    async def _run_gate_now(self, ticket_id: str, name: str, cmd: str, worktree: Path, timeout: float) -> tuple[int, str]:
+        job_id = self.hub.new_agent_id(f"gate-{name}", ticket_id)
+        self.hub.fleet.register(job_id, role=f"trabajo: {name}", engine="-", model="-", ticket_id=ticket_id,
+                                cwd=str(worktree), number=f"J{len([a for a in self.hub.fleet.agents if 'gate-' in a]) + 1}")
+        command = cmd.replace("{wt}", str(worktree)).replace("{root}", str(self.hub.profile.root))
+        self.hub.emit(Ev(E.TOOL_START, shorten(redact(command), 80), {"id": "gate", "name": "gate", "shell": True}, agent_id=job_id))
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                command, cwd=str(worktree),
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+                code = proc.returncode or 0
+            except asyncio.TimeoutError:
+                _kill_tree(proc.pid)        # the shell and what it started (a build that would keep files open)
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                out, code = b"tiempo agotado", 124
+        except OSError as exc:
+            out, code = str(exc).encode(), 127
+        text = redact(out.decode("utf-8", errors="replace"))
+        self._gate_text[ticket_id] = text           # the whole output, for the reviewer's evidence
+        log = self.hub.state_dir / "logs" / "gates" / f"{job_id}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(text, encoding="utf-8")
+        tail = "\n".join(text.splitlines()[-60:])
+        ok = code == 0
+        self.hub.emit(Ev(E.RESULT, f"código {code}", {"ok": ok, "text": f"código {code}", "error": f"código {code}"}, agent_id=job_id))
+        self.hub.emit(Ev(E.EXIT, f"código {code}", {"code": code, "ok": ok}, agent_id=job_id))
+        return code, tail
+
+
+ASSET_VERDICT: dict = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["APPROVE", "REQUEST_CHANGES"]},
+        "summary": {"type": "string"},
+        "best": {"type": "string"},
+        "items": {"type": "array", "items": {"type": "object", "properties": {
+            "file": {"type": "string"}, "usable": {"type": "boolean"}, "reason": {"type": "string"}},
+            "required": ["file", "usable", "reason"]}},
+    },
+    "required": ["verdict", "summary", "items"],
+}
+
+
+def _asset_summary(spec, result: dict) -> str:
+    """The delivery note of an asset ticket: what was made, with the numbers that matter in the engine."""
+    lines = [f"# {spec.name} ({spec.type}, generado con {spec.generator})", ""]
+    if spec.type == "prop":
+        mesh = result.get("fbx_mesh") or result.get("mesh") or {}
+        islands = mesh.get("uv_islands", (result.get("mesh") or {}).get("uv_islands"))
+        lines.append(f"Malla de {mesh.get('triangles', '?')} triángulos (objetivo {spec.faces}), "
+                     f"{islands if islands is not None else '?'} islas de UV, "
+                     f"mapas de {spec.size}: {', '.join(result.get('maps', []))}.")
+        if result.get("fbx"):
+            lines.append(f"FBX: {result['fbx']}" + (f", medidas {mesh.get('size_m')} m" if mesh.get("size_m") else "") + ".")
+    elif spec.type == "decal":
+        for variant in result.get("variants", []):
+            lines.append(f"- {variant['variant']} ({spec.size}): cubre {variant.get('coverage', '?')} del cuadro, "
+                         f"alfa en el borde {variant.get('border_alpha', '?')} (0 = sin borde cuadrado). "
+                         f"Archivos: {', '.join(variant['files'])}")
+    elif spec.type in ("texture", "trim"):
+        for variant in result.get("variants", []):
+            seam, lum = variant.get("seam", {}), variant.get("luminance", {})
+            sizes = " y ".join(str(s) for s in variant.get("sizes", []))
+            lines.append(f"- {variant['variant']} ({sizes}): salto en la costura {seam.get('x')} × {seam.get('y')} "
+                         f"(1 = invisible); luminancia media {lum.get('mean', '?')}, juntas {lum.get('p2', '?')}. "
+                         f"Archivos: {', '.join(variant['files'])}")
+    else:
+        lines.append("Conceptos: " + ", ".join(result.get("files", [])))
+    lines += ["", f"Tiempo {result.get('total_seconds', '?')} s; memoria pico de la tarjeta {result.get('vram_peak_mb', '?')} MB."]
+    lines += [f"- {note}" for note in result.get("notes", [])]
+    return "\n".join(lines) + "\n"
+
+
+def _json_from_text(text: str) -> dict | None:
+    """Recover a JSON object from a reply that wrapped it in prose or a code fence."""
+    if not text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
+    candidates = [fenced.group(1)] if fenced else []
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None

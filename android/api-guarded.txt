@@ -1,0 +1,61 @@
+# Usos de la plataforma posteriores a Android 9 (SDK 28) que una persona ha leído y están detrás de
+# una comprobación de Build.VERSION.SDK_INT. tools/ApiCheck.java falla la construcción si aparece uno
+# que no esté aquí, y avisa si alguno de estos ya no se usa.
+#
+# Formato: <clase de la app> <clase o miembro de Android> <SDK desde el que existe>
+
+# Door.biometric(): rama SDK_INT >= 30, y rama SDK_INT == 29 (canAuthenticate() sin argumentos)
+tech/novaia/orq/Door android/hardware/biometrics/BiometricManager 29
+tech/novaia/orq/Door android/hardware/biometrics/BiometricManager$Authenticators 30
+tech/novaia/orq/Door android/hardware/biometrics/BiometricManager.canAuthenticate()I 29
+tech/novaia/orq/Door android/hardware/biometrics/BiometricManager.canAuthenticate(I)I 30
+# Door.ask() y Door.generate(): if (SDK_INT >= 30); antes, botón de cancelar y validez -1
+tech/novaia/orq/Door android/hardware/biometrics/BiometricPrompt$Builder.setAllowedAuthenticators(I)Landroid/hardware/biometrics/BiometricPrompt$Builder; 30
+tech/novaia/orq/Door android/security/keystore/KeyGenParameterSpec$Builder.setUserAuthenticationParameters(II)Landroid/security/keystore/KeyGenParameterSpec$Builder; 30
+
+# Notify.locked(): setAuthenticationRequired solo con SDK_INT >= 31 (antes, la pantalla bloqueada enseña el aviso público, sin botones)
+tech/novaia/orq/Notify android/app/Notification$Action$Builder.setAuthenticationRequired(Z)Landroid/app/Notification$Action$Builder; 31
+
+# MainActivity.drawBehindBars(), holderInsets() y paddedInsets(): solo se llaman con edgeToEdge, que exige SDK_INT >= 30
+tech/novaia/orq/MainActivity android/graphics/Insets 29
+tech/novaia/orq/MainActivity android/graphics/Insets.NONE 29
+tech/novaia/orq/MainActivity android/graphics/Insets.bottom 29
+tech/novaia/orq/MainActivity android/graphics/Insets.left 29
+tech/novaia/orq/MainActivity android/graphics/Insets.of(IIII)Landroid/graphics/Insets; 29
+tech/novaia/orq/MainActivity android/graphics/Insets.right 29
+tech/novaia/orq/MainActivity android/graphics/Insets.top 29
+tech/novaia/orq/MainActivity android/view/Window.setDecorFitsSystemWindows(Z)V 30
+tech/novaia/orq/MainActivity android/view/Window.setNavigationBarContrastEnforced(Z)V 29
+tech/novaia/orq/MainActivity android/view/Window.setStatusBarContrastEnforced(Z)V 29
+tech/novaia/orq/MainActivity android/view/WindowInsets$Builder 29
+tech/novaia/orq/MainActivity android/view/WindowInsets$Builder.<init>(Landroid/view/WindowInsets;)V 29
+tech/novaia/orq/MainActivity android/view/WindowInsets$Builder.build()Landroid/view/WindowInsets; 29
+tech/novaia/orq/MainActivity android/view/WindowInsets$Builder.setInsets(ILandroid/graphics/Insets;)Landroid/view/WindowInsets$Builder; 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.displayCutout()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.ime()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.mandatorySystemGestures()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.navigationBars()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.systemBars()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.systemGestures()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets$Type.tappableElement()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsets.getInsets(I)Landroid/graphics/Insets; 30
+tech/novaia/orq/MainActivity android/view/WindowInsets.isVisible(I)Z 30
+
+# NoticeService.foreground(): if (SDK_INT >= 34), con el tipo specialUse
+tech/novaia/orq/NoticeService tech/novaia/orq/NoticeService.startForeground(ILandroid/app/Notification;I)V 29
+
+# Saver.begin(): if (SDK_INT >= 29); en Android 9, la carpeta propia y FilesProvider
+tech/novaia/orq/Saver android/provider/MediaStore$Downloads 29
+tech/novaia/orq/Saver android/provider/MediaStore$Downloads.getContentUri(Ljava/lang/String;)Landroid/net/Uri; 29
+
+# Dictation.kind() y begin(): el reconocimiento en el teléfono solo con SDK_INT >= 31; antes, el servicio de reconocimiento normal
+tech/novaia/orq/Dictation android/speech/SpeechRecognizer.isOnDeviceRecognitionAvailable(Landroid/content/Context;)Z 31
+tech/novaia/orq/Dictation android/speech/SpeechRecognizer.createOnDeviceSpeechRecognizer(Landroid/content/Context;)Landroid/speech/SpeechRecognizer; 31
+# Dictation.choose() y download(): solo con SDK_INT >= 33 (begin() y download() lo comprueban); antes, el idioma pedido tal cual
+tech/novaia/orq/Dictation android/speech/RecognitionSupport 33
+tech/novaia/orq/Dictation android/speech/RecognitionSupport.getInstalledOnDeviceLanguages()Ljava/util/List; 33
+tech/novaia/orq/Dictation android/speech/RecognitionSupport.getSupportedOnDeviceLanguages()Ljava/util/List; 33
+tech/novaia/orq/Dictation android/speech/RecognitionSupportCallback 33
+tech/novaia/orq/Dictation android/speech/SpeechRecognizer.checkRecognitionSupport(Landroid/content/Intent;Ljava/util/concurrent/Executor;Landroid/speech/RecognitionSupportCallback;)V 33
+tech/novaia/orq/Dictation android/speech/SpeechRecognizer.triggerModelDownload(Landroid/content/Intent;)V 33

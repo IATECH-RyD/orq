@@ -1,0 +1,248 @@
+"""Which models each CLI can run, discovered at run time where possible."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import time
+from dataclasses import dataclass, field
+
+from .. import paths
+from ..config import EFFORTS
+from .labs import lab_of
+
+#: Claude Code has no command that lists models; these are its documented aliases.
+CLAUDE_MODELS: list[tuple[str, str]] = [
+    ("fable", "Claude Fable 5.2"),
+    ("opus", "Claude Opus 5.5"),
+    ("sonnet", "Claude Sonnet 5.5"),
+    ("haiku", "Claude Haiku 5.5"),
+]
+
+_EFFORT_SUFFIX = re.compile(r"^(?P<family>.+)-(?P<effort>low|medium|high|xhigh|max)$")
+_EFFORT_END = re.compile(r"-(low|medium|high|xhigh|max)$")
+_LABEL_EFFORT = re.compile(r"\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$")
+
+
+@dataclass
+class ModelChoice:
+    """One row of the model picker: a model and the efforts it accepts."""
+
+    engine: str
+    model: str            # what the user picks; for agy, the family without the effort
+    label: str
+    efforts: list[str] = field(default_factory=list)
+    #: for agy: effort -> concrete model id
+    ids: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def lab(self) -> str:
+        return lab_of(self.model)
+
+    def resolve(self, effort: str | None) -> str:
+        """Concrete model id to pass to the CLI."""
+        if self.engine != "agy" or not self.ids:
+            return self.model
+        if effort and effort in self.ids:
+            return self.ids[effort]
+        for preferred in ("high", "medium", "low"):
+            if preferred in self.ids:
+                return self.ids[preferred]
+        return next(iter(self.ids.values()))
+
+
+def parse_agy_models(text: str) -> list[tuple[str, str]]:
+    """``agy models`` prints ``id<TAB>label`` lines after a status line."""
+    out = []
+    for line in text.splitlines():
+        if "\t" not in line:
+            continue
+        model_id, label = line.split("\t", 1)
+        model_id = model_id.strip()
+        if model_id and " " not in model_id:
+            out.append((model_id, label.strip()))
+    return out
+
+
+def group_agy(models: list[tuple[str, str]]) -> list[ModelChoice]:
+    """Fold ``gemini-4-neon-high`` and its siblings into one choice with efforts."""
+    families: dict[str, ModelChoice] = {}
+    for model_id, label in models:
+        m = _EFFORT_SUFFIX.match(model_id)
+        if m:
+            family, effort = m.group("family"), m.group("effort")
+            choice = families.setdefault(
+                family, ModelChoice("agy", family, _LABEL_EFFORT.sub("", label))
+            )
+            choice.ids[effort] = model_id
+        else:
+            families[model_id] = ModelChoice("agy", model_id, label, ids={"": model_id})
+    for choice in families.values():
+        choice.efforts = [e for e in EFFORTS if e in choice.ids]
+    return list(families.values())
+
+
+def claude_choices() -> list[ModelChoice]:
+    return [ModelChoice("claude", m, label, list(EFFORTS)) for m, label in CLAUDE_MODELS]
+
+
+def _cache_file():
+    return paths.data_dir() / "cache" / "agy-models.json"
+
+
+def cached_agy_models(max_age_s: float = 24 * 3600) -> list[tuple[str, str]] | None:
+    try:
+        data = json.loads(_cache_file().read_text(encoding="utf-8"))
+        if time.time() - data["ts"] <= max_age_s:
+            return [tuple(x) for x in data["models"]]
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+async def fetch_agy_models(timeout: float = 30) -> list[tuple[str, str]]:
+    """Run ``agy models``. Empty list when agy is missing or the call fails."""
+    exe = shutil.which("agy")
+    if not exe:
+        return []
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe, "models",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (OSError, asyncio.TimeoutError):
+        return []
+    models = parse_agy_models(out.decode("utf-8", errors="replace"))
+    if models:
+        from .mailbox import atomic_write_text
+
+        atomic_write_text(_cache_file(), json.dumps({"ts": time.time(), "models": models}))
+    return models
+
+
+def ollama_choices() -> list[ModelChoice]:
+    """Models installed in the local Ollama server. Empty when it is not running."""
+    from ..adapters.ollama import get_json, is_derived
+
+    out = []
+    for entry in (get_json("/api/tags", timeout=1.5) or {}).get("models") or []:
+        name = entry.get("name")
+        if not name or is_derived(name):
+            continue        # a copy orq made to load a model with more context is not another model
+        details = entry.get("details") or {}
+        size = (entry.get("size") or 0) / 2 ** 30
+        label = " ".join(x for x in (details.get("parameter_size"), details.get("quantization_level"), f"{size:.0f} GB") if x)
+        shown = get_json("/api/show", timeout=1.5, payload={"model": name}) or {}
+        capabilities = shown.get("capabilities") or []
+        if "tools" not in capabilities:
+            continue        # without tool calls it cannot read a file, let alone edit one
+        efforts = ["low", "medium", "high", "xhigh"] if "thinking" in capabilities else []
+        out.append(ModelChoice("ollama", name, f"local · {label}", efforts))
+    return out
+
+
+def codex_choices() -> list[ModelChoice]:
+    """OpenAI through the Codex CLI, when it is installed. ``codex`` means the model the person's ChatGPT
+    account uses by default; any other name is passed to Codex as is."""
+    import shutil
+    if not shutil.which("codex"):
+        return []
+    return [ModelChoice("codex", "codex", "Codex (modelo de tu cuenta)", ["low", "medium", "high", "xhigh"])]
+
+
+_installed: tuple[float, list[str]] = (0.0, [])
+
+
+def installed_quota_engines(max_age_s: float = 300) -> list[str]:
+    """The engines with a quota that this computer can run (claude, agy, codex), found as ``orq doctor`` finds
+    them: their CLI on the PATH. Kept a few minutes: the phone's state asks for it every couple of seconds."""
+    global _installed
+    from ..adapters import get_adapter
+    from ..config import QUOTA_ENGINES
+
+    now = time.monotonic()
+    if _installed[0] and now - _installed[0] < max_age_s:
+        return list(_installed[1])
+    found = [engine for engine in QUOTA_ENGINES if get_adapter(engine).executable()]
+    _installed = (now, found)
+    return list(found)
+
+
+async def all_choices(refresh: bool = False) -> list[ModelChoice]:
+    """Everything the picker can offer: Claude aliases, agy's live catalogue and local models."""
+    agy = None if refresh else cached_agy_models()
+    if agy is None:
+        agy = await fetch_agy_models()
+    if not agy:
+        agy = cached_agy_models(max_age_s=10 * 365 * 24 * 3600) or []
+    local = await asyncio.to_thread(ollama_choices)
+    return claude_choices() + group_agy(agy) + codex_choices() + local
+
+
+def resolve_model(engine: str, model: str, effort: str | None) -> str:
+    """Concrete id for the CLI. For agy, ``gemini-4-neon`` + ``high`` -> ``gemini-4-neon-high``."""
+    if engine != "agy":
+        return model
+    if _EFFORT_SUFFIX.match(model):
+        return model
+    known = cached_agy_models(max_age_s=10 * 365 * 24 * 3600) or []
+    for choice in group_agy(known):
+        if choice.model == model:
+            return choice.resolve(effort)
+    return f"{model}-{effort}" if effort else model
+
+
+_VERSION_TAIL = re.compile(r"(-\d+)+$")
+
+
+def model_tag(model: str, effort: str | None = None) -> str:
+    """Short name of a model with its effort: ``opus high``, ``neon high``, ``flash low``."""
+    name = model
+    tail = _EFFORT_END.search(name)
+    if tail:
+        effort = effort or tail.group(1)
+        name = name[: tail.start()]
+    for prefix in ("gemini-pro-", "gemini-", "claude-"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    name = re.sub(r"^\d+(\.\d+)?-", "", name)       # "4-neon" -> "neon", "3.8-flash" -> "flash"
+    name = _VERSION_TAIL.sub("", name) or model      # "opus-5-5" -> "opus"
+    return f"{name} {effort}" if effort else name
+
+
+def model_problem(engine: str, model: str) -> str | None:
+    """Why ``engine:model`` cannot run, with what it probably meant; None when it can, or when orq cannot
+    tell (agy's list not fetched yet, Ollama off). Without it, a wrong name in a profile (``claude:sonnet-5-5``)
+    is found only when the agent that uses it fails with api_error."""
+    import difflib
+
+    if engine == "claude":
+        names = [m for m, _ in CLAUDE_MODELS]
+        if model in names or re.match(r"^claude-[a-z]+-\d", model):
+            return None
+        near = difflib.get_close_matches(model.split("-")[0], names, n=1) or difflib.get_close_matches(model, names, n=1)
+        return (f"Claude no conoce el modelo «{model}»: usa un alias ({', '.join(names)}) o un id completo "
+                f"(claude-opus-5-5)" + (f". ¿Querías «{near[0]}»?" if near else ""))
+    if engine == "agy":
+        known = cached_agy_models(max_age_s=10 * 365 * 24 * 3600) or []
+        if not known:
+            return None
+        ids = {m for m, _ in known}
+        families = {c.model for c in group_agy(known)}
+        if model in ids or model in families:
+            return None
+        near = difflib.get_close_matches(model, sorted(families | ids), n=2)
+        return (f"agy no tiene el modelo «{model}» (orq models los lista)" + (f". ¿Querías {' o '.join(f'«{n}»' for n in near)}?" if near else ""))
+    if engine == "ollama":
+        names = [c.model for c in ollama_choices()]
+        if not names or model in names or model.split(":")[0] in {n.split(":")[0] for n in names}:
+            return None
+        near = difflib.get_close_matches(model, names, n=1)
+        return f"Ollama no tiene «{model}» instalado" + (f". ¿Querías «{near[0]}»?" if near else "")
+    return None

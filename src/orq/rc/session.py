@@ -1,0 +1,343 @@
+"""`orq rc`: the whole session without the terminal interface, and the wiring both ways of running share.
+
+``Remote`` joins a bridge to its channel for whoever runs the session. ``Session`` is that "whoever"
+when there is no interface: the Maestro, the scheduler and the queue, driven only from the phone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+from pathlib import Path
+
+from ..config import MaestroSpec, Profile, RcSpec
+from ..core import events as E, models as M
+from ..core.events import Ev
+from ..core.hub import Hub, LaunchRefused
+from ..core.labs import badge
+from ..core.maestro import MaestroSession
+from ..core.mailbox import MailboxError, atomic_write_text
+from ..core.scheduler import Scheduler
+from . import VERSION, wake
+from .bridge import Bridge, Host
+from .devices import Book
+from .link import Channel, Link
+from .seal import House
+
+#: ticket states the Maestro is told about when a ticket it created reaches them
+SETTLED = (M.AWAITING_HUMAN, M.ESCALATED, M.FAILED, M.DONE, M.PAUSED_QUOTA)
+
+
+def session_id(pc: str, root: Path) -> str:
+    """Stable for a computer and a project: reopening replaces the session instead of adding one."""
+    return f"{pc}-{hashlib.sha1(str(root.resolve()).lower().encode('utf-8')).hexdigest()[:8]}"
+
+
+def session_title(profile) -> str:
+    """The name the person gave this session (``session.rename`` from the phone); empty: the project's."""
+    try:
+        return str(profile.load_session().get("title") or "").strip()[:60]
+    except Exception:
+        return ""
+
+
+class Remote:
+    """A bridge and its channel to the relay, for one running session."""
+
+    def __init__(self, host: Host, spec: RcSpec) -> None:
+        self.host = host
+        self.spec = spec
+        self.link = Link(spec.url, spec.token)
+        book = Book.load()
+        self.pc = book.pc
+        self.sid = session_id(book.pc, host.hub.profile.root)
+        self.channel: Channel | None = None
+        self.bridge = Bridge(host, self.sid, send=self._send, put_file=self._put_file, redeclare=self._redeclare)
+        self._told = ""
+        #: the house key and this start's own key; both change when a phone is revoked
+        self._house = House.load()
+        self._house_stamp = House.stamp()
+        self._boot = self._house.boot()
+
+    # -- what the bridge is given ------------------------------------------
+
+    def _keys(self) -> None:
+        """Follow the house key on disk: ``orq rc revoke`` changes it from another process, and from that
+        moment nothing may be closed with the old one."""
+        stamp = House.stamp()
+        if stamp != self._house_stamp:
+            self._house_stamp = stamp
+            house = House.load()
+            if house.kid != self._house.kid:
+                self._house, self._boot = house, house.boot()
+
+    def _send(self, to: str, message: dict) -> None:
+        if self.channel is not None:
+            self._keys()
+            self.channel.send(to, self._boot.envelope(self.sid, message))
+
+    def _put_file(self, key: str, path: Path) -> str:
+        """Upload a file sealed with the house key. Returns the name the relay knows it by, which changes
+        with the key: what was sealed for a revoked phone is never served again."""
+        self._keys()
+        house = self._house
+        # keyed with the house's key: the relay, which sees the size and about when, cannot try names against it
+        sealed_key = house.file_name(key)
+        if not self.link.has_file(self.sid, sealed_key):
+            self.link.put_file(self.sid, sealed_key, path, house)
+        return sealed_key
+
+    def _redeclare(self) -> dict:
+        return self.channel.redeclare() if self.channel is not None else {}
+
+    def _announce(self) -> tuple[dict, dict]:
+        from .projects import is_home
+
+        book, house = Book.load(), House.load()
+        devices = {"v": VERSION, **book.declared(house)}
+        card = {"name": self.spec.name, "project": self.host.hub.profile.name}
+        title = session_title(self.host.hub.profile)
+        if title:
+            card["title"] = title           # the name the person gave this session from the phone
+        if is_home(self.host.hub.profile.root):
+            card["home"] = True             # the session orq rc home keeps open, to open the others from
+        opening = {"v": VERSION, "pc": book.pc, "sid": self.sid, "kid": house.kid,
+                   "card": house.card(self.sid, card),
+                   # how the relay may switch this computer on (orq rc wake on); null: it may not
+                   "wake": wake.load()}
+        return devices, opening
+
+    # -- life ----------------------------------------------------------------
+
+    def start(self) -> None:
+        self.channel = Channel(self.link, self.sid, announce=self._announce, on_line=self.bridge.on_line,
+                               on_state=self._on_state, loop=asyncio.get_running_loop())
+        self.channel.start()
+
+    def _on_state(self, online: bool, why: str) -> None:
+        self.bridge.on_state(online, why)
+        text = "conectado al relé" if online else f"sin relé: {why or 'conexión perdida'}"
+        if text != self._told:
+            self._told = text
+            self.host.hub.note(f"Control remoto: {text}." + ("" if online else " orq sigue trabajando y reconecta solo."))
+
+    def tick(self) -> None:
+        self.bridge.tick()
+
+    def status(self) -> str:
+        if self.channel is None:
+            return "sin iniciar"
+        if self.channel.online:
+            watching = len(self.bridge.watchers)
+            return "conectado" + (f" · {watching} mirando" if watching else "")
+        return f"sin relé ({self.channel.last_error or 'conectando'})"
+
+    async def stop(self) -> None:
+        self.bridge.close()
+        channel, self.channel = self.channel, None
+        if channel is not None:
+            await asyncio.to_thread(channel.stop)
+
+
+class Session:
+    """orq without its interface: what ``orq rc`` runs."""
+
+    def __init__(self, profile: Profile, spec: RcSpec, maestro: MaestroSpec | None, *, fresh: bool = False,
+                 conversation: str | None = None, hub: Hub | None = None) -> None:
+        self.profile = profile
+        self.hub = hub or Hub(profile)
+        self.scheduler = Scheduler(self.hub)
+        self.scheduler.watch.maestro = lambda: self._session
+        from ..core.maestro_permits import attach
+        attach(self.hub, lambda: self._session)
+        self._session: MaestroSession | None = None
+        self._states: dict[str, str] = {}
+        self._jobs: set[asyncio.Task] = set()
+        self._stopping = asyncio.Event()
+        self._gpu_reading = False
+        self.remote = Remote(self, spec)
+        if maestro is not None:
+            self._open(maestro, fresh=fresh, conversation=conversation)
+
+    # -- Host ----------------------------------------------------------------
+
+    @property
+    def maestro(self) -> MaestroSession | None:
+        return self._session
+
+    async def say(self, text: str) -> None:
+        if self._session is None:
+            return
+        try:
+            await self._session.send(text)
+        except LaunchRefused as exc:
+            self.hub.note(f"El Maestro no arrancó: {exc}")
+            raise
+
+    async def switch(self, spec: MaestroSpec) -> str:
+        session = self._session
+        if session is None:
+            self._open(spec)
+            return f"Maestro: {spec.label()}"
+        if spec.label() == session.spec.label():
+            return f"El Maestro ya es {spec.label()}"
+        try:
+            how = await session.switch(spec)
+        except Exception as exc:        # the change must never leave the session without a Maestro
+            how = f"El cambio a {spec.label()} no se completó ({exc}); se hará con tu próximo mensaje"
+        text = how[:1].upper() + how[1:].rstrip(".") + "."
+        self.hub.emit(Ev(E.STATUS, text, {"orq": True, "maestro_label": spec.label(), "resumed": True}, agent_id="orq"))
+        return text
+
+    def open_conversation(self, conversation: str | None) -> None:
+        session = self._session
+        if session is None:
+            return
+        spec = session.spec
+        if conversation:
+            # a conversation comes back with the Maestro that held it
+            try:
+                holder = self.hub.conversations.get(conversation).current
+                if holder is not None:
+                    spec = MaestroSpec(engine=holder.engine, model=holder.model, effort=holder.effort)
+            except (MailboxError, ValueError):
+                pass
+        self._open(spec, fresh=conversation is None, conversation=conversation)
+
+    def _open(self, spec: MaestroSpec, *, fresh: bool = False, conversation: str | None = None) -> None:
+        old = self._session
+        session = MaestroSession(self.hub, spec, resume=not fresh, conversation=conversation)
+        if old is not None:
+            old.detach()
+            self._spawn(old.close())
+        self._session = session
+        session.remember()
+        talk = session.conversation
+        name = talk.id + (f" «{talk.title[:50]}»" if talk.title else "")
+        tail = f"conversación nueva ({talk.id})" if not session.resumed else f"continúa la conversación {name}"
+        # This line is also what tells an older orq where each conversation begins in the event log.
+        self.hub.emit(Ev(E.STATUS, f"Maestro: {spec.label()} · {tail}.",
+                         {"orq": True, "maestro_label": spec.label(), "resumed": session.resumed}, agent_id="orq"))
+
+    def _spawn(self, coro) -> None:
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            coro.close()
+            return
+        self._jobs.add(task)
+        task.add_done_callback(self._jobs.discard)
+
+    # -- what the interface does on its clock, done here ------------------------
+
+    def _watch_tickets(self) -> None:
+        """Tell the Maestro when a ticket it created settles, as the interface does."""
+        for ticket in self.hub.mailbox.list():
+            before = self._states.get(ticket.id)
+            self._states[ticket.id] = ticket.state
+            if before is None or before == ticket.state or ticket.state not in SETTLED:
+                continue
+            if self._session is not None and ticket.created_by == "maestro":
+                note = ticket.history[-1].note if ticket.history else ""
+                self._spawn(self._aside(f"[aviso de orq] El ticket {ticket.id} («{ticket.title}») pasó a "
+                                        f"{ticket.state_label()}. {note} Consulta el detalle con `orq ticket show {ticket.id}`."))
+
+    async def _aside(self, text: str) -> None:
+        if self._session is None:
+            return
+        try:
+            await self._session.send(text, internal="aviso")
+        except LaunchRefused as exc:
+            self.hub.note(f"El Maestro no arrancó: {exc}")
+
+    def _write_fleet_file(self, now: float) -> None:
+        """What ``orq status`` reads from another terminal (the Maestro uses it)."""
+        stall = self.profile.limits.stall_minutes * 60
+        agents = [{
+            "number": v.number, "badge": badge(v.lab) if v.engine != "-" else " - ", "role": v.role,
+            "model": v.model + (f" {v.effort}" if v.effort else ""), "ticket": v.ticket_id,
+            "state": v.shown_state(now, stall), "activity": v.activity[:80],
+        } for v in self.hub.fleet.ordered() if v.live or (v.ended and now - v.ended < 300) or v.conversation]
+        try:
+            atomic_write_text(self.hub.state_dir / "fleet.json", json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
+        except OSError:
+            pass
+
+    async def _read_gpu(self) -> None:
+        """Who took the graphics card while a local model works: read off the loop, it is slow."""
+        self._gpu_reading = True
+        try:
+            await asyncio.to_thread(self.hub.gpu_watch)
+        except Exception:
+            pass
+        finally:
+            self._gpu_reading = False
+
+    # -- running -----------------------------------------------------------------
+
+    def stop(self) -> None:
+        self._stopping.set()
+
+    async def run(self) -> int:
+        self._states = {t.id: t.state for t in self.hub.mailbox.list()}
+        interrupted = self.scheduler.reconcile()
+        if interrupted:
+            self.hub.note("Tickets interrumpidos al cerrar la sesión anterior: " + ", ".join(interrupted)
+                          + ". Devuélvelos a la cola si hacen falta.")
+        self.remote.start()
+        last_quota = 0.0
+        ticks = 0
+        try:
+            while not self._stopping.is_set():
+                now = time.time()
+                try:
+                    self.scheduler.tick()
+                except Exception as exc:   # one bad ticket must not stop the queue
+                    self.hub.note(f"Error al planificar: {exc}")
+                ticks += 1
+                if ticks % 2 == 0:
+                    self._watch_tickets()
+                    self._write_fleet_file(now)
+                if ticks % 6 == 0 and not self._gpu_reading:
+                    self._spawn(self._read_gpu())
+                if ticks % 2 == 0:
+                    if self._session is not None:
+                        notice = self._session.context_notice()
+                        if notice:
+                            self.hub.note(notice)
+                if now - last_quota > 180:
+                    last_quota = now
+                    self._spawn(self.hub.refresh_agy_quota())
+                self.remote.tick()
+                try:
+                    await asyncio.wait_for(self._stopping.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await self._close()
+        return 0
+
+    async def _close(self) -> None:
+        for task in list(self.scheduler.active.values()):
+            task.cancel()
+        for task in list(self._jobs):
+            task.cancel()
+        try:
+            await self.remote.stop()
+        except Exception:
+            pass
+        if self._session is not None:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+        try:
+            await self.hub.stop_all()
+        except Exception:
+            pass
+        try:
+            (self.hub.state_dir / "fleet.json").unlink(missing_ok=True)
+        except OSError:
+            pass

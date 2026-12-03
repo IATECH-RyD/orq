@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+: la pantalla de arranque del sistema, en tinta y con el icono de la app (la nova). -->
+<resources>
+    <style name="Orq" parent="Orq.Base">
+        <item name="android:windowSplashScreenBackground">@color/ink</item>
+    </style>
+</resources>

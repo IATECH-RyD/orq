@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+uv.lock.bak
+.orq/
+
+# el relé de orq rc: sus datos, sus modelos de voz y sus secretos no se versionan
+relay/data/
+relay/models/
+relay/.env
+.claude/

@@ -1,0 +1,100 @@
+{
+ "about": "Respuestas conocidas del protocolo de orq rc, versión 2 (docs/protocolo-rc.md, §2, §5, §6, §10). Las escribe tests/test_rc_vectors.py; el cliente web y la app de Android se comprueban contra ellas.",
+ "pairing": {
+  "secret": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "pc": "9f2c41aa07b3",
+  "dev": "a1b2c3d4e5f6",
+  "sid": "9f2c41aa07b3-5e1d0c77",
+  "A": "sgmDnTzCTu7K5Yp4noMWifduMPjN6lABMXFfTbWyxZ0",
+  "A_sha256": "49ed43aced11b74d2f0caabe435c729bce2a1d37ef707187cdab26d323db1403",
+  "K_hex": "935d30648ffd42821c5dad8b12d89d7c613373d5105e36447589419348e3e7e6",
+  "E_hex": "d4f2b4a5edaf702e0c724566ee12eee6b35df2b8b462600eb5b05d55d393ae41"
+ },
+ "house": {
+  "kid": "5e1d0c77",
+  "MK_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "wrap": {
+   "nonce_hex": "505152535455565758595a5b",
+   "aad": "orq-rc-2 wrap\n9f2c41aa07b3\na1b2c3d4e5f6\n5e1d0c77",
+   "sealed": "UFFSU1RVVldYWVpbUClyZcGnZsTgpbu6wZCHnOQZHRgW2vus0iPdickB_XfrvMvIeYKWjVPLqnJjSnI1"
+  }
+ },
+ "boot": {
+  "id": "0f1e2d3c4b5a6978",
+  "k": "5e1d0c77.0f1e2d3c4b5a6978",
+  "CK_hex": "93c769a6d67a7d12dadf3cf68a108279917d795575b410cd160f5c7ee9886631",
+  "aad": "orq-rc-2 msg\n9f2c41aa07b3-5e1d0c77\n5e1d0c77.0f1e2d3c4b5a6978",
+  "envelopes": [
+   {
+    "counter": 1,
+    "clear": {
+     "t": "snapshot",
+     "v": 2,
+     "project": {
+      "name": "reservas"
+     },
+     "notice": "12:03  T-012 te espera ñ"
+    },
+    "envelope": {
+     "t": "x",
+     "k": "5e1d0c77.0f1e2d3c4b5a6978",
+     "c": "AAAAAAAAAAAAAAABNK2redFLOmzHaVwvoXiRRCVh67DVfcy0UqZ-vTIlTKtwyhDQNALOynhMOuZdodtbc3mrqQu8Bgi7r0KvEys2ElyNDitINMiXALJHlVcEShAdAJJIdDHK04Bw2EEDWbBu9OE9yZTY3jZ0",
+     "as": "snapshot"
+    }
+   },
+   {
+    "counter": 2,
+    "clear": {
+     "t": "notice",
+     "id": "awaiting-T-012-1764300000",
+     "event": "awaiting",
+     "title": "T-012 te espera",
+     "text": "aprobado por el revisor",
+     "ticket": "T-012"
+    },
+    "envelope": {
+     "t": "x",
+     "k": "5e1d0c77.0f1e2d3c4b5a6978",
+     "c": "AAAAAAAAAAAAAAACsKMfcw4GGMyAp2ZTd-_fhcPH_ev2iCWSymF_KwdWagwNp1Xk76C33p4TNOowq2W-rRSgiY7EOv6erW7vm1CkCPdmI31Wx4YD89g92FJepsDNXYBqyJ1KEN2XPcLHydMZl4s9qopf0sGmp90cYu3WMuiM7amMSwpzwlxCdjy5qL8s2K98buod2myf6ARHYnGG4k0-RsgoHM_lfIOUBnA",
+     "as": "notice",
+     "id": "8b4f07dba62fb4ada5fc6d7333ef8195"
+    }
+   }
+  ]
+ },
+ "order": {
+  "n": 1764300123456,
+  "clear": "{\"op\":\"say\",\"text\":\"hola, Maestro: ¿cómo va T-012?\"}",
+  "nonce_hex": "6465666768696a6b6c6d6e6f",
+  "aad": "orq-rc-2 order\n9f2c41aa07b3-5e1d0c77\na1b2c3d4e5f6\n1764300123456",
+  "body": "ZGVmZ2hpamtsbW5vZkh49i7vUe1QoDlkW4wkcV4Z5fDjuqyG0yWJJA55jI03nZbbu9DWB1vpTQwNdIFzKwgNDL21BPiMGMVseY2pvlTXo_pbjQ",
+  "sig": "e7af655b0e22230eddca19679127cfde61d2365f19de852ddd914bba82368240"
+ },
+ "card": {
+  "clear": "{\"name\": \"PC de escritorio\", \"project\": \"reservas\"}",
+  "key_hex": "d1b2762f4f63544e67f43707539c74ebddf0b777dd2421f768b33ebe9b4fa84c",
+  "aad": "orq-rc-2 card\n9f2c41aa07b3-5e1d0c77",
+  "nonce_hex": "78797a7b7c7d7e7f80818283",
+  "sealed": "eHl6e3x9fn-AgYKDHvv4AtZVSKaj8VnUrAFciaRuC6TCOquWMKBx1P3WTtkJi2dbHvKJPzEMb5JwwnizqETKoxWx3P3HMinTp1Bkr-57yg"
+ },
+ "files": [
+  {
+   "clear_b64u": "",
+   "salt_hex": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7",
+   "key_hex": "ce003923564d50983d65b8e2e37b61e0ffe6a9288e1ff579d09524933380bbea",
+   "sealed_b64u": "T1JRRjIKyMnKy8zNzs_Q0dLT1NXW1-yjw-mcb4l97vPI67r6ezE"
+  },
+  {
+   "clear_b64u": "IyBJbmZvcm1lCgpUb2RvIGJpZW46IMOxIOKckwo",
+   "salt_hex": "c8c9cacbcccdcecfd0d1d2d3d4d5d6d7",
+   "key_hex": "ce003923564d50983d65b8e2e37b61e0ffe6a9288e1ff579d09524933380bbea",
+   "sealed_b64u": "T1JRRjIKyMnKy8zNzs_Q0dLT1NXW1yQEhmu4RGFuRmZ6pJoZgn6JcnNRz3A6E54205-GPys2YN0jG8CTI-GZ1dZXiw"
+  }
+ ],
+ "door_app": {
+  "rp": "orq.ejemplo.net",
+  "challenge": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "signed_register": "orq-door-1\nregister\norq.ejemplo.net\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "signed_assert": "orq-door-1\nassert\norq.ejemplo.net\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+ }
+}

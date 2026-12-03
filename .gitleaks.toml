@@ -1,0 +1,62 @@
+# gitleaks: las reglas por defecto, y permitidos solo los secretos DE PRUEBA conocidos.
+#
+# Cada permiso exige a la vez la regla, el archivo y el valor exacto: otro valor en el mismo archivo, o el
+# mismo valor en otro, sigue siendo un hallazgo. Si cambian los vectores del protocolo, hay que apuntar
+# aquí los valores nuevos. tests/test_rc_vectors.py no necesita permiso: construye su secreto con
+# bytes(range(32)), sin literal.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Vectores fijos del protocolo: el secreto son los bytes 0..31 y las claves se derivan de él"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|[/\\])docs[/\\]protocolo-rc-vectores\.json$''']
+regexes = [
+  '''^AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8$''',
+  '''^d1b2762f4f63544e67f43707539c74ebddf0b777dd2421f768b33ebe9b4fa84c$''',
+  '''^ce003923564d50983d65b8e2e37b61e0ffe6a9288e1ff579d09524933380bbea$''',
+]
+
+[[allowlists]]
+description = "La autocomprobación del cliente web: el mismo secreto de los bytes 0..31 y lo que sale de él"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|[/\\])relay[/\\]web[/\\]selftest\.js$''']
+regexes = [
+  '''^AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8$''',
+  '''^sgmDnTzCTu7K5Yp4noMWifduMPjN6lABMXFfTbWyxZ0$''',
+  '''^49ed43aced11b74d2f0caabe435c729bce2a1d37ef707187cdab26d323db1403$''',
+]
+
+# Los dos siguientes no disparan hoy con gitleaks 8.30; quedan dados de alta para otras versiones.
+[[allowlists]]
+description = "Tokens del relé inventados para sus pruebas"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|[/\\])relay[/\\]test[/\\][^/\\]+\.test\.ts$''']
+regexes = [
+  '''^un-token-largo-de-prueba$''',
+  '''^el-token-del-ordenador-0123456789$''',
+]
+
+[[allowlists]]
+description = "Credenciales falsas con las que se prueba que orq las oculta"
+targetRules = ["generic-api-key", "github-pat", "aws-access-token", "private-key"]
+condition = "AND"
+paths = ['''(^|[/\\])tests[/\\]test_redact\.py$''']
+regexTarget = "match"
+regexes = [
+  '''ghp_abcdefghijklmnopqrstuvwxyz0123''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY''',
+  '''MIIEow\\nIBAAKC''',
+]
+
+[[allowlists]]
+description = "Capturas saneadas por tools/publico/sanear_fixtures.py: los api_message_id ya son inventados (msg-f-<8 hex>)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|[/\\])tests[/\\]fixtures[/\\][^/\\]+\.ndjson$''']
+regexes = ['''^msg-f-[0-9a-f]{8}$''']

@@ -1,0 +1,11 @@
+{
+  "name": "orq-relay",
+  "private": true,
+  "type": "module",
+  "description": "El relé de orq rc. Sin dependencias: solo lo que trae Bun.",
+  "scripts": {
+    "start": "bun src/server.ts",
+    "test": "bun test",
+    "test:node": "node --test test/"
+  }
+}

@@ -1,0 +1,91 @@
+# orq-relay en tu servidor, como servicio propio.
+#   docker compose up -d --build
+# No publica puertos en el host: el proxy de delante llega a orq-relay:8000 por la red externa edge-net
+# (su nombre real se da con ORQ_EDGE_NET en .env, si no se llama así).
+
+name: orq
+
+services:
+  relay:
+    build: .
+    image: orq-relay
+    container_name: orq-relay
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      ORQ_RELAY_DATA: /data
+      ORQ_RELAY_PORT: "8000"
+    volumes:
+      - ./data:/data
+    deploy:
+      resources:
+        limits:
+          # En reposo (Bun.serve, un WebSocket y SQLite en WAL) ronda los 30 MB (cifra orientativa).
+          # Falta medirlo bajo carga: una subida de vídeo, una transcripción de 25 MB, varios teléfonos.
+          memory: 256M
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default      # la red interna del proyecto: por aquí habla con orq-voz
+      - edge-net     # la del proxy de delante
+
+  # Encender el ordenador desde el teléfono (Wake-on-LAN). El relé está en una red de Docker y un
+  # broadcast suyo no sale del host: deja el pedido en ./data/wake y este servicio, con la red del host,
+  # manda el paquete mágico a la red de la casa. No escucha en ningún puerto ni guarda secretos. Solo hace
+  # falta con ORQ_RELAY_WAKE=on en .env; sin eso no tiene nada que leer.
+  wake:
+    image: orq-relay
+    container_name: orq-wake
+    restart: unless-stopped
+    command: ["bun", "src/wake.ts"]
+    environment:
+      ORQ_WAKE_DIR: /wake
+    volumes:
+      - ./data/wake:/wake
+    network_mode: host
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      - relay
+
+  # La voz: whisper.cpp con CUDA (relay/voz/). Un supervisor en Bun carga el modelo al primer pedido y
+  # lo suelta tras VOZ_INACTIVO_MIN minutos sin uso. Cifras orientativas en una placa ARM con GPU NVIDIA y 8 GB
+  # compartidos (large-v3-turbo-q5_0): carga en 1-2 s, una frase de unos 13 s en 1-1,5 s, ~1 GB con el modelo
+  # cargado y unos 25 MB sin él.
+  # Solo en la red interna: no tiene autenticación propia y edge-net puede compartirla cualquier otro
+  # servicio del servidor. El relé funciona sin él; con él, ORQ_VOICE_URL=http://orq-voz:8080 en .env.
+  # El modelo va en ./models (huggingface.co/ggerganov/whisper.cpp, ggml-large-v3-turbo-q5_0.bin).
+  voz:
+    build: ./voz
+    image: orq-voz
+    container_name: orq-voz
+    restart: unless-stopped
+    runtime: nvidia          # NVIDIA_VISIBLE_DEVICES ya va en la imagen; sin este runtime falta libcuda.so.1
+    environment:
+      VOZ_INACTIVO_MIN: "10"
+    volumes:
+      - ./models:/models:ro
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    networks:
+      - default
+
+networks:
+  edge-net:
+    external: true
+    name: ${ORQ_EDGE_NET:-edge-net}   # la red de Docker del proxy, ya creada

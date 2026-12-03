@@ -1,0 +1,4 @@
+# Solo src/ y web/ entran en la imagen.
+*
+!src
+!web

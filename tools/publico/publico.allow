@@ -1,0 +1,83 @@
+# Lo que sale en la copia pública de orq (tools/publico/exportar.py).
+#
+# Es una LISTA BLANCA: un archivo que no casa no sale. Un archivo nuevo fuera de estas carpetas no se
+# publica hasta que alguien lo añada aquí a propósito. El guion lee esta lista del commit que exporta,
+# así que un cambio en ella no vale hasta que está en un commit.
+#
+# Un glob por línea. `*` y `?` no cruzan carpetas; `**` sí. `!glob` excluye dentro de lo permitido: gana
+# siempre, esté donde esté, y excluir una carpeta excluye lo que lleva dentro.
+#
+# Aparte de esta lista, todo lo que haya en publico/ sale en la raíz de la copia y sustituye al archivo
+# del mismo nombre. El README.md de la raíz solo puede salir de ahí (publico/README.md).
+
+# ---- orq ----------------------------------------------------------------------------------------------
+src/**
+# Las pruebas, con sus CLI falsos (tests/fakes/) y sus capturas de protocolo saneadas (tests/fixtures/).
+# Sin ellos las pruebas no corren; tests/fakes/demo_capturas.py además regenera las capturas.
+tests/**
+pyproject.toml
+# Para que quien instale la copia tenga las mismas versiones con las que se probó.
+uv.lock
+
+# ---- el relé y el cliente web ---------------------------------------------------------------------------
+relay/src/**
+relay/web/**
+relay/test/**
+relay/voz/**
+relay/Dockerfile
+relay/docker-compose.yml
+# Lo necesita `docker compose build`: sin él entrarían en el contexto de la imagen data/, models/ y .env.
+relay/.dockerignore
+relay/README.md
+relay/.env.example
+relay/package.json
+# Hoy no hay ninguno: si aparece, hace falta para construir.
+relay/tsconfig*.json
+
+# ---- la app de Android ----------------------------------------------------------------------------------
+android/**
+!android/build/**
+
+# ---- la marca -------------------------------------------------------------------------------------------
+# android/build.ps1 saca de aquí los iconos y las fuentes del APK.
+marca/**
+!marca/escena/capturas/**
+!marca/muestra.png
+
+# ---- documentos -----------------------------------------------------------------------------------------
+# Uno por uno: los demás de docs/ son planes y propuestas internas.
+docs/arquitectura.md
+docs/protocolo-rc.md
+# Lo leen tests/test_rc_vectors.py, relay/test/web-seal.test.ts y android/test.ps1.
+docs/protocolo-rc-vectores.json
+docs/manual-app.md
+docs/evaluacion-modelos.md
+docs/generadores.md
+docs/iphone.md
+docs/capturas/**
+!docs/capturas/propuesta-*
+
+# ---- la raíz --------------------------------------------------------------------------------------------
+LICENSE
+.gitignore
+.gitleaks.toml
+
+# ---- la propia exportación ------------------------------------------------------------------------------
+# tests/test_exportar.py y tests/test_sanear_fixtures.py los usan, y quien contribuya ve qué se publica y con qué compuertas.
+tools/publico/exportar.py
+tools/publico/publico.allow
+tools/publico/sanear_fixtures.py
+
+# ---- nunca, aunque caiga dentro de una carpeta permitida ------------------------------------------------
+!**/.env
+!**/.env.local
+!**/.env.*.local
+!**/*.keystore
+!**/*.jks
+!**/*.pem
+!**/*.p12
+!**/*.ulf
+!**/credentials*.json
+!**/__pycache__
+!**/*.pyc
+!**/node_modules

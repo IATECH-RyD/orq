@@ -1,0 +1,459 @@
+"""The brief each agent receives. What is not in the brief, the agent does not know.
+
+A brief has two parts: what the ticket asks, and a reading list. The reading list is where the
+project's knowledge is rationed: the profile says which files every agent needs, which only an
+author or a reviewer needs, and which belong to one area of the code, so an agent is not handed
+what it will never use.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..config import Profile
+from .kit import kit_for, role_brief, rules_for, skill_index
+from .models import ReviewReq, Ticket
+from .review import _glob
+
+#: instruction files a CLI may load on its own from the working folder
+INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
+
+#: which of them each engine loads by itself. Measured: Claude Code loads CLAUDE.md unless it runs
+#: in bare mode, which is how local models run; agy 1.5.13 loads AGENTS.md and not CLAUDE.md.
+LOADS = {"claude": ("CLAUDE.md",), "agy": ("AGENTS.md",), "codex": ("AGENTS.md",), "ollama": ()}
+
+
+def unloaded_instructions(root: Path, engine: str) -> list[str]:
+    """The project's instruction files this engine does not load by itself, so that a Gemini agent reads the
+    CLAUDE.md a Claude agent gets, and the other way round. A file with the same text as one the engine
+    loads (an AGENTS.md copied from CLAUDE.md) adds nothing and is left out."""
+    loaded = LOADS.get(engine, ())
+
+    def text(name: str) -> str:
+        try:
+            return (root / name).read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    seen = {text(name) for name in loaded if (root / name).is_file()}
+    out = []
+    for name in INSTRUCTION_FILES:
+        if name in loaded or not (root / name).is_file():
+            continue
+        if text(name) and text(name) not in seen:
+            out.append(name)
+            seen.add(text(name))
+    return out
+
+
+def estimate_tokens(text: str) -> int:
+    return len(text) // 4
+
+
+@dataclass
+class Reading:
+    """What an agent is told to read before it starts."""
+
+    files: list[str] = field(default_factory=list)
+    #: named by the profile or the ticket, but not in the project
+    missing: list[str] = field(default_factory=list)
+    #: estimated size of the files, in tokens
+    tokens: int = 0
+    #: short text that goes with the list: the role the agent plays, the project's skills index
+    notes: str = ""
+
+
+def _static_prefix(pattern: str) -> str:
+    for index, char in enumerate(pattern):
+        if char in "*?[":
+            return pattern[:index]
+    return pattern
+
+
+def _touches(item: str, pattern: str) -> bool:
+    """True when ``item`` (a file, or a glob of files a ticket may write) falls under ``pattern``."""
+    item, pattern = item.replace("\\", "/"), pattern.replace("\\", "/")
+    if not any(char in item for char in "*?["):
+        return _glob(item, pattern)
+    a, b = _static_prefix(item), _static_prefix(pattern)
+    return a.startswith(b) or b.startswith(a)
+
+
+def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engine: str = "claude",
+                 persona: str | None = None,
+                 touched: list[str] | None = None) -> Reading:
+    """Files for one agent of a ticket, in the order they should be read.
+
+    ``kind`` is ``author``, ``reviewer`` or ``research``. ``touched`` is what the agent works on:
+    the files a change modified, or the globs an author is allowed to write.
+    """
+    spec = profile.context
+    wanted: list[str] = []
+
+    def add(items: list[str]) -> None:
+        for item in items:
+            name = str(item).strip().replace("\\", "/")
+            if name and name not in wanted:
+                wanted.append(name)
+
+    add(spec.always)
+    add(getattr(spec, kind, []) or [])
+    add(spec.roles.get(role, []))
+    for pattern, files in spec.paths.items():
+        if any(_touches(item, pattern) for item in touched or []):
+            add(files)
+    given = [_inside_project(str(item).strip(), profile.root).replace("\\", "/") for item in ticket.context_files]
+    add(given)
+
+    # What the project already had for its agents, once adopted (core/kit.py): each engine gets only
+    # what it cannot load by itself, and only the part this task needs.
+    notes = ""
+    found = kit_for(profile)
+    if found is not None:
+        spec_kit = profile.kit
+        if spec_kit.rules:
+            add(rules_for(found, touched, engine))
+        chosen = found.role(persona) if persona and spec_kit.roles else None
+        if chosen is not None and engine != "claude":
+            add([chosen.path])
+            notes += role_brief(found, chosen)
+        if spec_kit.skills and engine != "claude" and kind in ("author", "research"):
+            notes += skill_index(found, wanted=chosen.skills if chosen else None)
+        if spec_kit.memories and kind == "research":
+            # notes as files to consult (a role's memory folder is named in its role brief instead)
+            add([path for path, _ in found.memories
+                 if (Path(path) if Path(path).is_absolute() else profile.root / path).is_file()])
+
+    if engine in ("agy", "codex") and kind == "author":
+        # Measured with agy 1.5.14: its command rules match the whole command line, so `cd <folder>; git
+        # status` is denied even when `git *` is allowed, and the author ends without changing anything.
+        notes += ("\n## Cómo ejecutar comandos\nYa estás en la carpeta de trabajo: no uses `cd`. Ejecuta un comando "
+                  "por llamada, sin encadenar con `;`, `&&` ni tuberías. No hagas push, merge, rebase ni reset --hard: "
+                  "trabajas en tu propia rama y la persona fusiona.\n")
+
+    # An engine that does not load the project's own instructions is pointed at them, so that every
+    # agent starts from the same rules whatever CLI runs it.
+    for name in reversed(unloaded_instructions(profile.root, engine)):
+        if name not in wanted:
+            wanted.insert(0, name)
+
+    reading = Reading(notes=notes, tokens=estimate_tokens(notes))
+    for name in wanted:
+        if any(_glob(name, pattern) for pattern in profile.never_read):
+            continue
+        path = Path(name) if Path(name).is_absolute() else profile.root / name
+        try:
+            size = path.stat().st_size if path.is_file() else None
+        except OSError:
+            size = None
+        if size is None:
+            # A ticket may name a file its author is about to create, or a URL: pass it on as written.
+            if name in given:
+                reading.files.append(name)
+            else:
+                reading.missing.append(name)
+            continue
+        reading.files.append(name)
+        reading.tokens += size // 4
+    return reading
+
+
+def _inside_project(name: str, root: Path) -> str:
+    """A path given in full, made relative when it is in the project: an author works on its own copy (a
+    worktree), where the main checkout's absolute path is outside its folder and is denied."""
+    path = Path(name)
+    if not path.is_absolute():
+        return name
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return name
+
+
+def outside_dirs(ticket: Ticket, root: Path) -> list[Path]:
+    """Folders of a ticket's context files that are outside the project (a report in orq's deliveries)."""
+    found: list[Path] = []
+    for name in ticket.context_files:
+        if not Path(name).is_absolute() or _inside_project(name, root) != name:
+            continue
+        try:
+            path = Path(name).resolve()
+            folder = path.parent if path.is_file() else (path if path.is_dir() else None)
+        except OSError:
+            folder = None
+        if folder is not None and folder not in found:
+            found.append(folder)
+    return found
+
+
+def _never_read(profile: Profile) -> str:
+    if not profile.never_read:
+        return ""
+    return "No leas ni cites estas rutas: " + ", ".join(profile.never_read) + ".\n"
+
+
+def _criteria(ticket: Ticket) -> str:
+    if not ticket.acceptance_criteria:
+        return ""
+    return "\n## Criterios de aceptación\n" + "\n".join(f"- {c}" for c in ticket.acceptance_criteria) + "\n"
+
+
+def _context(ticket: Ticket, reading: Reading | None) -> str:
+    files = reading.files if reading is not None else ticket.context_files
+    notes = reading.notes if reading is not None else ""
+    if not files:
+        return notes
+    return "\n## Lee antes de empezar\n" + "\n".join(f"- {p}" for p in files) + "\n" + notes
+
+
+#: how an agent says it cannot go on without a permission it does not have (read by core/scheduler.py)
+PERMISSION_MARK = "BLOQUEADO POR PERMISO:"
+
+#: words in a read-only ticket that ask for something only a writer can deliver (orq ticket new checks them)
+_NEEDS_WRITER = re.compile(
+    r"\b(captur\w*|screenshots?|png|jpe?g|gif|preview|prototip\w*|headless|ejecut\w*|instal\w*|compil\w*|"
+    r"descarg\w*|gener(?:a|ar|e)\s+(?:un|una|el|la|los|las)\s+(?:archivo|html|imagen|script)\w*)\b",
+    re.IGNORECASE)
+
+
+def needs_writer(text: str) -> list[str]:
+    """What in a read-only ticket's text looks like a deliverable a read-only agent cannot make."""
+    found: list[str] = []
+    for match in _NEEDS_WRITER.finditer(text or ""):
+        word = match.group(0).lower()
+        if word not in found:
+            found.append(word)
+    return found
+
+
+#: how an author answers a correction it cannot make: one line, so nobody rereads a whole turn to learn it
+NO_CHANGES_MARK = "SIN CAMBIOS:"
+
+
+#: where a read-only agent that cannot list folders (agy) finds every file of its copy
+FILE_INDEX = ".orq/ARCHIVOS.txt"
+
+
+def _marked(text: str, mark: str) -> str | None:
+    """The mark on the first line that says something: an agent is told to start with it, and a report that only
+    quotes the mark further down (an audit of orq itself) must not escalate."""
+    for line in (text or "").splitlines():
+        cleaned = line.strip().strip("*_`>#- ").strip()
+        if not cleaned:
+            continue
+        return (cleaned[len(mark):].strip(" *_`") or "sin detalle") if cleaned.upper().startswith(mark) else None
+    return None
+
+
+def permission_asked(text: str) -> str | None:
+    """The line where an agent says what permission it lacks, if it said so."""
+    return _marked(text, PERMISSION_MARK)
+
+
+#: what follows the mark when nothing was blocked: «BLOQUEADO POR PERMISO: nada» must not escalate
+_NOTHING = re.compile(r"^(?:ningún permiso|ningun permiso|no hay(?: nada)?|no aplica|nada|ninguno|ninguna|ningun|ningún|"
+                      r"none|nothing|n/?a|sin detalle|sin bloqueos?|sin permisos?(?: pendientes)?|no|-+|—|–)"
+                      r"(?=$|[\s.,;:()!¡¿?\-—])", re.IGNORECASE)
+
+
+def says_nothing(detail: str | None) -> bool:
+    """Whether what follows the permission mark says that nothing was blocked («nada», «ninguno», «-»...)."""
+    if detail is None:
+        return False
+    text = detail.strip().strip("*_`'\"«»").strip()
+    if not text:
+        return True
+    found = _NOTHING.match(text)
+    if not found:
+        return False
+    # «no» alone is nothing; «no puedo ejecutar npm» is a real request
+    return found.group(0).lower() != "no" or not re.search(r"[A-Za-zÁÉÍÓÚáéíóúñÑ]", text[found.end():])
+
+
+def blocked_by(text: str, denials: list[dict]) -> str | None:
+    """Why an agent's work stops for a permission, from what was really denied and what it says.
+
+    A denial is a fact (the CLI's ``permission_denials``, or orq answering «Rechazar»); the mark is the agent's
+    word. The mark with nothing after it, and no denial, is no request at all. A denial the agent did not
+    mention still counts only if it says it is blocked: an agent that went around a denial and finished
+    has nothing to ask."""
+    asked = permission_asked(text)
+    if asked is None:
+        return None
+    seen = "; ".join(dict.fromkeys(
+        f"{d.get('tool') or '?'} {str(d.get('what') or d.get('reason') or '').strip()}".strip()[:120]
+        for d in denials or [] if isinstance(d, dict)))
+    if says_nothing(asked):
+        return f"denegado: {seen}" if seen else None
+    return f"{asked}" + (f" (denegado: {seen})" if seen else "")
+
+
+def no_changes(text: str) -> str | None:
+    """Why an author made no change in a correction round, if it said so in its header."""
+    return _marked(text, NO_CHANGES_MARK)
+
+
+def _ask_dont_work_around(what_you_have: str, *, live: bool = False) -> str:
+    if live:
+        # Claude Code hands what its rules do not allow to orq, which asks the person (core/permissions.py)
+        return (
+            "\n## Tus herramientas\n" + what_you_have +
+            "Lo que no está ahí no se deniega solo: orq se lo pregunta a la persona y esperas su respuesta en el mismo "
+            "turno. Pide solo lo que el encargo necesita, de uno en uno y sin encadenar comandos. Si te lo rechaza, no "
+            "lo reintentes ni busques un rodeo; si sin eso no puedes terminar, entrega lo que tengas y empieza tu "
+            f"respuesta con una línea `{PERMISSION_MARK} <qué necesitas exactamente y para qué>`.\n"
+        )
+    return (
+        "\n## Tus herramientas\n" + what_you_have +
+        "Lo que no está ahí se deniega solo: nadie puede aprobarlo mientras trabajas. Si para cumplir el encargo te "
+        "falta un permiso (un comando, la red, una carpeta), no busques un rodeo ni lo reintentes: entrega lo que "
+        f"tengas y empieza tu respuesta con una línea `{PERMISSION_MARK} <qué necesitas exactamente y para qué>`. "
+        "Quien lleva el proyecto decide, y si lo concede continúas en la misma sesión.\n"
+    )
+
+
+def readonly_tools(engine: str, *, ask: bool = True, unchecked: str = "not_checked") -> str:
+    """What a reviewer or a researcher is told about its tools. In orq's records, most denials were read-only
+    agy reviewers running `dir` or `Get-ChildItem` to find what to read."""
+    if engine == "agy":
+        # orq's hook lets an agy reader run what only reads (core/agy_hook.install_reader), the
+        # same reach a Claude reviewer has with Grep and Glob
+        read = ("read_file, y órdenes que solo leen, de una en una y dentro de tu carpeta: `dir`, `Get-ChildItem`, "
+                "`rg`, `Select-String`, `Get-Content`, `git log`/`show`/`diff`/`grep`. La lista de todos los archivos "
+                f"de tu carpeta está también en `{FILE_INDEX}`")
+        have = (f"Solo lees: tienes {read}. No escribes archivos ni ejecutas otras órdenes (python, las pruebas, "
+                "instalar): se deniegan.\n")
+    else:
+        read = "Read, Grep y Glob"
+        have = (f"Solo lees: tienes {read}. No escribes archivos ni ejecutas comandos (ni `dir`, ni `Get-ChildItem`, ni "
+                "python, ni las pruebas): se deniegan.\n")
+    if not ask:
+        return ("\n## Tus herramientas\n" + have + "Lo que no puedas comprobar sin ejecutar algo, dilo en `" + unchecked + "`; "
+                "no lo intentes con un rodeo.\n")
+    return _ask_dont_work_around(have)
+
+
+def _author_tools(profile: Profile, engine: str) -> str:
+    if engine in ("claude", "ollama"):
+        extra = [t for t in profile.author_allowed_tools if t]
+        return (
+            "Lees, buscas, editas y escribes archivos dentro de tu carpeta, y ejecutas git status, diff, log, show, add, "
+            "commit, restore, mv y rm" + (", y además " + ", ".join(f"`{t}`" for t in extra) if extra else "") + ". "
+            + ("Para cualquier otro comando (node, npm, python, un navegador...), la red o una carpeta fuera de la "
+               "tuya, necesitas permiso.\n" if engine == "claude" else
+               "Ningún otro comando (node, npm, python, un navegador...), ni la red, ni leer fuera de tu carpeta salvo "
+               "lo que se te manda leer.\n")
+        )
+    return ("Lees y escribes archivos dentro de tu carpeta y ejecutas comandos en el entorno aislado de tu motor; lo que "
+            "salga de él (la red, otras carpetas) puede denegarse.\n")
+
+
+def research_brief(ticket: Ticket, profile: Profile, reading: Reading | None = None) -> str:
+    return (
+        f"# Encargo {ticket.id}: {ticket.title}\n\n"
+        f"Proyecto «{profile.name}». Trabajas en solo lectura: no modifiques ningún archivo.\n"
+        f"{_never_read(profile)}"
+        f"\n## Qué se pide\n{ticket.brief.strip() or ticket.title}\n"
+        f"{_context(ticket, reading)}{_criteria(ticket)}"
+        + readonly_tools(ticket.author.engine if ticket.author else "claude")
+        + "\n## Entrega\n"
+        "Tu respuesta final es el informe completo, en Markdown y en español. "
+        "Respalda cada afirmación con `archivo:línea` o con el comando y su salida. "
+        "Separa lo que comprobaste de lo que supones, y termina con una sección «Sin verificar».\n"
+    )
+
+
+def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: str, has_diff: bool,
+                 reading: Reading | None = None, has_evidence: bool = False) -> str:
+    if review.mode == "spec_review":
+        task = (
+            "Revisa la especificación indicada antes de que se implemente. Busca: reglas que se contradicen, "
+            "casos sin regla, reglas que no se pueden convertir en una prueba y decisiones tomadas sin respaldo."
+        )
+        what = f"Documento a revisar: `{ticket.target}`.\n"
+    else:
+        task = (
+            "Audita el cambio indicado. Busca defectos reales: errores de lógica, regresiones, casos límite sin cubrir, "
+            "incumplimiento de los criterios y de las reglas del proyecto. No comentes estilo."
+        )
+        what = (
+            "El parche completo está en `.orq/DIFF.patch`.\n" if has_diff else ""
+        ) + (f"Resumen del cambio:\n```\n{stat}\n```\n" if stat else "") + (
+            "Lo que comprobaron las compuertas sobre este mismo commit (resultados y totales de pruebas, no el informe "
+            "del autor) está en `.orq/PRUEBAS.md`: léelo antes de dar un criterio por NOT_CHECKED.\n" if has_evidence else "")
+    return (
+        f"# Revisión independiente {ticket.id}: {ticket.title}\n\n"
+        f"Estás en una copia exportada del commit a revisar, de solo lectura. No conoces la justificación del autor "
+        f"y no la necesitas: juzga lo que hay.\n"
+        f"{_never_read(profile)}"
+        f"\n## Tarea\n{task}\n\n{what}"
+        f"{('## Indicaciones del encargo' + chr(10) + ticket.brief.strip() + chr(10)) if ticket.brief.strip() else ''}"
+        f"{_context(ticket, reading)}{_criteria(ticket)}"
+        + readonly_tools(review.engine, ask=False)
+        + "\n## Cómo entregar\n"
+        "Responde solo con el objeto JSON del esquema pedido.\n"
+        "- Cada hallazgo lleva `file` (ruta relativa a esta carpeta), `line` (número de línea en ese archivo, "
+        "no en el parche) y `quote` (texto copiado literalmente de esa línea). Abre el archivo y comprueba la línea "
+        "antes de citarla: un programa verificará cada cita y descartará las que no coincidan.\n"
+        "- `severity`: blocker (rompe algo o incumple un criterio), major (defecto probable), minor (mejora).\n"
+        "- En `not_checked` pon lo que no pudiste comprobar. Si no hay defectos, `findings` va vacío y el veredicto es APPROVE.\n"
+        "- No inventes hallazgos para parecer útil.\n"
+    )
+
+
+def author_brief(ticket: Ticket, profile: Profile, worktree: str, branch: str, reading: Reading | None = None,
+                 engine: str = "claude") -> str:
+    scope = ""
+    if ticket.scope.allowed_write_globs:
+        scope += "Solo puedes modificar: " + ", ".join(ticket.scope.allowed_write_globs) + ".\n"
+    if ticket.scope.forbidden_paths:
+        scope += "No toques: " + ", ".join(ticket.scope.forbidden_paths) + ".\n"
+    reports = f"Deja además tu informe en `{profile.reports_dir}`.\n" if profile.reports_dir else ""
+    if profile.attachments_dir:
+        reports += (f"- Lo que la persona deba ver y no deba entrar en git (capturas, GIF, vídeos, tablas de medidas) déjalo "
+                    f"en `{profile.attachments_dir}/` de tu carpeta: orq lo recoge al acabar tu turno y se lo enseña. Esa "
+                    f"carpeta siempre puedes usarla, aunque el encargo limite qué archivos modificas.\n")
+    return (
+        f"# Encargo {ticket.id}: {ticket.title}\n\n"
+        f"Proyecto «{profile.name}». Trabajas en la carpeta `{worktree}`, rama `{branch}`. Usa rutas dentro de esa carpeta.\n"
+        f"{_never_read(profile)}{scope}"
+        f"\n## Qué se pide\n{ticket.brief.strip() or ticket.title}\n"
+        f"{_context(ticket, reading)}{_criteria(ticket)}"
+        "\n## Reglas\n"
+        "- Haz commits en esta rama con lo que termines. No hagas push ni fusiones ramas.\n"
+        "- Si algo del encargo es ambiguo, elige la opción más conservadora y dilo en la entrega.\n"
+        "- No arranques ComfyUI ni Ollama ni uses su API: si hace falta generar un recurso, dilo en la entrega.\n"
+        f"{reports}"
+        + "".join(f"- {rule.strip()}\n" for rule in profile.author_rules if rule.strip())
+        + _ask_dont_work_around(_author_tools(profile, engine), live=engine in ("claude", "agy"))
+        + "\n## Entrega\n"
+        "Tu respuesta final resume qué hiciste, qué comprobaste y cómo (comando y resultado), qué queda abierto "
+        "y qué lecciones dejarías a quien toque esta zona después. No afirmes nada que no hayas comprobado.\n"
+    )
+
+
+def rework_message(reason: str, details: str) -> str:
+    return (
+        f"El trabajo no pasó: {reason}.\n\n{details.strip()}\n\n"
+        "Corrige solo esto, vuelve a comprobar y haz commit. No reescribas lo que ya estaba bien.\n\n"
+        f"Si no puedes corregirlo, no lo intentes con un rodeo ni repitas tu informe anterior: responde solo con una "
+        f"línea `{NO_CHANGES_MARK} <por qué, en pocas palabras>` (o `{PERMISSION_MARK} ...` si es un permiso). "
+        "orq se lo pasa a quien decide sin otra ronda."
+    )
+
+
+_NOTE_PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.\w{1,6}|(?:[\w.-]+/){2,})")
+
+
+def paths_outside_scope(text: str, allowed: list[str]) -> list[str]:
+    """Paths a note names that the ticket's ``--allow`` globs do not cover; nothing when it has none."""
+    if not allowed:
+        return []
+    out = []
+    for found in _NOTE_PATH.findall((text or "").replace("\\", "/")):
+        path = found.strip("/") + ("/x" if found.endswith("/") else "")
+        if not any(_glob(path, glob) for glob in allowed) and found not in out:
+            out.append(found)
+    return out

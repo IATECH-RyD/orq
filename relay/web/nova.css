@@ -1,0 +1,89 @@
+/* Nova IA — la esencia visual, para la web de orq (relay/web) y cualquier página nuestra.
+ *
+ * Fuente de la marca: la web de Nova IA. Los valores de aquí son los de
+ * esa web, tal cual.
+ *
+ * Las fuentes van servidas desde el propio sitio (la CSP del relé es 'self'): copiar
+ * fuentes/web/ junto a este archivo, o ajustar las rutas de los @font-face.
+ */
+
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('fuentes/web/space-grotesk-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('fuentes/web/space-grotesk-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('fuentes/web/space-grotesk-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('fuentes/web/inter-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('fuentes/web/inter-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('fuentes/web/inter-latin-600-normal.woff2') format('woff2'); }
+
+:root {
+  /* Fondos: la tinta de marca y dos superficies encima. */
+  --nova-ink: #080b10;          /* fondo de marca */
+  --nova-surface: #10151e;
+  --nova-surface-2: #182231;
+  --nova-glass: rgba(16, 21, 30, 0.72);   /* superficie translúcida de la web de Nova IA */
+  --nova-line: rgba(234, 240, 247, 0.09);
+  --nova-line-strong: rgba(234, 240, 247, 0.22);
+
+  /* Texto */
+  --nova-text: #eaf0f7;
+  --nova-text-bright: #f4fbff;  /* el "NOVA" del logotipo */
+  --nova-muted: #8695aa;
+
+  /* La luz de la nova: el acento y su hielo. Usar con mesura: es la luz, no el fondo. */
+  --nova-accent: #22d3ee;       /* cian: "IA", foco, selección, lo activo */
+  --nova-ice: #c9f6fd;          /* el brillo blanco-cian del centro */
+  --nova-accent-print: #0e7490; /* el acento sobre fondo claro o papel */
+
+  /* Estados (de la web de Nova IA) */
+  --nova-error: #fb7185;
+  --nova-error-soft: #fda4af;
+
+  --nova-font-display: 'Space Grotesk', 'Segoe UI', system-ui, sans-serif; /* títulos, logotipo, etiquetas */
+  --nova-font-body: 'Inter', 'Segoe UI', system-ui, sans-serif;            /* texto corrido */
+  --nova-font-mono: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+  --nova-gutter: clamp(16px, 5vw, 48px);
+  --nova-radius-pill: 999px;
+}
+
+/* ── La nova que late ─────────────────────────────────────────────────────────
+ * El símbolo con brillo pulsante, igual que la cabecera de la web de Nova IA:
+ * 3,4 s, ease-in-out, infinito; drop-shadow cian que crece y un toque de hielo.
+ * Ponerla sobre el SVG de logo/novaia-mark-light.svg (en línea o como <img>). */
+.nova { display: block; flex: none; animation: nova-pulse 3.4s ease-in-out infinite; }
+@keyframes nova-pulse {
+  0%, 100% { filter: drop-shadow(0 0 1.5px rgba(34, 211, 238, 0.35)); }
+  50% { filter: drop-shadow(0 0 7px rgba(34, 211, 238, 0.85)) drop-shadow(0 0 2px rgba(201, 246, 253, 0.9)); }
+}
+/* Variante "trabajando": el mismo latido, más rápido, para cuando el agente está pensando. */
+.nova.is-busy { animation-duration: 1.6s; }
+
+/* ── El logotipo como texto vivo ──────────────────────────────────────────────
+ * <span class="nova-word">Nova <span class="nova-ia">IA</span></span>
+ * Space Grotesk 500, mayúsculas, tracking 0,02 em, "IA" en el acento. */
+.nova-word { font-family: var(--nova-font-display); font-weight: 500; letter-spacing: 0.02em;
+  text-transform: uppercase; color: var(--nova-text-bright); }
+.nova-ia { color: var(--nova-accent); }
+
+/* ── Detalles de la casa ─────────────────────────────────────────────────── */
+::selection { background: var(--nova-accent); color: var(--nova-ink); }
+:focus-visible { outline: 2px solid var(--nova-accent); outline-offset: 2px; }
+/* Etiqueta pequeña sobre un título (la web de Nova IA): */
+.nova-eyebrow { font-family: var(--nova-font-display); font-size: 0.72rem; font-weight: 500;
+  letter-spacing: 0.18em; text-transform: uppercase; color: var(--nova-accent); }
+/* Píldora (la web de Nova IA): */
+.nova-pill { display: inline-flex; align-items: center; gap: 0.55rem; font-family: var(--nova-font-display);
+  font-size: 0.74rem; font-weight: 500; letter-spacing: 0.14em; text-transform: uppercase; color: var(--nova-muted);
+  background: var(--nova-glass); border: 1px solid var(--nova-line); border-radius: var(--nova-radius-pill);
+  padding: 0.55rem 1rem; transition: color 0.2s, border-color 0.2s; }
+.nova-pill:hover { color: var(--nova-text); border-color: var(--nova-line-strong); }
+
+/* Movimiento reducido: la nova queda fija, con el brillo a medio camino. */
+@media (prefers-reduced-motion: reduce) {
+  .nova { animation: none; filter: drop-shadow(0 0 4px rgba(34, 211, 238, 0.6)); }
+}

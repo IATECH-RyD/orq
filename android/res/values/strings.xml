@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app" translatable="false">orq</string>
+
+    <string name="ok">Entendido</string>
+    <string name="cancel">Cancelar</string>
+    <string name="retry">Reintentar</string>
+
+    <!-- la primera pantalla -->
+    <string name="pair_title">Empareja este teléfono</string>
+    <string name="pair_how">En tu ordenador ejecuta %1$s y escanea el código con la cámara.</string>
+    <string name="pair_paste">O pega aquí el enlace de emparejamiento</string>
+    <string name="pair">Emparejar</string>
+    <string name="pair_foot">El teléfono hablará solo con el servidor que elijas, cifrado de extremo a extremo.\norq %1$s</string>
+    <string name="pair_ask">¿Emparejar este teléfono?</string>
+    <string name="pair_ask_text">Servidor:\n%1$s\n\nEste teléfono se conectará a ese servidor para manejar orq en tu ordenador. Comprueba que el nombre es el de tu relé: si no lo reconoces, cancela.</string>
+    <string name="pair_ask_again">Servidor:\n%1$s\n\nEste teléfono ya está emparejado con ese servidor. Se emparejará de nuevo con el código que acabas de abrir.</string>
+    <string name="pair_other_relay">Este teléfono ya está emparejado con %1$s. Para cambiar de servidor, primero usa «Olvidar» dentro de la app.</string>
+    <string name="pair_needs_code">Ese enlace no trae código de emparejamiento. En tu ordenador ejecuta «orq rc pair» y abre el que te da.</string>
+
+    <!-- la puerta -->
+    <string name="door_title">Entrar en orq</string>
+    <string name="door_text">Confirma que eres tú</string>
+    <string name="door_canceled">Cancelaste la comprobación.</string>
+    <string name="door_timeout">Se acabó el tiempo. Prueba de nuevo.</string>
+    <string name="door_lockout">Demasiados intentos. Espera medio minuto y prueba de nuevo.</string>
+    <string name="door_lockout_permanent">La huella quedó bloqueada por demasiados intentos. Desbloquea el teléfono con tu PIN, patrón o contraseña y prueba de nuevo.</string>
+    <string name="door_no_lock">Este teléfono no tiene bloqueo de pantalla. Pon un PIN, un patrón o una huella en los ajustes de Android: orq lo usa para comprobar que eres tú.</string>
+    <string name="door_no_biometrics">Este teléfono no tiene ninguna huella registrada. Regístrala en los ajustes de Android para poder entrar en orq.</string>
+    <string name="door_no_key">Este teléfono no tiene llave de la puerta. Emparéjalo de nuevo con «orq rc pair».</string>
+    <string name="door_invalidated">La llave de la puerta dejó de valer porque cambiaron las huellas del teléfono. Emparéjalo de nuevo con «orq rc pair».</string>
+    <string name="door_unavailable">El lector de huella no está disponible ahora.</string>
+    <string name="door_busy">Ya hay una comprobación en curso.</string>
+    <string name="door_bad_request">El servidor pidió una comprobación que no es válida.</string>
+    <string name="door_failed">No se pudo completar la comprobación. Prueba de nuevo.</string>
+
+    <!-- avisos -->
+    <string name="channel_notices">Urgentes</string>
+    <string name="channel_notices_about">Un permiso que un agente espera, un fallo o un ticket atascado.</string>
+    <string name="channel_quiet">Pueden esperar</string>
+    <string name="channel_quiet_about">Una pregunta del Maestro, un ticket listo o su respuesta. Llegan sin sonido.</string>
+    <string name="channel_listening">Escucha de avisos</string>
+    <string name="channel_listening_about">El aviso fijo que Android pide mientras orq escucha a tu servidor.</string>
+    <string name="listening">orq · escuchando avisos</string>
+    <string name="answer">Responder</string>
+    <string name="answer_hint">Tu respuesta</string>
+    <string name="notices_unpaired">orq dejó de escuchar avisos: este teléfono ya no está emparejado con tu ordenador. Ábrelo para emparejarlo de nuevo.</string>
+    <string name="notices_denied">Android no deja a orq enseñar avisos. Actívalos en los ajustes de la app.</string>
+    <string name="notices_need_pairing">Empareja el teléfono antes de encender los avisos.</string>
+
+    <!-- guardar -->
+    <string name="saved_downloads">Guardado en Descargas/orq: %1$s</string>
+    <string name="saved_private">Guardado en la carpeta de orq (Android/data/tech.novaia.orq/files/Download): %1$s</string>
+    <string name="open_with">Abrir con</string>
+    <string name="save_failed">No se pudo guardar el archivo.</string>
+    <string name="save_too_large">El archivo pasa de 300 MB: míralo en el ordenador.</string>
+    <string name="save_busy">Ya se están guardando varios archivos. Espera a que terminen.</string>
+
+    <string name="no_browser">No hay ningún navegador para abrir ese enlace.</string>
+    <string name="no_webview">Este teléfono no tiene activo el componente «Android System WebView», que orq necesita. Actívalo o actualízalo y abre orq de nuevo.</string>
+    <string name="view_crashed">La pantalla de orq se cerró varias veces seguidas.</string>
+</resources>

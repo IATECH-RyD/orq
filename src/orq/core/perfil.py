@@ -1,0 +1,259 @@
+"""``orq perfil``: the Maestro of any project tunes its project's profile, as the person would by hand.
+
+The idea: the way a project works with orq improves as it is used, and the Maestro is
+the one who sees what to change (a gate that another one always covers, a rule repeated in every brief, a
+lock taken for nothing). So it gets a command that does it safely, in any project:
+
+- the change is validated against the profile's schema before anything is written;
+- the file is edited in place with its comments and layout (tomlkit), after a dated ``.bak``;
+- every change is on record (``state/<proyecto>/perfil.jsonl``: who, when, why, before and after) and can be
+  undone (``orq perfil revertir <n>``);
+- the running session takes it without a restart (``Hub.refresh_profile``).
+
+What loosens safety or review (who integrates, what the person kept, permissions, review rules) is not the
+Maestro's: it becomes a decision for the person, and once answered «Aplicar» the Maestro applies it with
+``orq perfil aplicar D-NNN``. Everything else the Maestro changes on its own, and the person is told.
+``orq rsi`` (later) proposes changes through this same path.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+import tomlkit
+
+from ..config import Profile, _global_raw, _profile_from_raw, registry_file_for, save_registry_profile
+from .mailbox import atomic_write_text
+
+#: keys only the person changes (a dotted key, or its start). Adding to a list of permissions widens them.
+SENSITIVE = (
+    "integrate.by", "integrate.push", "integrate.reserved", "integrate.risky", "integrate.risky_reviewers",
+    "integrate.remote", "integrate.branch", "labs", "review", "maestro.answer_permissions", "rc",
+    "agents.author_allowed_tools", "agents.all_tools", "agents.extra_tools", "agents.mcp", "project.root",
+    # the Maestro is the one measured: whether and how orq explores is the person's call (method v3)
+    "evaluacion",
+)
+#: keys whose removal (not addition) is the sensitive part
+SENSITIVE_TO_REMOVE = ("project.never_read",)
+
+
+class PerfilError(Exception):
+    pass
+
+
+@dataclass
+class Change:
+    op: str                     # set | remove | add | drop (an element of a list)
+    key: str
+    value: object = None
+    why: str = ""
+
+
+def split_key(key: str) -> list[str]:
+    """``gates."cierre-gate1".locks`` or ``gates.cierre-gate1.locks`` -> its parts."""
+    parts, current, quote = [], "", ""
+    for ch in key.strip():
+        if quote:
+            if ch == quote:
+                quote = ""
+            else:
+                current += ch
+        elif ch in "\"'":
+            quote = ch
+        elif ch == ".":
+            parts.append(current)
+            current = ""
+        else:
+            current += ch
+    parts.append(current)
+    if any(not p.strip() for p in parts):
+        raise PerfilError(f"clave mal escrita: {key!r} (sección.clave, p. ej. integrate.locks)")
+    return [p.strip() for p in parts]
+
+
+def parse_value(text: str) -> object:
+    """A TOML value as written in the file (``["main"]``, ``true``, ``30``, ``"claude:haiku"``); anything
+    that is not valid TOML is taken as a string."""
+    try:
+        return tomllib.loads(f"v = {text}")["v"]
+    except tomllib.TOMLDecodeError:
+        return text
+
+
+def sensitive(change: Change) -> bool:
+    key = change.key
+    if change.op == "drop" or change.op == "remove":
+        if any(key == k or key.startswith(k + ".") for k in SENSITIVE_TO_REMOVE):
+            return True
+    if change.op in ("drop",) and key in ("agents.author_allowed_tools",):
+        return False                    # taking a permission away never loosens anything
+    return any(key == k or key.startswith(k + ".") for k in SENSITIVE)
+
+
+def profile_file(profile: Profile) -> Path:
+    """The file this project's profile lives in; a project without one gets one in orq's registry."""
+    if profile.source == "orq.toml":
+        return profile.root / "orq.toml"
+    found = registry_file_for(profile.root)
+    return found or save_registry_profile(profile.root, {})
+
+
+def _get(doc, parts: list[str]):
+    node = doc
+    for part in parts:
+        if not hasattr(node, "get") or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _plain(value):
+    unwrap = getattr(value, "unwrap", None)
+    return unwrap() if callable(unwrap) else value
+
+
+def apply_to(text: str, change: Change) -> tuple[str, object, object]:
+    """The file's new text, with what the key held before and after."""
+    doc = tomlkit.parse(text)
+    parts = split_key(change.key)
+    parent = doc
+    for part in parts[:-1]:
+        if part not in parent:
+            if change.op in ("remove", "drop"):
+                raise PerfilError(f"no existe {change.key}")
+            parent[part] = tomlkit.table()
+        parent = parent[part]
+        if not hasattr(parent, "get"):
+            raise PerfilError(f"{change.key}: {part} no es una sección")
+    last = parts[-1]
+    before = _plain(parent.get(last)) if hasattr(parent, "get") else None
+    if change.op == "set":
+        parent[last] = change.value
+    elif change.op == "remove":
+        if last not in parent:
+            raise PerfilError(f"no existe {change.key}")
+        del parent[last]
+    elif change.op in ("add", "drop"):
+        current = list(before or []) if isinstance(before, list) or before is None else None
+        if current is None:
+            raise PerfilError(f"{change.key} no es una lista")
+        if change.op == "add":
+            if change.value in current:
+                raise PerfilError(f"{change.key} ya tiene {change.value!r}")
+            current.append(change.value)
+        else:
+            if change.value not in current:
+                raise PerfilError(f"{change.key} no tiene {change.value!r}")
+            current.remove(change.value)
+        array = tomlkit.array()
+        array.extend(current)
+        if len(current) > 3:
+            array.multiline(True)
+        parent[last] = array
+    else:
+        raise PerfilError(f"operación desconocida: {change.op}")
+    after = _plain(parent.get(last)) if last in parent else None
+    return tomlkit.dumps(doc), before, after
+
+
+def validate(text: str, profile: Profile) -> Profile:
+    """The profile this text would give, or why it cannot be one."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise PerfilError(f"el perfil dejaría de ser TOML válido: {exc}") from None
+    try:
+        return _profile_from_raw(raw, profile.root, profile.source, _global_raw())
+    except Exception as exc:            # pydantic's message says which field and why
+        raise PerfilError(f"el perfil no sería válido: {exc}") from None
+
+
+def _log(profile: Profile) -> Path:
+    return profile.state_dir / "perfil.jsonl"
+
+
+def history(profile: Profile) -> list[dict]:
+    try:
+        lines = _log(profile).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def change(profile: Profile, what: Change, by: str) -> dict:
+    """Validate, back up, write and record one change; returns the record."""
+    if len(" ".join(what.why.split())) < 8:
+        raise PerfilError("di por qué (--por), con algo que otro pueda comprobar")
+    path = profile_file(profile)
+    text = path.read_text(encoding="utf-8")
+    new_text, before, after = apply_to(text, what)
+    if new_text == text:
+        raise PerfilError("no cambia nada")
+    validate(new_text, profile)
+    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(path, backup)
+    atomic_write_text(path, new_text)
+    from .. import __version__
+
+    record = {"n": len(history(profile)) + 1, "ts": time.time(), "by": by, "op": what.op, "key": what.key,
+              "value": what.value, "before": before, "after": after, "why": " ".join(what.why.split()),
+              "file": str(path), "backup": str(backup), "orq": __version__}
+    log = _log(profile)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    return record
+
+
+def revert(profile: Profile, n: int, by: str, why: str) -> dict:
+    """Undo change ``n``: its key goes back to what it held before."""
+    found = next((r for r in history(profile) if r.get("n") == n), None)
+    if found is None:
+        raise PerfilError(f"no hay un cambio {n} (orq perfil historial)")
+    if found.get("before") is None:
+        undo = Change("remove", found["key"], why=why or f"revierte el cambio {n}")
+    else:
+        undo = Change("set", found["key"], found["before"], why=why or f"revierte el cambio {n}")
+    return change(profile, undo, by)
+
+
+def describe(record: dict) -> str:
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(record.get("ts") or 0))
+    what = {"set": f"{record['key']} = {json.dumps(record.get('after'), ensure_ascii=False)}",
+            "remove": f"quita {record['key']}",
+            "add": f"{record['key']} += {json.dumps(record.get('value'), ensure_ascii=False)}",
+            "drop": f"{record['key']} -= {json.dumps(record.get('value'), ensure_ascii=False)}"}.get(record.get("op"), "?")
+    return f"{record.get('n'):>3}. {when} {record.get('by'):<8} {what}  ({record.get('why')})"
+
+
+def value_text(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def refreshed(profile: Profile, seen_mtime: float) -> tuple[Profile | None, float]:
+    """A fresh profile when its file changed since ``seen_mtime``; (None, mtime) otherwise."""
+    try:
+        path = profile.root / "orq.toml" if profile.source == "orq.toml" else registry_file_for(profile.root)
+        mtime = path.stat().st_mtime if path else 0.0
+    except OSError:
+        return None, seen_mtime
+    if not seen_mtime or not mtime or mtime == seen_mtime:
+        return None, mtime or seen_mtime    # the first look only learns when the file was last written
+    from ..config import load_profile
+
+    try:
+        return load_profile(profile.root), mtime
+    except Exception:
+        return None, mtime              # a broken file by hand: keep working with what was loaded
+

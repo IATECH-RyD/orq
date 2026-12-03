@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Los colores de la marca (marca/tokens.json). -->
+<resources>
+    <color name="ink">#080B10</color>
+    <color name="surface2">#182231</color>
+    <color name="text">#EAF0F7</color>
+    <color name="muted">#8695AA</color>
+    <color name="accent">#22D3EE</color>
+</resources>

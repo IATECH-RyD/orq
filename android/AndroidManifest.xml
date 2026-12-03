@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  orq para Android: una envoltura nativa mínima alrededor del cliente web de relay/web/, que viaja
+  dentro del APK (docs/protocolo-rc.md §11). build.ps1 pone la versión (version.properties) y cambia
+  ${relayHost} por el host del relé cuyos enlaces abre la app.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="tech.novaia.orq">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="34" />
+
+    <!-- Hablar con el relé. Solo TLS: ver res/xml/network_security_config.xml. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- El dictado y la nota de voz del cliente. Se pide la primera vez que la persona toca el micrófono. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Los avisos. Se pide en el momento en que la persona los enciende. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- El servicio que escucha GET /notices mientras los avisos están encendidos. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Volver a escuchar tras reiniciar el teléfono, solo si estaba encendido. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- La puerta: la huella o el bloqueo del teléfono antes de firmar. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+
+    <!-- Para abrir un enlace fuera de la app hay que poder ver qué navegadores hay. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <!-- El dictado: el reconocimiento de voz del propio teléfono (Dictation.java). -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="@string/app"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:theme="@style/Orq"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:hardwareAccelerated="true"
+        android:supportsRtl="true"
+        android:appCategory="productivity">
+
+        <!--
+          La única pantalla. singleTask: un enlace o un aviso llegan a la que ya está abierta.
+          configChanges: girar el teléfono no destruye la vista web (ni su página).
+        -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Los enlaces del relé (el QR de emparejar, el botón «Abrir en la app»): su raíz y nada más,
+                 para que /app/orq.apk siga siendo cosa del navegador. Android lo verifica contra
+                 https://<host>/.well-known/assetlinks.json, que sirve el relé. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="${relayHost}" android:path="/" />
+            </intent-filter>
+            <!-- orq://pair?relay=<origen https>&pair=<D>.<S>: para un relé cuyos enlaces no abren la app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="orq" android:host="pair" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".NoticeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Escucha los avisos del servidor propio de la persona con una petición HTTPS de larga espera (GET /notices), sin servicios de avisos de terceros." />
+        </service>
+
+        <!-- Los botones de un aviso (Permitir, Rechazar, Responder). No exportado: solo los avisos de
+             esta app lo llaman. -->
+        <receiver android:name=".AnswerReceiver" android:exported="false" />
+
+        <!-- No exportado: solo el sistema le manda estos dos avisos. -->
+        <receiver android:name=".BootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Solo en Android 9: deja a un visor leer un archivo que la app guardó en su carpeta. -->
+        <provider
+            android:name=".FilesProvider"
+            android:authorities="tech.novaia.orq.files"
+            android:exported="false"
+            android:grantUriPermissions="true"
+            android:enabled="@bool/before_android_10" />
+    </application>
+</manifest>

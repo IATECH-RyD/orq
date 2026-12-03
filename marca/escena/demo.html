@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>El espacio de Nova IA en Canvas 2D</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #080b10; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+import { campoEstrellas, spriteEstrella, spriteNova, spriteHalo, proyectar, COLORES } from './novaia-espacio.js'
+
+const cv = document.getElementById('c')
+const ctx = cv.getContext('2d')
+const dpr = Math.min(devicePixelRatio || 1, 1.75) // el mismo tope que la web
+const quieto = matchMedia('(prefers-reduced-motion: reduce)').matches
+
+const estrellas = campoEstrellas()
+// Un sprite por color (cuantizado): 1600 drawImage por cuadro van sobrados en un teléfono.
+const sprites = new Map()
+const spriteDe = (col) => {
+  const k = col.map((v) => Math.round(v * 8) / 8).join()
+  if (!sprites.has(k)) sprites.set(k, spriteEstrella(32, k.split(',').map(Number)))
+  return sprites.get(k)
+}
+const nova = spriteNova(512)
+const halo = spriteHalo(512)
+
+let W, H
+function medir() {
+  W = cv.width = Math.round(innerWidth * dpr)
+  H = cv.height = Math.round(innerHeight * dpr)
+}
+addEventListener('resize', medir)
+medir()
+
+const t0 = performance.now()
+function cuadro(now) {
+  const t = (now - t0) / 1000
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+  ctx.fillStyle = COLORES.ink
+  ctx.fillRect(0, 0, W, H)
+
+  // Cielo: aditivo, como en la web. Giro lento en Y.
+  ctx.globalCompositeOperation = 'lighter'
+  const rotY = quieto ? 0 : t * 0.004
+  for (const s of estrellas) {
+    const p = proyectar(s, { ancho: W, alto: H, rotY })
+    if (!p) continue
+    const d = Math.max(1.5, s.size * p.escala * 1.6) // el sprite incluye el halo: algo más grande que el núcleo
+    if (p.x < -d || p.x > W + d || p.y < -d || p.y > H + d) continue
+    ctx.globalAlpha = Math.min(1, s.alpha * 2.2) // el bloom de la web sube las brillantes; aquí, un poco de ganancia
+    ctx.drawImage(spriteDe(s.color), p.x - d / 2, p.y - d / 2, d, d)
+  }
+
+  // La nova al centro, con el latido de la casa (3,4 s, ease-in-out).
+  const lat = quieto ? 0.5 : 0.5 - 0.5 * Math.cos((t / 3.4) * Math.PI * 2)
+  const n = Math.min(W, H) * 0.34
+  ctx.globalAlpha = 0.75 + 0.25 * lat
+  const hs = n * 3.2 * (0.95 + 0.08 * lat)
+  ctx.drawImage(halo, W / 2 - hs / 2, H / 2 - hs / 2, hs, hs)
+  ctx.globalAlpha = 0.85 + 0.15 * lat
+  const ns = n * (1 + 0.04 * lat)
+  ctx.drawImage(nova, W / 2 - ns / 2, H / 2 - ns / 2, ns, ns)
+
+  requestAnimationFrame(cuadro)
+}
+requestAnimationFrame(cuadro)
+</script>
+</body>
+</html>

@@ -1,0 +1,378 @@
+"""Tickets, runs and decisions: the durable records kept in the mailbox."""
+
+from __future__ import annotations
+
+import time
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from .labs import lab_of
+
+Engine = Literal["claude", "agy", "codex", "ollama"]
+
+Kind = Literal["implement", "spec_review", "audit_only", "validate_only", "research", "spike", "asset", "validator"]
+
+#: why a ticket was cancelled (``orq ticket cancel --reason``); only "calidad" counts against its author
+CANCEL_REASONS = ("calidad", "alcance", "proceso", "duplicado")
+
+#: kinds that never write to the project
+READ_ONLY_KINDS = frozenset({"spec_review", "audit_only", "research", "asset"})
+
+DRAFT = "DRAFT"
+QUEUED = "QUEUED"
+PREPARING = "PREPARING"
+AUTHORING = "AUTHORING"
+GATE = "GATE"
+REVIEW = "REVIEW"
+REWORK = "REWORK"
+AWAITING_HUMAN = "AWAITING_HUMAN"
+MERGING = "MERGING"
+DONE = "DONE"
+PAUSED_QUOTA = "PAUSED_QUOTA"
+WAITING_LOCK = "WAITING_LOCK"
+INTERRUPTED = "INTERRUPTED"
+ESCALATED = "ESCALATED"
+FAILED = "FAILED"
+CANCELLED = "CANCELLED"
+
+ACTIVE_STATES = frozenset({PREPARING, AUTHORING, GATE, REVIEW, REWORK, MERGING})
+TERMINAL_STATES = frozenset({DONE, FAILED, CANCELLED})
+
+_ANY_ACTIVE = {PAUSED_QUOTA, WAITING_LOCK, INTERRUPTED, FAILED, CANCELLED}
+
+#: allowed moves; anything else is a programming error or a corrupted ticket
+TRANSITIONS: dict[str, set[str]] = {
+    DRAFT: {QUEUED, CANCELLED},
+    QUEUED: {PREPARING, AUTHORING, REVIEW, PAUSED_QUOTA, WAITING_LOCK, CANCELLED, FAILED},
+    PREPARING: {AUTHORING, REVIEW} | _ANY_ACTIVE,
+    AUTHORING: {GATE, REVIEW, AWAITING_HUMAN, DONE, ESCALATED} | _ANY_ACTIVE,   # ESCALATED: it asks for a permission
+    GATE: {REVIEW, REWORK, AWAITING_HUMAN, ESCALATED} | _ANY_ACTIVE,
+    REVIEW: {AWAITING_HUMAN, REWORK, ESCALATED, DONE, QUEUED} | _ANY_ACTIVE,
+    REWORK: {AUTHORING, ESCALATED, QUEUED} | _ANY_ACTIVE,         # QUEUED: an explored ticket is rescued
+    AWAITING_HUMAN: {MERGING, REWORK, DONE, CANCELLED, QUEUED},
+    ESCALATED: {REWORK, AWAITING_HUMAN, DONE, CANCELLED, QUEUED},
+    MERGING: {DONE, AWAITING_HUMAN, FAILED},
+    PAUSED_QUOTA: {QUEUED, AUTHORING, REVIEW, CANCELLED},
+    WAITING_LOCK: {QUEUED, CANCELLED},
+    INTERRUPTED: {QUEUED, CANCELLED, FAILED, REVIEW},
+    FAILED: {QUEUED, CANCELLED},
+    DONE: set(),
+    CANCELLED: set(),
+}
+
+STATE_LABEL = {
+    DRAFT: "BORRADOR",
+    QUEUED: "EN COLA",
+    PREPARING: "PREPARANDO",
+    AUTHORING: "AUTOR",
+    GATE: "COMPUERTAS",
+    REVIEW: "REVISION",
+    REWORK: "CORRECCION",
+    AWAITING_HUMAN: "TE ESPERA",
+    MERGING: "INTEGRANDO",
+    DONE: "HECHO",
+    PAUSED_QUOTA: "PAUSA CUOTA",
+    WAITING_LOCK: "ESPERA CERROJO",
+    INTERRUPTED: "INTERRUMPIDO",
+    ESCALATED: "ESCALADO",
+    FAILED: "FALLO",
+    CANCELLED: "CANCELADO",
+}
+
+
+class AgentReq(BaseModel):
+    """Who should do a piece of work: CLI, model, effort and limits."""
+
+    engine: Engine = "claude"
+    model: str
+    effort: str | None = None
+    role: str = "agente"
+    #: name of an agent definition the CLI already knows (``--agent``)
+    native_agent: str | None = None
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
+    timeout_min: float = 120
+
+    @property
+    def lab(self) -> str:
+        return lab_of(self.model)
+
+    def label(self) -> str:
+        return f"{self.engine}:{self.model}" + (f"@{self.effort}" if self.effort else "")
+
+
+class AssetSpec(BaseModel):
+    """What an asset ticket asks ComfyUI for. orq picks the workflow; the Maestro only describes the result."""
+
+    #: concept (images to choose from), texture (tileable material with its maps), trim (strip that repeats
+    #: along its length: skirting, cornice), prop (3D object for the engine)
+    type: Literal["concept", "texture", "trim", "decal", "prop"]
+    #: base file name, following the project's naming rules (SM_..., T_...)
+    name: str
+    prompt: str = ""
+    #: what the texture must not have, besides what orq already excludes
+    negative: str = ""
+    #: image to build a prop from (a chosen concept); without it, a concept is generated first
+    image: str | None = None
+    variants: int = 3
+    #: texture size in pixels for textures and for a prop's maps
+    size: int = 1024
+    #: triangle budget of a prop
+    faces: int = 4000
+    #: height to scale a prop to, in metres
+    height_m: float | None = None
+    #: colour grading: "frio" (cold and muted) or "apagado" (muted)
+    grade: str | None = None
+    #: keep the metallic map the 3D model estimates (it is wrong on stone and wood)
+    metal: bool = False
+    #: mean linear luminance a material is set to, and the darkest its joints may be (black characters must read on it)
+    luminance: float | None = None
+    floor: float | None = None
+    #: also deliver a texture at twice the size, enlarged without breaking the tiling
+    upscale: bool = False
+    #: how a prop's UVs are cut: "pec" (fast) or "adaptive" (fewer, larger islands, slower)
+    segmenter: str = "pec"
+    #: keep bright spots the generator baked into a prop's colour
+    keep_highlights: bool = False
+    #: texture: lay the stone out by rule (courses, light joints) with a surface SDXL draws (ashlar, ashlar-alt, slab)
+    layout: Literal["ashlar", "ashlar-alt", "slab", "plinth", "plaster"] | None = None
+    #: decal: a stain that runs downwards (water runoff, soot drips)
+    vertical: bool = False
+    #: prop: triangles of the mesh that reaches the project; a retry gives the generator more but keeps this
+    budget: int | None = None
+    #: rebuild the prop's mesh in Blender with few UV islands and bake the maps onto it
+    rebake: bool = True
+    #: how many times to generate again, with another seed, when the reviewer rejects it
+    retries: int = 1
+    seed: int = 7
+
+    @property
+    def source_ticket(self) -> str | None:
+        """The ticket whose chosen concept a prop is built from (``--image ticket:T-001``)."""
+        if self.image and self.image.lower().startswith("ticket:"):
+            return self.image.split(":", 1)[1].strip().upper()
+        return None
+
+    @property
+    def generator(self) -> str:
+        """Model that makes it, for the cross-lab review rule."""
+        return {"concept": "z-image-turbo", "texture": "sdxl-base-1.0", "trim": "sdxl-base-1.0", "decal": "sdxl-base-1.0",
+                "prop": "trellis-2"}[self.type]
+
+
+class ReviewReq(AgentReq):
+    mode: Literal["blind_audit", "spec_review", "adversarial_validate"] = "blind_audit"
+    role: str = "revisor"
+
+
+class Scope(BaseModel):
+    branch: str | None = None
+    allowed_write_globs: list[str] = Field(default_factory=list)
+    forbidden_paths: list[str] = Field(default_factory=list)
+
+
+class RunRecord(BaseModel):
+    agent_id: str
+    role: str
+    engine: str
+    model: str
+    effort: str | None = None
+    session_id: str | None = None
+    started: float = Field(default_factory=time.time)
+    ended: float | None = None
+    exit_code: int | None = None
+    ok: bool | None = None
+    turns: int = 0
+    #: what this run cost (since orq 0.2: Claude's session total minus what the session had cost before)
+    cost_usd: float = 0.0
+    #: the session total the CLI reported, kept to audit ``cost_usd``; 0 for engines without one
+    cost_total_usd: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    #: the conversation's totals the CLI reported (agy counts the whole conversation, so ``tokens_in`` and
+    #: ``tokens_out`` are these minus the previous run's); 0 for runs written before orq 0.7.1 or by other engines
+    tokens_total_in: int = 0
+    tokens_total_out: int = 0
+    #: of what it read, how much came from the cache (Claude counts it inside ``tokens_in``; agy does not), and
+    #: what it spent thinking; with agy's conversation totals next to them. 0 before orq 0.7.1
+    cache_read_tokens: int = 0
+    thinking_tokens: int = 0
+    tokens_total_cache: int = 0
+    tokens_total_thinking: int = 0
+    #: the ticket's round when the run started (0 is the first delivery); None before orq 0.7.1
+    round: int | None = None
+    #: estimated size of what orq handed the agent: its brief plus the files it was told to read
+    brief_tokens: int = 0
+    note: str = ""
+
+
+class HistoryItem(BaseModel):
+    ts: float = Field(default_factory=time.time)
+    state: str
+    by: str = "orq"
+    note: str = ""
+
+
+class Ticket(BaseModel):
+    id: str
+    kind: Kind = "research"
+    title: str
+    brief: str = ""
+    state: str = QUEUED
+    #: commit the work starts from (implement) or is compared against (audit)
+    base: str | None = None
+    #: what a read-only ticket looks at: a commit, a range ``a..b`` or a path at ``base``
+    target: str | None = None
+    author: AgentReq | None = None
+    reviews: list[ReviewReq] = Field(default_factory=list)
+    scope: Scope = Field(default_factory=Scope)
+    gates: list[str] = Field(default_factory=list)
+    context_files: list[str] = Field(default_factory=list)
+    #: named locks the ticket holds while it runs (unity, adb, phone...): it waits until they are free
+    locks: list[str] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    #: model that wrote the thing under review, when it is not ``author``
+    reviewed_model: str | None = None
+    max_rounds: int = 2
+    #: a validator: the implement ticket whose tests it writes against the specification
+    validates: str | None = None
+    #: an implement ticket: the validators whose commits are already in its branch
+    brought: list[str] = Field(default_factory=list)
+    #: when its integration was asked for: the queue goes in that order
+    merge_requested_at: float = 0.0
+    #: when its card went to retro.jsonl (core/retro.py); 0 while it is open
+    retro_at: float = 0.0
+    #: how hard whoever created it said it was, before anyone worked on it: S, M or L (``--difficulty``). It is
+    #: kept apart from the difficulty orq measures, never used in its place: core/evaluacion.py compares them
+    difficulty: Literal["S", "M", "L"] | None = None
+    #: the model of the Maestro that created it (``motor:modelo@esfuerzo``), when orq launched that Maestro
+    created_by_model: str | None = None
+    #: closed tickets whose delivered work this one corrects (``--fixes``): the evaluation counts that work as
+    #: not right after all, for its author and for whoever approved it
+    fixes: list[str] = Field(default_factory=list)
+    #: orq gave it to a cheaper configuration than the one asked for, by a hash of the ticket (core/exploracion.py):
+    #: ``{"bucket", "from", "to"}``, ``"skipped"`` when the Maestro took it out, ``"rescued"`` when it went back
+    explored: dict | None = None
+    #: a second, cheaper reviewer that reviews the same delivery blind and never blocks (method v3, phase 3.2):
+    #: ``{"bucket", "of": real reviewer, "reviewer": shadow}``; its verdicts go to ``shadow_verdicts``, never to
+    #: ``verdicts``, so nothing that decides the ticket reads them
+    shadow: dict | None = None
+    shadow_verdicts: list[dict] = Field(default_factory=list)
+    #: difficulty orq estimates when the ticket is created, before anyone works on it, from its context files,
+    #: the paths its brief names and whether they are risky (phase 3.3): ``{"band", "points", ...}``
+    prior: dict | None = None
+    #: a seeded exam for a reviewer (core/examenes.py, phase 3.4): the exam's id. Graded apart, never in the table
+    exam: str | None = None
+    #: why it was cancelled (``orq ticket cancel --reason``): calidad (the work was not good enough), alcance
+    #: (the plan changed), proceso (orq, permissions or the machine got in the way), duplicado; "" unknown
+    cancel_reason: str = ""
+    #: size of what was delivered, measured when it went to the person: ``{"files", "added", "deleted",
+    #: "paths"}`` (core/evaluacion.py); None before orq 0.7.1 or when nothing was delivered
+    diff: dict | None = None
+    #: what the last gate pass proved, per gate (core/evidencia.py), for the reviewer
+    evidence: list[dict] = Field(default_factory=list)
+    evidence_skipped: list[str] = Field(default_factory=list)
+    #: default gates this ticket does not run (a validator that writes tests before the code)
+    skip_gates: list[str] = Field(default_factory=list)
+    #: what the ticket may spend in all, in dollars (0: the profile's [limits] ticket_budget_usd)
+    budget_usd: float = 0.0
+    #: the same in tokens read and written, for engines that report no money (agy); 0: the profile's
+    budget_tokens: int = 0
+    round: int = 0
+    worktree: str | None = None
+    delivery: str | None = None          # path of the main output file
+    verdicts: list[dict] = Field(default_factory=list)
+    result_summary: str = ""
+    depends_on_decisions: list[str] = Field(default_factory=list)
+    runs: list[RunRecord] = Field(default_factory=list)
+    #: what an asset ticket generates
+    asset: AssetSpec | None = None
+    #: the person asked to take this approved work into the project's branch (orq ticket integrate)
+    merge_requested: bool = False
+    #: message for the single commit it becomes there; empty: the one of the branch's first commit
+    merge_message: str = ""
+    #: the commit it became, once integrated
+    merged_commit: str | None = None
+    #: the steps of the integration running now (or the last one), for whoever watches it:
+    #: ``{"key", "label", "state": todo|run|ok|fail|skip, "start", "end", "detail"}``
+    merge_steps: list[dict] = Field(default_factory=list)
+    #: tip of the ticket's branch when it was handed to the person: what was reviewed, and what is integrated
+    delivered_commit: str | None = None
+    history: list[HistoryItem] = Field(default_factory=list)
+    created_by: str = "humano"
+    created: float = Field(default_factory=time.time)
+    updated: float = Field(default_factory=time.time)
+
+    def waiting_for(self, lock_wait: str = "", position: int = 0) -> dict | None:
+        """Why the ticket waits, in plain words («Te espera» alone meant too many things), and the one action
+        that moves it on: ``{"kind", "label", "action"}``; None when nothing waits.
+        ``lock_wait`` is what the scheduler says it waits for (a lock), if anything."""
+        last = (self.history[-1].note if self.history else "") or ""
+        if self.state == MERGING:
+            return {"kind": "integrating", "label": "Integrando" + (f" (esperando {lock_wait})" if lock_wait else ""),
+                    "action": ""}
+        if self.state == AWAITING_HUMAN:
+            if self.merge_requested:
+                where = f" ({position}.º)" if position > 1 else ""
+                return {"kind": "queued", "label": "En cola para integrar" + where + (f", esperando {lock_wait}" if lock_wait else ""),
+                        "action": "", "position": position}
+            if self.kind in ("implement", "spike") and self.delivered_commit:
+                return {"kind": "ready", "label": "Listo para integrar", "action": "integrate"}
+            return {"kind": "review", "label": "Listo para que lo revises", "action": "approve"}
+        if self.state == ESCALATED:
+            low = last.lower()
+            if "pide permiso" in low:
+                return {"kind": "permission", "label": "Parado: pide permiso", "action": "decide"}
+            if "no converge" in low or "rondas de corrección" in low:
+                return {"kind": "no_agreement", "label": f"Parado: sin acuerdo tras {self.round} revisiones", "action": "decide"}
+            if "presupuesto" in low:
+                return {"kind": "budget", "label": "Parado: presupuesto agotado", "action": "budget"}
+            if "choca" in low:
+                return {"kind": "conflict", "label": "Parado: choca con la rama del proyecto", "action": "decide"}
+            return {"kind": "escalated", "label": "Parado: necesita que decidas", "action": "decide"}
+        if self.state == FAILED and self.merged_commit:
+            return {"kind": "closing_failed", "label": "Integrado, falló el cierre", "action": "integrate"}
+        return None
+
+    def state_label(self) -> str:
+        if self.state == AWAITING_HUMAN and self.merge_requested:
+            return "POR INTEGRAR"           # asked for: it waits for its turn or a lock, not for the person
+        return STATE_LABEL.get(self.state, self.state)
+
+    def labs_line(self) -> str:
+        """``[A] > [G]``: author lab, then reviewer labs."""
+        from .labs import badge
+
+        parts = []
+        if self.author:
+            parts.append(badge(self.author.lab))
+        elif self.reviewed_model:
+            parts.append(badge(lab_of(self.reviewed_model)))
+        if self.reviews:
+            parts.append(" ".join(badge(r.lab) for r in self.reviews))
+        return " > ".join(parts)
+
+
+class Decision(BaseModel):
+    """A question for the user, with a default that is used meanwhile."""
+
+    id: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    recommended: str | None = None
+    #: value in force until the user answers
+    interim: str | None = None
+    answer: str | None = None
+    state: Literal["asked", "answered", "applied"] = "asked"
+    asked_by: str = "maestro"
+    #: "decision" (the Maestro asks), or "permiso" (an agent waits, mid-turn, for a tool it is not allowed)
+    kind: str = "decision"
+    tickets: list[str] = Field(default_factory=list)
+    #: a ``permiso``: what was asked, for whoever answers it (``{"tool", "input", "cwd", "ticket"}``)
+    request: dict | None = None
+    #: who answered: "" (the person, as always) or "maestro" (core/maestro_permits.py), and why
+    answered_by: str = ""
+    answer_note: str = ""
+    created: float = Field(default_factory=time.time)
+    updated: float = Field(default_factory=time.time)

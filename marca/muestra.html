@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marca de Nova IA en orq — muestra</title>
+<link rel="stylesheet" href="nova.css">
+<style>
+  body { margin: 0; background: var(--nova-ink); color: var(--nova-text); font-family: var(--nova-font-body); }
+  header { display: flex; align-items: center; gap: .7rem; padding: 18px var(--nova-gutter); border-bottom: 1px solid var(--nova-line); }
+  header .nova { width: 30px; height: 30px; }
+  header small { color: var(--nova-muted); font-family: var(--nova-font-display); letter-spacing: .02em; }
+  main { padding: 28px var(--nova-gutter); display: grid; gap: 18px; max-width: 560px; }
+  h1 { font-family: var(--nova-font-display); font-weight: 500; letter-spacing: -.02em; font-size: 2rem; margin: 0; }
+  .card { background: var(--nova-glass); border: 1px solid var(--nova-line); border-radius: 14px; padding: 16px; }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
+  .big { gap: 1.6rem; } .big figure { margin: 0; display: grid; justify-items: center; gap: .5rem; } .big .nova { width: 72px; height: 72px; } .big figcaption { color: var(--nova-muted); font-size: .8rem; }
+  .off { opacity: .4; animation: none; filter: none; }
+  code { font-family: var(--nova-font-mono); color: var(--nova-ice); }
+</style></head>
+<body>
+<header>
+  <svg class="nova" viewBox="0 0 100 100" aria-hidden="true">    <defs>    <linearGradient id="mlf" x1="0" y1="0" x2="1" y2="1">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".55" stop-color="#C9F6FD"/><stop offset="1" stop-color="#22D3EE"/>    </linearGradient>    <radialGradient id="mlc">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>    </radialGradient>  </defs>  <path d="M50 20Q53 47 80 50Q53 53 50 80Q47 53 20 50Q47 47 50 20Z" transform="rotate(45 50 50)" fill="#22D3EE" fill-opacity=".7"/>  <path d="M50 2Q53.6 46.4 98 50Q53.6 53.6 50 98Q46.4 53.6 2 50Q46.4 46.4 50 2Z" fill="url(#mlf)"/>  <circle cx="50" cy="50" r="8" fill="url(#mlc)"/></svg>
+  <span class="nova-word">Nova <span class="nova-ia">IA</span></span><small>· orq</small>
+</header>
+<main>
+  <p class="nova-eyebrow">Sesión conectada</p>
+  <h1>Ingeniería sin pausa, desde el teléfono.</h1>
+  <div class="card">Texto corrido en Inter: el agente revisó los cambios del calendario, ejecutó las pruebas y espera tu decisión. Acentos: á é í ó ú ñ ¿¡ — <code>test_calc.py</code></div>
+  <div class="row"><span class="nova-pill">Maestro</span><span class="nova-pill">Entregas</span><span class="nova-pill">Esquema</span></div>
+  <div class="row big">
+    <figure><svg class="nova" viewBox="0 0 100 100">    <defs>    <linearGradient id="af" x1="0" y1="0" x2="1" y2="1">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".55" stop-color="#C9F6FD"/><stop offset="1" stop-color="#22D3EE"/>    </linearGradient>    <radialGradient id="ac">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>    </radialGradient>  </defs>  <path d="M50 20Q53 47 80 50Q53 53 50 80Q47 53 20 50Q47 47 50 20Z" transform="rotate(45 50 50)" fill="#22D3EE" fill-opacity=".7"/>  <path d="M50 2Q53.6 46.4 98 50Q53.6 53.6 50 98Q46.4 53.6 2 50Q46.4 46.4 50 2Z" fill="url(#af)"/>  <circle cx="50" cy="50" r="8" fill="url(#ac)"/></svg><figcaption>en espera (3,4 s)</figcaption></figure>
+    <figure><svg class="nova is-busy" viewBox="0 0 100 100">    <defs>    <linearGradient id="bf" x1="0" y1="0" x2="1" y2="1">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".55" stop-color="#C9F6FD"/><stop offset="1" stop-color="#22D3EE"/>    </linearGradient>    <radialGradient id="bc">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>    </radialGradient>  </defs>  <path d="M50 20Q53 47 80 50Q53 53 50 80Q47 53 20 50Q47 47 50 20Z" transform="rotate(45 50 50)" fill="#22D3EE" fill-opacity=".7"/>  <path d="M50 2Q53.6 46.4 98 50Q53.6 53.6 50 98Q46.4 53.6 2 50Q46.4 46.4 50 2Z" fill="url(#bf)"/>  <circle cx="50" cy="50" r="8" fill="url(#bc)"/></svg><figcaption>trabajando (1,6 s)</figcaption></figure>
+    <figure><svg class="nova off" viewBox="0 0 100 100">    <defs>    <linearGradient id="cf" x1="0" y1="0" x2="1" y2="1">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".55" stop-color="#C9F6FD"/><stop offset="1" stop-color="#22D3EE"/>    </linearGradient>    <radialGradient id="cc">      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>    </radialGradient>  </defs>  <path d="M50 20Q53 47 80 50Q53 53 50 80Q47 53 20 50Q47 47 50 20Z" transform="rotate(45 50 50)" fill="#22D3EE" fill-opacity=".7"/>  <path d="M50 2Q53.6 46.4 98 50Q53.6 53.6 50 98Q46.4 53.6 2 50Q46.4 46.4 50 2Z" fill="url(#cf)"/>  <circle cx="50" cy="50" r="8" fill="url(#cc)"/></svg><figcaption>sin PC</figcaption></figure>
+  </div>
+</main>
+</body></html>

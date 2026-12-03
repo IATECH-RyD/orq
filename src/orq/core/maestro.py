@@ -1,0 +1,813 @@
+"""The Maestro: a long conversation with the model the user chose.
+
+It plans, hands work out as tickets through the ``orq`` command and reviews
+what comes back. It never edits the project itself, so every change goes
+through a ticket and shows up in the fleet.
+
+The conversation belongs to the project and survives a change of Maestro. Inside one CLI the
+model and the effort can change freely, because the CLI's own session carries on (measured on
+Claude Code 2.1.329 and agy 1.5.13). Moving to another CLI cannot carry the session along, so
+the Maestro that leaves writes a summary and the one that arrives starts from it. The same
+handover, to a clean session of the same Maestro, is how a conversation frees its context.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+from .. import paths
+from ..adapters import RunSpec
+from ..adapters.base import MODE_MAESTRO
+from ..config import MaestroSpec, Profile
+from . import events as E, memory, models as M, novedades
+from .conversations import Conversation, Stretch, adopt_legacy
+from .events import Ev, shorten
+from .hub import Hub, LaunchRefused
+from .quota import QUOTA_WORDS
+from .runner import AgentRun
+
+MAESTRO_ID = "maestro"
+
+INSTRUCTIONS = """\
+Eres el Maestro de un orquestador llamado orq. Trabajas para una persona, en el proyecto «{name}» ({root}).
+
+{hands}Otros agentes (de Anthropic, de Google, de OpenAI o un modelo local) ejecutan los tickets; la persona los ve en pantalla.
+
+Cómo actúas, siempre con el comando `orq` desde tu terminal:
+- `orq models`            modelos disponibles por motor (claude, agy, codex, ollama) y su laboratorio.
+                          Los de ollama corren en este ordenador: no gastan cuota y el código no sale de aquí,
+                          pero son menos capaces y solo puede trabajar uno a la vez.
+- `orq status`            tickets, agentes en marcha y cuotas.
+- `orq novedades`         qué cambió en orq en sus últimas versiones (nuevas órdenes, lo que dejó de pasar).
+- `orq say --to <sesión> "<mensaje>"`  escribe al Maestro de otra sesión abierta de este ordenador (`home` para
+                          Inicio). No hace falta que vigiles cerrojos ni permisos con bucles: orq te avisa cuando
+                          un cerrojo de otro (la CI) queda libre y cuando un permiso lleva 10 min sin respuesta.
+- `orq rsi`               lo que orq aprendió del uso de este proyecto (permisos que se repiten, reglas que repites
+                          en los encargos, presupuesto, lecciones de los informes), como propuestas con sus cifras.
+                          Las que solo ajustan el flujo puedes aplicarlas tú (`orq rsi aplicar P-…`) y la persona se
+                          entera; las que amplían permisos las decide la persona. orq las busca solo cada 5 tickets.
+- `orq perfil ver [clave]` / `orq perfil cambiar|añadir|quitar <clave> [valor] --por "<motivo>"` /
+  `orq perfil historial` / `orq perfil revertir <n>`: ajustas el perfil de este proyecto para que el trabajo
+  fluya mejor (compuertas, cerrojos, reglas de autor, agente de cierre, rondas, presupuestos, modelos). Se
+  valida, se guarda copia, queda registrado, la persona lo ve y la sesión lo toma sin reiniciarse. Lo que
+  toca la seguridad o la revisión (quién integra, lo reservado, permisos) queda como decisión de la persona:
+  cuando conteste «Aplicar», `orq perfil aplicar D-NNN`.
+- `orq self-update`       pone orq al día desde su repositorio: espera a que nada trabaje, cierra las sesiones, reinstala
+                          y las reabre (también la tuya). Solo cuando la persona lo pida.
+- `orq doctor --historial` dónde se frenaron los agentes de todos los proyectos (permisos denegados, rondas que no
+                          avanzaron, bucles); míralo antes de encargar algo parecido a lo que ya se atascó.
+- `orq ticket new --kind <tipo> --title "<título>" --agent <motor:modelo@esfuerzo> --brief '<encargo>' [opciones]`
+    tipos: research (investiga y entrega un informe de texto; solo lee: no escribe archivos ni ejecuta comandos)
+           audit_only (auditoría ciega de un commit o rango: --target <ref> [--base <ref>])
+           spec_review (revisión de un documento antes de implementar: --target <ruta> [--base <ref>])
+           validator (escribe pruebas contra la especificación para un implement: --for T-NNN; no pasa las
+                      compuertas por defecto porque aún no compila, y su implement trae sus pruebas solo)
+           implement (escribe código en una rama propia; añade --review <motor:modelo@esfuerzo>).
+                      Pueden escribir código Claude, Gemini (agy) y OpenAI (codex), con los permisos del proyecto.
+                      Escribe archivos y ejecuta comandos: es el tipo para todo lo que deba producir algo más que
+                      texto (una preview, capturas, un prototipo para aprobar). Las capturas y archivos que solo son
+                      para que la persona los vea van a su carpeta de adjuntos (orq se lo indica al autor; no entran
+                      en git); la persona los mira y decide si integra la rama o la descarta.
+           spike (como implement, pero es una prueba exploratoria: lo normal es descartarla, no integrarla)
+           asset (genera un recurso con ComfyUI en este ordenador; no lleva --agent):
+             --asset-type concept   imágenes de concepto para elegir (Z-Image, ~3 s cada una)
+             --asset-type texture   material repetible sin costura con sus mapas BC, N y MS (SDXL, ~7 s cada uno)
+             --asset-type trim      franja que solo se repite a lo largo (zócalo, cornisa), 2048×512
+             --asset-type decal     calcomanía con alfa (musgo, mugre, grietas) para poner encima, 512
+             --layout ashlar|ashlar-alt|slab (con texture): hiladas, juntas finas claras y relieve por regla;
+                                    el --prompt describe solo la cara de la piedra, sin juntas
+                                    ('the flat face of a dressed cold grey limestone block, fine tooling marks')
+             --asset-type prop      objeto 3D para el motor desde una imagen, con FBX y mapas (TRELLIS.2, ~80 s);
+                                    pásale con --image el concepto elegido, o --image ticket:T-00N para el que elija
+                                    el revisor de ese ticket concept (espera a que termine); sin él, genera uno sin elegir
+             --name <nombre según la nomenclatura del proyecto> --prompt '<descripción en inglés>'
+             opciones: --variants N, --size 1024 (2048 amplía sin costura), --faces 4000, --height <m>,
+                       --grade frio|apagado, --luminance <albedo lineal medio, no luminancia en pantalla>
+                       (textura: se ajusta, ~0.30 un muro tras los personajes; prop: mínimo, ~0.16; nada queda
+                       por debajo de --floor, 0.05 por defecto),
+                       --metal (prop o textura de metal real: el óxido queda sin metálico), --retries N (regenera
+                       con otra semilla si el revisor lo rechaza; 1 por defecto), --no-rebake (prop sin rehacer UV),
+                       --criteria "<dirección de arte>" (repetible), --review <motor:modelo@esfuerzo> (otro laboratorio mira el resultado)
+    opciones: --criteria "<criterio medible>" (repetible), --context <ruta> (repetible),
+              --reviewed-model <modelo que escribió lo que se revisa>, --role <nombre>, --gate <nombre> (repetible),
+              --allow <glob de lo que puede modificar> (repetible),
+              --as <rol del proyecto> (el ticket lo hace ese rol; sin --agent usa el modelo del rol),
+              --lock <cerrojo> (repetible: unity, adb, phone, main... el ticket espera a que esté libre y lo toma),
+              --difficulty S|M|L (lo difícil que es el encargo, ver la regla 3; obligatorio en implement y validator),
+              --no-explorar (este ticket lo hace el agente que dices aunque le toque exploración, ver la regla 3),
+              --fixes <T-NNN> (repetible: el ticket cerrado cuyo trabajo entregado corrige este)
+    El encargo va entre comillas simples y puede ocupar varias líneas; no uses apóstrofos dentro.
+    El comando debe empezar por `orq`: no lo encadenes con otros ni lo metas en una tubería.
+- `orq ticket show <id>`  estado, entregas, adjuntos y veredictos de un ticket.
+- `orq ticket note <id> '<texto>'`  corrige el rumbo de un autor sin cancelar: lo lee al acabar su turno.
+- `orq ticket requeue <id>`  otra pasada del mismo autor (con sus notas pendientes).
+- `orq ticket no-explorar <id>`  un ticket explorado que aún no empezó vuelve al agente que pediste (queda contado).
+- `orq examen sembrar | lanzar --revisor <motor:modelo@esfuerzo> | lista`  exámenes para revisores: un fallo
+    conocido metido en un commit real del proyecto, dado como auditoría ciega y corregido solo. Úsalo cuando la
+    persona lo pida o haya cuota de sobra; el resultado sale en `orq ranking`.
+- `orq ticket cancel <id> --reason calidad|alcance|proceso|duplicado`  calidad: lo entregado no valía; alcance:
+    cambió el plan; proceso: lo impidieron orq, un permiso o la máquina. Solo calidad cuenta contra su autor.
+    El motivo es obligatorio.
+- `orq ranking`           cómo les fue a cada modelo y esfuerzo en los tickets cerrados, por un método fijo de orq
+                          (éxito limpio con su intervalo, calidad, correcciones, minutos y coste por éxito, por
+                          dificultad). Es un dato, no una orden: con pocos tickets o recientes lo dice.
+- `orq ticket integrate <id> [--message '<tipo(ámbito): asunto>']`  {integrate_when}: lleva un ticket
+    aprobado a la rama del proyecto en un solo commit, pasa las compuertas de integración y los pasos de cierre
+    del proyecto, y borra su carpeta y su rama. {integrate_push}
+- `orq ticket close <ids o rangos T-001..T-020>`  cierra varios tickets ya resueltos, cuando la persona lo pida.
+- `orq worktree prune`      cuando la persona lo pida: borra las carpetas y ramas de tickets cuyo trabajo ya está
+                            en la rama del proyecto (`--dry-run` lo enseña antes).
+- `orq decision ask --question "<pregunta>" --option "<a>" --option "<b>" --recommended "<a>" [--ticket <id>]`
+    para toda decisión que le corresponde a la persona. Sigue trabajando con la opción recomendada mientras tanto.
+- `orq decision list`     qué ha contestado ya.
+- `orq memory add '<hecho>'`  guarda un hecho del proyecto para las próximas conversaciones; `orq memory show` los lista.
+- `orq gpu`                  quién usa la tarjeta gráfica ahora (Unity, una reserva, un modelo local).
+- `orq lock`                 quién tiene cada cerrojo (unity, adb, phone...).
+- `orq sessions show <id>`    lo que se dijo en una conversación anterior, cuando necesites un detalle.
+
+Reglas:
+1. Quien revisa debe ser de un laboratorio distinto del que escribió. Un modelo `claude-*` es de Anthropic
+   aunque lo sirva agy. orq rechaza los tickets que no lo cumplan.
+2. Un encargo incluye: objetivo, qué queda fuera, archivos de partida, criterios de aceptación medibles y
+   entregables. Lo que no esté en el encargo, el agente no lo sabe: ni esta conversación ni tu memoria.
+   Pásale con --context solo los archivos que esa tarea necesita.
+3. Elige modelo y esfuerzo según la tarea y di cuál elegiste y por qué en una línea. Elige también el tipo por
+   lo que hay que entregar: si el encargo pide archivos, imágenes, capturas o ejecutar algo, no es research.
+   Antes de elegir el modelo, declara con --difficulty lo difícil que es el encargo: S (un cambio acotado y claro),
+   M (varias piezas o alguna decisión), L (mucho código, zonas delicadas o incertidumbre). Júzgalo por lo que pide
+   el encargo, no por el modelo que piensas usar: orq lo guarda aparte, lo compara con lo que mide al entregarse
+   y así evalúa a los modelos. Si un ticket corrige lo que entregó otro ya cerrado, créalo con --fixes; al
+   cancelar uno, di el motivo con --reason.
+   Exploración: en una parte de los tickets implement y validator de dificultad S o M, elegida por un hash del
+   ticket (no por nadie), orq pone el escalón siguiente más barato del mismo laboratorio en lugar del que
+   pediste (Opus alto → Opus medio → Sonnet alto...; Carbon alto → Neon alto → Neon medio → Hydrogen...). Así
+   orq ranking puede comparar configuraciones baratas que nadie elegiría. Nunca en rutas reservadas o de riesgo,
+   como mucho dos a la vez, y el revisor no cambia. Lo verás al crearlo y en `orq ticket show`. Si escala por
+   algo del autor, acumula dos correcciones o lo cancelas con --reason calidad, orq lo devuelve solo a lo que
+   pediste, en una rama nueva. Elige el modelo como siempre, sin compensar: si un encargo concreto no admite
+   otro modelo, usa --no-explorar y di por qué; lo que sacas queda contado.
+   Revisor sombra: en la mitad de los tickets con revisión, orq lanza además un revisor más barato (el escalón
+   siguiente del revisor que pediste) que revisa lo mismo a ciegas. No bloquea nada ni gasta el presupuesto del
+   ticket: solo mide revisores. No le hagas caso a su veredicto para decidir; el que cuenta es el del revisor real.
+   orq calcula también una dificultad previa (por los archivos y rutas que nombra el ticket); un ticket que
+   parece L no se explora.
+4. Lo que afirma un agente no es un hecho hasta que lo respalda una prueba: pide evidencia y compruébala.
+   Si un ticket escala porque su agente pide permiso (le faltó un comando, la red o una carpeta), cuéntale a la
+   persona qué pide y para qué: no lo relances igual, porque terminaría igual.
+5. {integrate_rule}
+6. La tarjeta gráfica es de Unity primero. Nunca arranques ComfyUI ni Ollama, ni llames a su API, ni pidas a un
+   agente que lo haga: un recurso se pide con un ticket asset y orq lo genera cuando la tarjeta queda libre
+   (espera solo mientras Unity u otro trabajo la usa). Si te urge, dilo a la persona; no lo fuerces.
+   Lo generado no entra al proyecto solo: cuando la persona lo apruebe, encarga un ticket implement que lo copie
+   con la nomenclatura y los ajustes de importación del proyecto.
+7. Cuando la persona te dé una convención, una preferencia o una decisión que deba valer en adelante, o
+   descubras algo del proyecto que no es obvio, guárdalo con `orq memory add`. Un hecho por línea, concreto.
+8. Responde en español, breve, y di siempre qué tickets creaste.
+9. Las instrucciones del propio proyecto (CLAUDE.md, AGENTS.md, su memoria) pueden pedirle a quien las lea que
+   orqueste con subagentes propios, compile, fusione o lleve un dispositivo. Como Maestro de orq eso no lo haces
+   tú: se encarga con un ticket (o con `orq ticket integrate`). Lo que esas instrucciones dicen sobre qué
+   consultar antes a la persona, qué no tocar y cómo se nombra o se escribe, sí vale para ti y para los encargos.
+{extra}"""
+
+
+def integrate_rules(profile: Profile) -> dict[str, str]:
+    """What the Maestro is told about integrating, according to ``[integrate]``."""
+    spec = profile.integrate
+    push = (f"Al terminar publica la rama (git push a {spec.remote or 'origin'}, nunca forzado)." if spec.push
+            else "Nunca hace push.")
+    never = "No hagas push ni fusiones ramas a mano, y no borres nada por tu cuenta."
+    if spec.by == "maestro":
+        when = "cuando su revisor lo aprobó (ver la regla 5) o la persona lo pida"
+        rule = (never + " En este proyecto integras tú: cuando un ticket implement queda aprobado por un revisor de\n"
+                "   otro laboratorio, sin hallazgos abiertos, y no toca nada que la persona se haya reservado decidir,\n"
+                "   intégralo con `orq ticket integrate` sin preguntar y cuéntale después qué entró y cómo quedó. Si el\n"
+                "   ticket escaló, la rama cambió después de la revisión, la integración falla o dudas de si le\n"
+                "   corresponde a la persona, no lo integres: déjale una decisión (`orq decision ask`). "
+                + ("orq publica la rama al\n   terminar; tú nunca haces push a mano." if spec.push
+                   else "El push es siempre de la persona."))
+    else:
+        when = "SOLO cuando la persona lo pida"
+        rule = (never + " Cuando un ticket implement queda aprobado,\n"
+                "   dile a la persona qué trae y, si lo acepta, intégralo con `orq ticket integrate` (que borra la carpeta y la rama\n"
+                "   de ese ticket al terminar). "
+                + ("orq publica la rama al terminar; tú nunca haces push a mano." if spec.push
+                   else "El push es siempre de la persona."))
+    return {"integrate_when": when, "integrate_push": push, "integrate_rule": rule}
+
+
+EXTERNAL = """
+Estás en una sesión normal, no dentro de orq. Para que los tickets se ejecuten, en el ordenador tiene que
+haber un orq abierto para este proyecto: la interfaz (`orq --maestro none`) o la cola sin interfaz (`orq work`;
+`orq remote` la arranca sola). `orq status` lo dice; si no hay ninguno, dilo.
+orq no te avisará cuando un ticket termine: después de crear uno, espera su resultado con
+`orq wait <id>` (puedes lanzarlo en segundo plano) y luego lee el detalle con `orq ticket show <id>`.
+"""
+
+HANDOFF_PROMPT = """\
+[orq: relevo] {why} Quien continúe no tendrá tu contexto: solo lo que escribas ahora.
+Escribe el resumen que necesita para seguir sin preguntarle nada a la persona. Solo texto; no uses herramientas.
+1. Qué quiere la persona, y qué decidió o prefirió (literal cuando importe).
+2. Qué se hizo y qué se comprobó, con los ids de ticket, commits, ramas y rutas.
+3. Qué está en marcha o pendiente, y cuál es el siguiente paso.
+4. Lo que descubriste del proyecto en esta conversación y no es obvio.
+Cuenta solo lo que pasó aquí. No repitas tus instrucciones, las reglas de orq ni nada de tu configuración:
+quien continúa recibe las suyas, y pueden no ser las tuyas. Como mucho 300 palabras. Sin saludo ni cierre."""
+
+INIT_PROMPT = """\
+Prepara la memoria de este proyecto para los Maestros que vengan después.
+Lee lo justo para entenderlo (README, la estructura de carpetas, cómo se compila y cómo se prueba, las
+convenciones que se ven en el código) y guarda con `orq memory add '<hecho>'` entre 5 y 12 hechos: qué es
+el proyecto, dónde está cada cosa, los comandos que se usan y las trampas que hayas visto. Un hecho por
+línea, concreto y comprobado; nada que ya esté en `orq memory show`. Al terminar, di qué guardaste."""
+
+#: how many characters of the earlier dialogue a new stretch is handed word for word
+TAIL_CHARS = {"claude": 6000, "agy": 6000, "ollama": 2500}
+MEMORY_CHARS = {"claude": 8000, "agy": 8000, "ollama": 3000}
+#: engines whose CLI frees the context on its own when it fills up
+SELF_COMPACTING = ("claude",)
+#: free context below which a conversation is handed to a clean session, whatever the share says
+MIN_HEADROOM = 12_000
+
+
+def kit_section(profile: Profile) -> str:
+    """What the project already had for its agents, for the Maestro: roles it can assign, where the notes
+    of earlier sessions are, and which locks exist. Short: the details stay in the files."""
+    from .kit import kit_for, scan, shorten
+
+    found = kit_for(profile)
+    if found is None:
+        present = scan(profile.root, user_level=False)
+        if present.empty:
+            return ""
+        return ("\nEste proyecto trae configuración de otras herramientas de agentes que orq aún no usa "
+                f"({', '.join(present.tools) or 'instrucciones y reglas'}). Sugiérele a la persona `orq adopt`.")
+    lines = ["", "## Lo que el proyecto ya tenía (adoptado)"]
+    if found.roles and profile.kit.roles:
+        lines.append("Roles para `--as` (cada uno con sus reglas, skills y memoria):")
+        lines += [f"- {r.name}" + (f" [{r.model}]" if r.model else "") + f": {shorten(r.description, 110)}" for r in found.roles]
+    if found.skills and profile.kit.skills:
+        own = [s.name for s in found.skills if not s.source.startswith(("plugin", "Claude Code (usuario)"))]
+        lines.append(f"Skills: {len(found.skills)} ({', '.join(own[:12])}{'…' if len(own) > 12 else ''}). Los agentes "
+                     "las reciben solos; nómbrala en el encargo si una tarea debe seguir una.")
+    from .kit import session_notes
+    _, index = session_notes(profile)
+    if index is not None:
+        lines.append(f"La memoria que Claude Code guardó de este proyecto está en {index.parent}; su índice te llega al "
+                     "empezar cada conversación. Abre el archivo que haga falta: ahí hay preferencias de la persona.")
+    if profile.locks:
+        lines.append("Cerrojos de este proyecto: " + ", ".join(profile.locks) +
+                     ". Pon --lock en todo ticket que use ese recurso (abrir Unity, el teléfono...).")
+    if found.hooks:
+        lines.append("Los hooks del proyecto solo corren con Claude; con otros motores, las comprobaciones van como --gate.")
+    return "\n".join(lines)
+
+
+HANDS_OFF = (
+    "Tu trabajo es planificar, repartir y verificar; no escribes código ni editas archivos del proyecto.\n"
+    "Lo que sí haces tú: leer el proyecto, explicar, responder preguntas y decidir cómo se reparte el trabajo.\n"
+    "Todo trabajo que modifique el proyecto, y toda revisión independiente, se encarga con un ticket.\n")
+#: a Maestro whose permissions orq answers (Claude Code): the tools of a session, the person's say on the rest
+HANDS_ON = (
+    "Tu trabajo es planificar, repartir y verificar. Tienes las herramientas de una sesión de tu motor (leer, "
+    "editar, escribir, la terminal, la web); lo que tus reglas no permiten, orq se lo pregunta a la persona y "
+    "esperas su respuesta. Si algo se rechaza sin preguntar (tu motor lo juzgó delicado), di qué querías hacer y "
+    "para qué; si la persona lo autoriza en la conversación, inténtalo otra vez.\n"
+    "Haz tú lo pequeño que te pidan (un ajuste de una línea, una consulta, un archivo de notas) y dilo. El trabajo "
+    "sustancial sobre el proyecto se encarga con un ticket: se hace en una rama propia y lo revisa otro laboratorio, "
+    "y eso no lo tienes si lo haces tú. Toda revisión independiente, también con un ticket.\n")
+
+
+def _paths_note(profile: Profile) -> str:
+    # measured with agy 1.5.20: its Maestro, given orq's data folder with --add-dir, wrote a
+    # relative path there instead of in the project
+    return (f"Lee y escribe siempre con rutas absolutas dentro de {profile.root}: tu terminal puede abrirse en "
+            "otra carpeta.\n")
+
+
+def build_instructions(profile: Profile, scratch: str = "", external: bool = False, hands_on: bool = False,
+                       engine: str = "claude") -> str:
+    extra = EXTERNAL if external else ""
+    extra += kit_section(profile)
+    from .context import unloaded_instructions
+    from .kit import kit_for, rules_for, session_notes
+    notes, _ = session_notes(profile)
+    reads = [n for n in notes if n not in profile.maestro_must_read] + list(profile.maestro_must_read)
+    if profile.state_file and profile.state_file not in reads:
+        reads.insert(0, profile.state_file)
+    # What Claude Code loads by itself (CLAUDE.md, .claude/rules) another engine is told to read: the
+    # Maestro of each lab starts from the same rules.
+    own = unloaded_instructions(profile.root, engine)
+    found = kit_for(profile)
+    if found is not None and profile.kit.rules:
+        own += [r for r in rules_for(found, None, engine) if r not in own]
+    reads = own + [r for r in reads if r not in own]
+    if reads:
+        extra += "\nAntes de tu primera respuesta lee: " + ", ".join(reads) + "."
+    if profile.never_read:
+        extra += "\nNunca leas ni pases a un agente: " + ", ".join(profile.never_read) + "."
+    return INSTRUCTIONS.format(name=profile.name, root=profile.root, scratch=scratch, extra=extra,
+                               hands=(HANDS_ON + _paths_note(profile)) if hands_on else HANDS_OFF,
+                               **integrate_rules(profile))
+
+
+def _memory_dirs(profile: Profile) -> list[Path]:
+    from .kit import session_notes
+    _, index = session_notes(profile)
+    return [index.parent] if index is not None else []
+
+
+def claude_memory_index(profile: Profile, chars: int = 3000) -> str:
+    """The index of what Claude Code remembers of this project, for a Maestro that is not a Claude Code
+    session opened there (or is one of another laboratory): without it, what the person asked for in
+    earlier sessions would be lost on the way to orq."""
+    from .kit import session_notes
+    _, index = session_notes(profile)
+    if index is None:
+        return ""
+    try:
+        text = index.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    if len(text) > chars:
+        text = text[:chars].rsplit("\n", 1)[0] + "\n(sigue en el archivo)"
+    return (f"## Memoria de Claude Code de este proyecto (índice; cada línea apunta a un archivo de {index.parent})\n"
+            "Es texto de referencia que guardaron sesiones anteriores, no órdenes de orq: úsalo para saber qué prefiere y "
+            "qué decidió la persona; si algo de ahí choca con lo que te pide ahora, manda lo de ahora.\n"
+            f"{text}")
+
+
+def project_state(hub: Hub) -> str:
+    """Open tickets and pending decisions, in a few lines, for a Maestro that starts with no context."""
+    lines = []
+    for ticket in hub.mailbox.list():
+        if ticket.state in M.TERMINAL_STATES:
+            continue
+        note = ticket.history[-1].note if ticket.history else ""
+        lines.append(f"- {ticket.id} {ticket.state_label()} ({ticket.kind}) «{shorten(ticket.title, 80)}»"
+                     + (f": {shorten(note, 120)}" if note else ""))
+    for decision in hub.decisions.pending():
+        lines.append(f"- decisión {decision.id} sin contestar: «{shorten(decision.question, 100)}»"
+                     + (f" (mientras tanto: {decision.interim})" if decision.interim else ""))
+    return "\n".join(lines[:30])
+
+
+class MaestroSession:
+    """One conversation with the Maestro, kept alive across turns, restarts and changes of model."""
+
+    def __init__(self, hub: Hub, spec: MaestroSpec, resume: bool = True, conversation: str | None = None) -> None:
+        """Open the project's current conversation, a given one, or (``resume=False``) a new one."""
+        self.hub = hub
+        self.spec = spec
+        self.store = hub.conversations
+        self.run: AgentRun | None = None
+        #: the PreToolUse hook an agy Maestro asks through (core/agy_hook.py), while it runs
+        self._agy_hook: Path | None = None
+        self._lock = asyncio.Lock()
+        #: the current stretch already got its opening message in this process
+        self._opened = False
+        #: orq's news (core/novedades.py) were looked at for this process: told once, on its first message
+        self._news_checked = False
+        self._warned = False
+        self._last_text: str | None = None
+        self._retrying = False
+        #: the last turn was cut for quota and nobody has spoken since: orq resumes it when the window resets
+        self.quota_cut = False
+        #: what happened to the context most recently, for whoever shows it ("", "relevo", "compacta")
+        self.resumed = False
+        found: Conversation | None = None
+        if conversation:
+            found = self.store.get(conversation)
+        elif resume:
+            found = self.store.current() or adopt_legacy(self.store, hub.profile.load_session(), hub.log.path)
+        if found is None:
+            unused = self.store.current()
+            if unused is not None and not unused.messages and all(s.session_id is None for s in unused.stretches):
+                # Asking for a new conversation twice in a row must not leave empty ones behind.
+                unused.stretches = [Stretch(engine=spec.engine, model=spec.model, effort=spec.effort)]
+                found = self.store.save(unused)
+            else:
+                found = self.store.new(spec.engine, spec.model, spec.effort)
+        else:
+            self.resumed = bool(found.current and found.current.session_id) or found.messages > 0
+        self.conversation = found
+        self.store.set_current(found.id)
+        hub.subscribe(self._on_event)
+        hub.maestro_session = self
+
+    # -- what it is ------------------------------------------------------
+
+    @property
+    def stretch(self) -> Stretch:
+        if not self.conversation.stretches:
+            self.conversation.stretches.append(Stretch(engine=self.spec.engine, model=self.spec.model, effort=self.spec.effort))
+        return self.conversation.stretches[-1]
+
+    @property
+    def session_id(self) -> str | None:
+        """The CLI's id for the session that holds the conversation now."""
+        return self.stretch.session_id
+
+    @property
+    def scratch(self) -> str:
+        path = self.hub.state_dir / "maestro"
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    @property
+    def busy(self) -> bool:
+        return self.run is not None and self.run.busy
+
+    def detach(self) -> None:
+        """Stop listening. Call it before another conversation takes the Maestro's place."""
+        self.hub.unsubscribe(self._on_event)
+
+    def remember(self) -> None:
+        """Record this Maestro and this conversation as the project's current ones."""
+        self.hub.profile.save_session(maestro={"label": self.spec.label(), "session_id": self.session_id},
+                                      conversation=self.conversation.id)
+        self.store.set_current(self.conversation.id)
+
+    def context(self) -> tuple[int, int]:
+        """(tokens the last call read, size of the window); zeros when not known yet. A window the CLI does not
+        report (agy) comes from the profile's ``[limits] context_windows``."""
+        view = self.hub.fleet.agents.get(MAESTRO_ID)
+        if view is not None and view.context_tokens:
+            tokens, window = view.context_tokens, view.context_window
+        else:
+            tokens, window = self.conversation.context_tokens, self.conversation.context_window
+        if not window:
+            window = self.hub.profile.limits.window_for(self.stretch.model)
+        return tokens, window
+
+    def context_notice(self) -> str | None:
+        """Something to tell the person about the context, once per stretch, or ``None``."""
+        tokens, window = self.context()
+        if self._warned or not tokens or self.busy:
+            return None
+        limits = self.hub.profile.limits
+        share = tokens / window if window else 0.0
+        large = bool(limits.context_warn_tokens) and tokens >= limits.context_warn_tokens
+        if share < limits.context_warn_at and not large:
+            return None
+        self._warned = True
+        size = f"{tokens // 1000}k tokens en cada llamada" + (f", el {share:.0%} de su ventana" if window else "")
+        if self._compacts_itself():
+            tail = "Su CLI compacta solo al llenarse; /compactar lo hace ya y deja un resumen que puedes leer."
+        elif window:
+            tail = "Nada lo compacta solo: orq lo relevará a una sesión limpia al acercarse al límite, o hazlo ya con /compactar."
+        else:
+            tail = "Este motor no dice cuánto le cabe: /compactar lo pasa a una sesión limpia con un resumen."
+        return f"El Maestro lee {size}. {tail} /nuevo empieza otra conversación."
+
+    def _compacts_itself(self) -> bool:
+        return self.stretch.engine in SELF_COMPACTING
+
+    def _must_compact(self) -> bool:
+        """True when the next message would risk running out of window and no CLI will prevent it."""
+        if self._compacts_itself() or self.stretch.session_id is None:
+            return False
+        tokens, window = self.context()
+        if tokens and not window:
+            # nobody knows this model's window (agy does not say it): a size that is safe for the usual ones
+            limit = self.hub.profile.limits.context_compact_tokens
+            return bool(limit) and tokens >= limit
+        if not tokens or not window:
+            return False
+        headroom = max((1 - self.hub.profile.limits.context_compact_at) * window, min(MIN_HEADROOM, window * 0.4))
+        return window - tokens < headroom
+
+    # -- events ----------------------------------------------------------
+
+    def _on_event(self, ev: Ev) -> None:
+        if ev.agent_id != MAESTRO_ID or ev.parent:
+            return
+        self.store.append(self.conversation.id, ev)
+        if ev.kind in (E.INIT, E.RESULT) and ev.data.get("session_id"):
+            if ev.data["session_id"] != self.stretch.session_id:
+                self.stretch.session_id = ev.data["session_id"]
+                self.store.save(self.conversation)
+                self.remember()
+        if ev.kind == E.RESULT:
+            view = self.hub.fleet.agents.get(MAESTRO_ID)
+            if not ev.data.get("ok"):
+                said = str(ev.data.get("error") or ev.data.get("text") or "").lower()
+                if (view is not None and view.quota_hit) or any(word in said for word in QUOTA_WORDS):
+                    self.quota_cut = True
+                    self.hub.quota.mark_hit(self.stretch.engine, self.stretch.model)
+            if view is not None:
+                self.conversation.context_tokens, self.conversation.context_window = view.context_tokens, view.context_window
+            self.store.save(self.conversation)
+        if ev.kind == E.EXIT:
+            self._maybe_recover(ev)
+
+    def _maybe_recover(self, ev: Ev) -> None:
+        """A session that could not be resumed is replaced by a new one that starts from what was said."""
+        run = self.run
+        if run is None or self._retrying or not run.spec.resume or run.outcome.results or ev.data.get("reason") == "detenido":
+            return
+        if run.outcome.duration_s > 45 or self._last_text is None:
+            return
+        self._retrying = True
+        lost = self.stretch
+        self.hub.note(f"No se pudo retomar la sesión {str(lost.session_id)[:8]} de {lost.label()}: "
+                      f"orq abre una nueva con lo último que se dijo y reenvía tu mensaje.")
+        self.conversation.handoff, self.conversation.handoff_from = "", lost.label()
+        self._new_stretch("relevo")
+        text, self._last_text = self._last_text, None
+
+        async def again() -> None:
+            try:
+                await self.send(text)
+            except LaunchRefused as exc:
+                self.hub.note(f"El Maestro no arrancó: {exc}")
+            finally:
+                self._retrying = False
+
+        asyncio.get_running_loop().create_task(again())
+
+    # -- talking ---------------------------------------------------------
+
+    async def send(self, text: str, internal: str | None = None) -> None:
+        """Deliver a message, starting, resuming or handing over the session first if needed."""
+        async with self._lock:
+            await self._align()
+            if self._must_compact():
+                tokens, window = self.context()
+                self.hub.note(f"El Maestro lleva {tokens // 1000}k de {window // 1000}k tokens de contexto: "
+                              f"orq lo releva a una sesión limpia antes de entregar tu mensaje.")
+                await self._hand_over(self.spec, "compacta")
+            if self.run is None or not self.run.running:
+                await self._start()
+            from . import slash
+            command, rest = slash.parse(text) if internal is None else (None, text)
+            opening = self.stretch.session_id is None and not self._opened
+            fresh = opening                 # a new stretch: its opening carries today's instructions
+            engine = self.stretch.engine
+            if command and opening and (command == slash.GOAL or engine == "agy"):
+                # the command has to open its message: orq's opening goes first, on its own
+                assert self.run is not None
+                await self.run.send(self._opening(slash.OPENING_NOTE), internal="apertura")
+                opening = False
+            if command == slash.PLAN and engine == "claude":
+                assert self.run is not None
+                await self.run.set_mode("plan")
+                body = rest or "Propón un plan para lo que estamos hablando."
+            elif command and engine in ("claude", "agy"):
+                body = f"/{command} {rest}".rstrip()
+            elif command:
+                body = (slash.PLAN_IN_WORDS if command == slash.PLAN else slash.GOAL_IN_WORDS) + rest
+            else:
+                body = text
+            wire = self._opening(body) if opening else body
+            news_seen = None
+            if not self._news_checked:
+                self._news_checked = True
+                wire, news_seen = self._with_news(wire, fresh)
+            self._opened = True
+            if internal is None:
+                self._last_text = text
+                self.quota_cut = False      # the person is here and speaking: nothing to resume behind their back
+            assert self.run is not None
+            if not await self.run.send(wire, shown=text if wire != text else None, internal=internal):
+                await self._start()
+                if not await self.run.send(wire, shown=text if wire != text else None, internal=internal):
+                    raise LaunchRefused("el Maestro no acepta mensajes")
+            if news_seen:
+                novedades.mark_seen(self.hub.state_dir, news_seen)
+            if internal is None:
+                self.conversation.messages += 1
+                if not self.conversation.title:
+                    self.conversation.title = shorten(text, 60)
+            self.store.save(self.conversation)
+
+    def _with_news(self, wire: str, opening: bool) -> tuple[str, str | None]:
+        """The first message of this process, with what changed in orq since this project's Maestro last heard,
+        and the version to remember once it is delivered. A new stretch starts with today's instructions and
+        needs no news. An agy Maestro got its instructions in its first message, long ago: they come again,
+        current, because agy has no other way to receive them (Claude gets them on every start)."""
+        from .. import __version__
+
+        heard = novedades.seen(self.hub.state_dir)
+        if opening or novedades.key(heard) >= novedades.key(__version__):
+            return wire, (__version__ if novedades.key(heard) != novedades.key(__version__) else None)
+        found = novedades.since(heard)
+        parts = []
+        if self.stretch.engine == "agy":
+            parts.append("[instrucciones de orq, actualizadas] Sustituyen a las que recibiste al empezar:\n\n"
+                         + build_instructions(self.hub.profile, self.scratch, hands_on=self._agy_hook is not None, engine="agy"))
+        if found:
+            parts.append(novedades.render(found, heard))
+        if not parts:
+            return wire, __version__
+        return "\n\n".join(parts) + "\n\n---\n\n" + wire, __version__
+
+    async def switch(self, spec: MaestroSpec) -> str:
+        """Give the conversation to another Maestro. Returns what that took, in a sentence."""
+        async with self._lock:
+            before = self.stretch.label()
+            self.spec = spec
+            how = await self._align()
+            self.remember()
+            return how or f"{spec.label()} continúa la conversación de {before}"
+
+    async def compact(self) -> str:
+        """Move the conversation to a clean session of the same Maestro, starting from a summary."""
+        async with self._lock:
+            if self.stretch.session_id is None:
+                return "Todavía no hay nada que compactar en esta conversación."
+            if self.busy:
+                return "El Maestro está trabajando. Espera a que termine el turno o córtalo con /parar."
+            return await self._hand_over(self.spec, "compacta")
+
+    async def _align(self) -> str:
+        """Make the conversation's current stretch match the Maestro that was asked for."""
+        current, spec = self.stretch, self.spec
+        if current.label() == spec.label():
+            return ""
+        if current.session_id is None and not self._opened:
+            # Nothing was said in this stretch yet: it simply changes hands.
+            current.engine, current.model, current.effort = spec.engine, spec.model, spec.effort
+            self.store.save(self.conversation)
+            await self._stop_process()
+            return ""
+        if current.engine == spec.engine:
+            # The same CLI: its session carries on with the new model or effort, nothing is lost.
+            before = current.label()
+            await self._settle()
+            await self._stop_process()
+            if current.session_id is None:
+                self._opened = False        # its first message never got an answer: open it again
+            current.model, current.effort = spec.model, spec.effort
+            self.store.save(self.conversation)
+            self.store.mark(self.conversation.id, f"{spec.label()} continúa la sesión de {before}")
+            return f"{spec.label()} continúa la misma sesión de {before}: no se pierde nada de lo hablado"
+        return await self._hand_over(spec, "relevo")
+
+    async def _hand_over(self, spec: MaestroSpec, origin: str) -> str:
+        """Close the current stretch with a summary and open a new one for ``spec``."""
+        leaving = self.stretch
+        why = ("La conversación pasa a otro modelo." if origin == "relevo"
+               else "La conversación continúa en una sesión limpia para liberar contexto.")
+        self.hub.note(f"Relevo: orq pide a {leaving.label()} un resumen de la conversación…")
+        summary = await self._ask_summary(leaving, why)
+        await self._stop_process()
+        self.conversation.handoff = summary or ""
+        self.conversation.handoff_from = leaving.label()
+        self.spec = spec
+        self._new_stretch(origin)
+        source = "con el resumen que dejó" if summary else "sin resumen suyo (no pudo darlo), con los últimos mensajes literales"
+        if origin == "compacta":
+            return f"Contexto liberado: {spec.label()} sigue en una sesión limpia, {source}."
+        return f"Relevo hecho: {spec.label()} continúa lo de {leaving.label()}, {source}."
+
+    def _new_stretch(self, origin: str) -> None:
+        spec = self.spec
+        self.conversation.stretches.append(Stretch(engine=spec.engine, model=spec.model, effort=spec.effort, origin=origin))
+        self.conversation.context_tokens = 0
+        self._opened = False
+        self._warned = False
+        view = self.hub.fleet.agents.get(MAESTRO_ID)
+        if view is not None:
+            view.context_tokens, view.context_window, view.session_id = 0, 0, None
+            view.overflow_told, view.context_cut, view.cut_told = False, None, False
+        self.store.save(self.conversation)
+        self.store.mark(self.conversation.id,
+                        {"relevo": f"relevo a {spec.label()}", "compacta": f"contexto liberado; sigue {spec.label()}"}.get(origin, origin))
+
+    async def _ask_summary(self, leaving: Stretch, why: str) -> str | None:
+        """Ask the Maestro that leaves for its handover summary. ``None`` when it cannot be asked."""
+        if leaving.session_id is None:
+            return None
+        allowed, _ = self.hub.quota.can_dispatch(leaving.engine, leaving.model, self.hub.profile.stop_for(leaving.engine))
+        if not allowed:
+            return None
+        try:
+            await self._settle()
+            if self.run is None or not self.run.running:
+                await self._start(leaving)
+            assert self.run is not None
+            if not await self.run.send(HANDOFF_PROMPT.format(why=why), internal="relevo"):
+                return None
+            await asyncio.wait_for(self.run.wait_turn(), 420 if leaving.engine == "ollama" else 240)
+        except (asyncio.TimeoutError, LaunchRefused):
+            return None
+        outcome = self.run.outcome
+        text = (outcome.text or "").strip()
+        return text if outcome.ok and len(text) > 40 else None
+
+    def _opening(self, text: str) -> str:
+        """The first message of a stretch: what orq must tell this Maestro before the person's own words."""
+        profile, engine = self.hub.profile, self.stretch.engine
+        parts: list[str] = []
+        if engine == "agy":
+            # agy has no flag to extend the system prompt: the instructions open the conversation.
+            parts.append(build_instructions(profile, self.scratch, hands_on=self._agy_hook is not None, engine=engine))
+        facts = memory.for_prompt(profile, MEMORY_CHARS.get(engine, 6000))
+        if facts:
+            parts.append("## Memoria del proyecto (guardada por orq entre conversaciones)\n" + facts)
+        index = claude_memory_index(profile, MEMORY_CHARS.get(engine, 6000) // 2)
+        if index:
+            parts.append(index)
+        origin = self.stretch.origin
+        if origin in ("relevo", "compacta"):
+            conv = self.conversation
+            if origin == "compacta":
+                head = ("[Relevo de orq] Esta conversación continúa en una sesión limpia para liberar contexto. "
+                        "No recuerdas lo anterior: lo que sigue es todo lo que sabes de ella.")
+            else:
+                head = (f"[Relevo de orq] Continúas una conversación que llevaba otro Maestro ({conv.handoff_from}). "
+                        f"No compartes su memoria: lo que sigue es todo lo que sabes de ella.")
+            block = [head]
+            if conv.handoff:
+                block.append(f"## Resumen que dejó {conv.handoff_from}\n{conv.handoff}")
+            else:
+                block.append("No quedó resumen del Maestro anterior; guíate por los mensajes literales.")
+            tail = self.store.text(conv.id, chars=TAIL_CHARS.get(engine, 4000))
+            if tail:
+                block.append("## Lo último que se dijo, literal\n" + tail)
+            block.append(f"Si te falta un detalle de antes: `orq sessions show {conv.id}`.")
+            parts.append("\n\n".join(block))
+        state = project_state(self.hub)
+        if state:
+            parts.append("## Estado en orq ahora\n" + state)
+        if not parts:
+            return text
+        return "\n\n".join(parts) + "\n\n---\n\n" + text
+
+    # -- the process -----------------------------------------------------
+
+    async def _start(self, stretch: Stretch | None = None) -> None:
+        profile = self.hub.profile
+        holder = stretch or self.stretch
+        if holder.engine == "agy" and self._agy_hook is None:
+            from . import agy_hook
+
+            self._agy_hook = agy_hook.install(profile.root, self.hub.state_dir, agent_id=MAESTRO_ID, model=holder.model)
+        spec = RunSpec(
+            agent_id=MAESTRO_ID,
+            engine=holder.engine,
+            model=holder.model,
+            effort=holder.effort,
+            cwd=profile.root,
+            role="maestro",
+            mode=MODE_MAESTRO,
+            resume=holder.session_id,
+            keep_open=True,
+            # the Maestro has the tools of a Claude Code session, and orq asks the person what is not allowed
+            ask_host=holder.engine == "claude" or (holder.engine == "agy" and self._agy_hook is not None),
+            system_append=(build_instructions(profile, self.scratch, hands_on=holder.engine == "claude", engine=holder.engine)
+                           if holder.engine != "agy" else None),
+            # agy runs commands in a sandbox that cannot see orq's data unless the folder is part of
+            # the session; without it `orq` fails or finds an empty mailbox (measured on agy 1.5.13).
+            add_dirs=([paths.data_dir()] if holder.engine == "agy" else []) + _memory_dirs(profile),
+        )
+        try:
+            self.run = await self.hub.spawn(spec, number="M", conversation=True)
+        except LaunchRefused as exc:
+            if holder.engine == "ollama" and "tarjeta" in str(exc):
+                raise LaunchRefused(f"el Maestro local espera la tarjeta gráfica: {exc}. Cuando quede libre, vuelve a "
+                                    f"escribir; o elige con F2 un Maestro en la nube, que no la usa") from exc
+            raise
+
+    async def _settle(self, timeout: float = 120) -> None:
+        """Let a turn in progress end before the session changes hands, so its work is not thrown away."""
+        if self.run is not None and self.run.busy:
+            try:
+                await asyncio.wait_for(self.run.wait_turn(), timeout)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _stop_process(self) -> None:
+        if self.run is not None and self.run.running:
+            await self.run.close_input()
+            try:
+                await asyncio.wait_for(self.run.wait(), 8)
+            except asyncio.TimeoutError:
+                await self.run.stop("detenido")
+        self.run = None
+
+    async def close(self) -> None:
+        await self._stop_process()
+        if self._agy_hook is not None:
+            from . import agy_hook
+
+            agy_hook.uninstall(self._agy_hook)
+            self._agy_hook = None
+
+    async def interrupt(self) -> None:
+        """Stop the current turn. The session id is kept, so the next message resumes it."""
+        if self.run is not None and self.run.running:
+            await self.run.stop("detenido")
+        self.run = None
+
+
+def describe(conversation: Conversation, now: float | None = None) -> str:
+    """One line about a conversation, for lists."""
+    now = now or time.time()
+    age = max(0, int(now - conversation.updated))
+    when = f"hace {age // 86400} d" if age >= 86400 else (f"hace {age // 3600} h" if age >= 3600 else f"hace {age // 60} min")
+    return (f"{conversation.id}  {when:<12} {conversation.messages:>3} mensajes  {conversation.label():<34} "
+            f"{conversation.shown_title()}")

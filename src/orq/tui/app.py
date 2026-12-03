@@ -1,0 +1,1083 @@
+"""The orq interface: fleet on top, tickets and activity below, the Maestro one line away."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections import deque
+
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
+from textual.widgets import DataTable, Footer, Input, RichLog, Static
+
+from ..config import MaestroSpec, Profile
+from ..core import events as E, memory, models as M
+from ..core.catalog import ModelChoice, all_choices
+from ..core.events import Ev, shorten
+from ..core.fleet import fmt_tokens
+from ..core.hub import Hub, LaunchRefused
+from ..core.labs import badge
+from ..core.maestro import INIT_PROMPT, MAESTRO_ID, MaestroSession
+from ..core.mailbox import MailboxError, atomic_write_text
+from ..core.scheduler import Scheduler
+from . import render
+from .schema import AgentCard, SchemaView
+from .screens import (
+    NEW_CONVERSATION,
+    NO_MAESTRO,
+    AgentDetailScreen,
+    ConfirmScreen,
+    DeliveriesScreen,
+    DecisionScreen,
+    HelpScreen,
+    InboxScreen,
+    AdoptScreen,
+    MaestroPicker,
+    SessionPicker,
+    TextScreen,
+    TicketScreen,
+)
+
+#: value of ``resume`` that means "show me the list and let me choose"
+PICK = "?"
+
+def local_server_up() -> bool:
+    """True when a local Ollama server answers; looked up through the module so tests can replace it."""
+    from ..adapters import ollama
+
+    return ollama.get_json("/api/version", timeout=1.0) is not None
+
+
+#: log that collects orq's own notes; it is also the Maestro's conversation
+GENERAL = MAESTRO_ID
+#: ticket states worth interrupting the user (and telling the Maestro) about
+SETTLED = (M.AWAITING_HUMAN, M.ESCALATED, M.FAILED, M.DONE, M.PAUSED_QUOTA)
+
+
+class OrqApp(App[int]):
+    TITLE = "orq"
+    CSS = """
+    #header { height: 5; background: #0b1118; }
+    #table-view { height: 1fr; }
+    Screen.mode-schema #table-view { display: none; }
+    Screen.mode-table #schema { display: none; }
+    #fleet { height: 12; border-bottom: solid $panel; overflow-x: hidden; }
+    #middle { height: 1fr; }
+    #tickets { width: 72; border-right: solid $panel; overflow-x: hidden; }
+    #detail { width: 1fr; }
+    #detail-title { height: 1; background: $boost; }
+    #log { height: 1fr; padding: 0 1; }
+    #typing { height: 1; color: $text-muted; padding: 0 1; }
+    #prompt { border: tall #1b98ac; }
+    Screen.zoom #fleet { display: none; }
+    Screen.zoom #tickets { display: none; }
+    """
+    BINDINGS = [
+        Binding("f1", "help", "Ayuda"),
+        Binding("f2", "pick_maestro", "Maestro"),
+        Binding("f3", "inbox", "Te esperan"),
+        Binding("f4", "zoom", "Ampliar"),
+        Binding("f5", "refresh_quota", "Cuotas"),
+        Binding("f6", "toggle_view", "Esquema/Tabla"),
+        Binding("ctrl+k", "stop_agent", "Detener agente", priority=True),
+        Binding("escape", "focus_prompt", "Mensaje", show=False),
+        Binding("ctrl+q", "request_quit", "Salir", priority=True),
+    ]
+
+    def __init__(self, profile: Profile, maestro: MaestroSpec | None = None, no_maestro: bool = False,
+                 fresh: bool = False, hub: Hub | None = None, choices: list[ModelChoice] | None = None,
+                 view: str | None = None, resume: str | None = None, rc=None) -> None:
+        super().__init__()
+        self.profile = profile
+        #: where the relay is, when this session is also driven from a phone (``orq --rc`` or ``/rc``)
+        self._rc_spec = rc
+        self.remote = None
+        #: conversation to open at start: an id, ``PICK`` to choose from the list, or ``None`` for the last one
+        self._resume = resume
+        #: "schema" (boxes by ticket) or "table"; the last one used in the project is remembered
+        self.orq_view = view or profile.load_session().get("view") or "schema"
+        self._maestro_typing = ""
+        self._last_notice = ""
+        self.hub = hub or Hub(profile)
+        self.scheduler = Scheduler(self.hub)
+        self.scheduler.watch.maestro = lambda: self.maestro
+        from ..core.maestro_permits import attach
+        attach(self.hub, lambda: self.maestro)
+        self.maestro_spec: MaestroSpec | None = maestro
+        self.maestro: MaestroSession | None = None
+        self._no_maestro = no_maestro
+        self._fresh = fresh
+        self._choices = choices
+        self.logs: dict[str, deque] = {}
+        self.selected = GENERAL
+        self.detail_mode = "agent"
+        self._shown_ticket: str | None = None
+        self._fleet_keys: list[str] = []
+        self._fleet_cells: dict[str, list[str]] = {}
+        self._ticket_keys: list[str] = []
+        self._ticket_stamp: dict[str, float] = {}
+        self._tickets: dict[str, M.Ticket] = {}
+        self._states: dict[str, str] = {}
+        self._first_ticket_pass = True
+        self._typing = ""
+        self._queued_text: str | None = None
+        self._jobs: set[asyncio.Task] = set()
+        self._quitting = False
+        self._gpu_text = ""
+        #: (when it was read, this project's week, every project's week), as the CLIs priced it
+        self._spend_cache: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self._gpu_ticks = 0
+        self._gpu_reading = False
+
+    # -- layout ----------------------------------------------------------
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="header")
+        yield SchemaView(id="schema")
+        with Vertical(id="table-view"):
+            yield DataTable(id="fleet", cursor_type="row")
+            with Horizontal(id="middle"):
+                yield DataTable(id="tickets", cursor_type="row")
+                with Vertical(id="detail"):
+                    yield Static(id="detail-title")
+                    yield RichLog(id="log", wrap=True, markup=False, max_lines=5000)
+                    yield Static(id="typing")
+        yield Input(id="prompt", placeholder="Mensaje al Maestro y Enter.  F1 ayuda · F2 elegir Maestro · F3 te esperan")
+        yield Footer()
+
+    def _main(self, selector, expect_type=None):
+        """A widget of the main screen, even while a dialog (adopting a project, a decision) is on top:
+        app.query_one looks only at the screen in front, and the periodic refresh would fail."""
+        screen = self.screen_stack[0] if self.screen_stack else self.screen
+        return screen.query_one(selector, expect_type) if expect_type is not None else screen.query_one(selector)
+
+    def on_mount(self) -> None:
+        fleet = self._main("#fleet", DataTable)
+        for index, (label, width) in enumerate(render.FLEET_COLUMNS):
+            fleet.add_column(label, width=width, key=f"c{index}")
+        tickets = self._main("#tickets", DataTable)
+        for index, (label, width) in enumerate([("Ticket", 8), ("Estado", 17), ("Qué es · quién lo hace", None)]):
+            tickets.add_column(label, width=width, key=f"t{index}")
+        self.hub.subscribe(self._on_event)
+        self.screen.add_class(f"mode-{self.orq_view}")
+
+        from ..core import kit as K
+        if K.should_offer(self.profile):
+            found = K.scan(self.profile.root)
+            self.push_screen(AdoptScreen(self.profile.name, K.describe(found), K.plan(found, K.offered(found))),
+                             self._adopt_answered)
+        else:
+            self._open_session()
+        interrupted = self.scheduler.reconcile()
+        if interrupted:
+            self.hub.note("Tickets interrumpidos al cerrar la sesión anterior: " + ", ".join(interrupted)
+                          + ". Ábrelos con F3 para reanudarlos.")
+
+        if self._rc_spec is not None:
+            self._start_remote()
+        self.set_interval(1.0, self._refresh_fleet)
+        self.set_interval(0.09, self._pulse_links)
+        self.set_interval(2.0, self._refresh_tickets)
+        self.set_interval(1.5, self._tick)
+        self.set_interval(180.0, self.action_refresh_quota)
+        self.action_refresh_quota()
+        self._refresh_fleet()
+        self._refresh_tickets()
+        self._show_agent(GENERAL)
+        self._main("#prompt", Input).focus()
+
+    def _adopt_answered(self, answer: str | None) -> None:
+        from ..config import load_profile
+        from ..core import kit as K
+        if answer == "all":
+            where, detail = K.adopt(self.profile)
+            if where == "orq.toml":
+                self.push_screen(TextScreen("Añade esto a tu orq.toml", "```toml\n" + detail + "\n```"))
+            else:
+                fresh = load_profile(self.profile.root)
+                # the hub and the scheduler hold this same profile object: update it in place
+                for name in ("kit", "extra_tools", "mcp", "locks"):
+                    setattr(self.profile, name, getattr(fresh, name))
+                self.hub.note(f"Adoptado: orq usa ya los roles, skills, reglas, permisos y notas del proyecto ({detail}).")
+        elif answer == "never":
+            K.decline(self.profile)
+            self.profile.kit.declined = True
+            self.hub.note("No volveré a preguntarlo en este proyecto; orq adopt lo hace cuando quieras.")
+        self._open_session()
+
+    def _open_session(self) -> None:
+        wanted = self._resume if self._resume not in (None, PICK) else None
+        if wanted and self.maestro_spec is None and not self._no_maestro:
+            self.maestro_spec = self._holder_of(wanted)     # a conversation comes back with the Maestro that held it
+        if self.maestro_spec is None and not self._no_maestro:
+            # The Maestro of the last session; the profile's default only decides the very first time.
+            self.maestro_spec = self._last_maestro() or self.profile.maestro
+        if self.maestro_spec is not None:
+            self._open_conversation(self.maestro_spec, fresh=self._fresh, conversation=wanted)
+            self._fresh = False
+        elif self._no_maestro:
+            self.hub.note("Sin Maestro. Crea tickets con `orq ticket new` desde otra terminal; aquí verás cómo se ejecutan.")
+        else:
+            self.call_later(self.action_pick_maestro)
+        if self._resume == PICK:
+            self.call_later(self.action_sessions)
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._jobs.add(task)
+        task.add_done_callback(self._jobs.discard)
+
+    def _last_maestro(self) -> MaestroSpec | None:
+        label = (self.profile.load_session().get("maestro") or {}).get("label")
+        try:
+            return MaestroSpec.parse(label) if label else None
+        except ValueError:
+            return None
+
+    def _holder_of(self, conversation_id: str) -> MaestroSpec | None:
+        """The Maestro that last held a conversation."""
+        try:
+            holder = self.hub.conversations.get(conversation_id).current
+        except MailboxError:
+            return None
+        if holder is None:
+            return None
+        try:
+            return MaestroSpec(engine=holder.engine, model=holder.model, effort=holder.effort)
+        except ValueError:
+            return None
+
+    # -- events from agents ----------------------------------------------
+
+    def _on_event(self, ev: Ev) -> None:
+        key = ev.agent_id if ev.agent_id in self.hub.fleet.agents else GENERAL
+        child_number = None
+        if ev.parent:
+            child_id = self.hub.fleet._children.get((ev.agent_id, ev.parent))
+            child = self.hub.fleet.agents.get(child_id) if child_id else None
+            child_number = child.number if child else "sub"
+        if ev.kind == E.STATUS and ev.data.get("orq") and ev.summary:
+            self._last_notice = time.strftime("%H:%M", time.localtime(ev.ts)) + "  " + ev.summary
+        if key == GENERAL and not ev.parent:
+            if ev.kind == E.TEXT_DELTA:
+                self._maestro_typing = (self._maestro_typing + ev.data.get("text", ""))[-600:]
+            elif ev.kind in (E.TEXT, E.RESULT, E.TOOL_START, E.USER):
+                self._maestro_typing = ""
+        if ev.kind == E.TEXT_DELTA:
+            if key == self.selected and not ev.parent and self.detail_mode == "agent":
+                self._typing = (self._typing + ev.data.get("text", ""))[-400:]
+                self._main("#typing", Static).update(Text("escribe: " + shorten(self._typing[-150:], 150), style="italic grey62"))
+            return
+        if ev.kind in (E.TEXT, E.RESULT, E.TOOL_START) and key == self.selected and not ev.parent and self._typing:
+            self._typing = ""
+            self._main("#typing", Static).update("")
+        lines = render.event_lines(ev, child_number)
+        if lines:
+            self.logs.setdefault(key, deque(maxlen=1500)).extend(lines)
+            if key == self.selected and self.detail_mode == "agent":
+                log = self._main("#log", RichLog)
+                for item in lines:
+                    log.write(item)
+            if key == GENERAL:
+                conversation = self._main("#maestro-log", RichLog)
+                for item in lines:
+                    conversation.write(item)
+        if ev.kind == E.ERROR and not ev.parent and ev.agent_id != "orq":
+            view = self.hub.fleet.agents.get(ev.agent_id)
+            self.notify(ev.summary, title=f"Error en {view.role if view else ev.agent_id}", severity="error", timeout=8)
+        if ev.kind == E.PERMISSION_ASK:
+            view = self.hub.fleet.agents.get(ev.agent_id)
+            self.notify(f"{view.role if view else ev.agent_id} espera tu respuesta: {ev.data.get('tool')}. "
+                        "F3 para contestar (también desde el teléfono).",
+                        title="Permiso pedido", severity="warning", timeout=20)
+
+    # -- periodic refresh ------------------------------------------------
+
+    def _start_remote(self) -> None:
+        """Let a paired phone see and drive this same session, through the person's relay."""
+        from ..config import load_rc
+        from ..rc.link import LinkError
+        from ..rc.session import Remote
+
+        if self.remote is not None:
+            self.hub.note(f"Control remoto: {self.remote.status()}. `orq rc pair` empareja un teléfono; "
+                          f"`orq rc devices` los lista.")
+            return
+        spec = self._rc_spec or load_rc()
+        if not spec.active:
+            self.hub.note("Control remoto: falta [rc] url y token en la configuración de orq (ver `orq rc status`).")
+            return
+        try:
+            self.remote = Remote(_RemoteHost(self), spec)
+            self.remote.start()
+        except LinkError as exc:
+            self.remote = None
+            self.hub.note(f"Control remoto: {exc}.")
+            return
+        self.hub.note(f"Control remoto activado hacia {spec.url}. `orq rc pair`, desde otra terminal, empareja un teléfono.")
+
+    def _tick(self) -> None:
+        if self._quitting:
+            return
+        try:
+            self.scheduler.tick()
+        except Exception as exc:   # one bad ticket must not stop the queue
+            self.hub.note(f"Error al planificar: {exc}")
+        if self.remote is not None:
+            try:
+                self.remote.tick()
+            except Exception as exc:
+                self.hub.note(f"Control remoto: {exc}")
+        self._gpu_ticks += 1
+        if self._gpu_ticks % 4 == 1 and not self._gpu_reading:
+            self._spawn(self._read_gpu())
+
+    async def _read_gpu(self) -> None:
+        """Who holds the graphics card, read off the main loop: nvidia-smi and the process list are slow."""
+        self._gpu_reading = True
+        try:
+            from ..core import gpu
+
+            def read() -> str:
+                self.hub.gpu_watch()
+                return render.gpu_summary(gpu.state(), self.hub.gpu_holder)
+            self._gpu_text = await asyncio.to_thread(read)
+        except Exception:
+            self._gpu_text = ""
+        finally:
+            self._gpu_reading = False
+
+    def _refresh_fleet(self) -> None:
+        now = time.time()
+        stall = self.profile.limits.stall_minutes * 60
+        self.hub.fleet.prune()
+        views = self.hub.fleet.ordered()
+        keys = [v.agent_id for v in views]
+        table = self._main("#fleet", DataTable)
+        fixed = sum(width + 2 for _, width in render.FLEET_COLUMNS if width)
+        room = max(24, self.size.width - fixed - 4)
+        rows = {v.agent_id: render.fleet_row(v, now, stall, room) for v in views}
+        if keys != self._fleet_keys:
+            table.clear()
+            for agent_id in keys:
+                table.add_row(*rows[agent_id], key=agent_id)
+            self._fleet_keys = keys
+            if self.selected in keys and table.has_focus:
+                table.move_cursor(row=keys.index(self.selected))
+        else:
+            last = len(render.FLEET_COLUMNS) - 1
+            for agent_id in keys:
+                old = self._fleet_cells.get(agent_id)
+                for index, cell in enumerate(rows[agent_id]):
+                    if old is None or old[index] != cell.plain + str(cell.style):
+                        table.update_cell(agent_id, f"c{index}", cell, update_width=index == last)
+        self._fleet_cells = {k: [c.plain + str(c.style) for c in cells] for k, cells in rows.items()}
+
+        waiting = len(self.hub.decisions.pending()) + sum(1 for t in self._tickets.values() if t.state in render.NEEDS_HUMAN)
+        open_tickets = sum(1 for t in self._tickets.values() if t.state not in M.TERMINAL_STATES)
+        self._main("#header", Static).update(render.header_text(
+            self.profile.name, self.maestro_spec, self.hub.quota, live=len(self.hub.fleet.live()),
+            open_tickets=open_tickets, waiting=waiting, clock=time.strftime("%H:%M:%S"), tick=int(now),
+            notice=self._last_notice, gpu_text=self._gpu_text, spend=self._spend(now),
+            conversation=self.maestro.conversation.id if self.maestro is not None else "",
+            context=self.maestro.context() if self.maestro is not None else (0, 0)))
+        self._watch_context()
+        if self.detail_mode == "agent":
+            self._main("#detail-title", Static).update(render.agent_title(self.hub.fleet.agents.get(self.selected), now))
+        if self.orq_view == "schema":
+            self._sync_schema()
+        self._write_fleet_file(views, now, stall)
+
+    def _pulse_links(self) -> None:
+        """Move the light along the lines of the schema, only while it is on screen and something is working."""
+        if self.orq_view == "schema" and len(self.screen_stack) == 1 and not self._quitting:
+            # every 0.09 s: it may fire while the app is closing and its widgets are already gone (test_schema
+            # failed now and then at the end of run_test). Nothing to animate then.
+            try:
+                view = self._main(SchemaView)
+            except NoMatches:
+                return
+            view.animate_links()
+
+    def _sync_schema(self) -> None:
+        talk = ""
+        if self.maestro is not None:
+            conversation = self.maestro.conversation
+            talk = conversation.id + (f" «{shorten(conversation.title, 40)}»" if conversation.title else "")
+        self._main(SchemaView).sync(
+            tickets=list(self._tickets.values()), fleet=self.hub.fleet, spec=self.maestro_spec, maestro_id=MAESTRO_ID,
+            typing=self._maestro_typing, stall_s=self.profile.limits.stall_minutes * 60, conversation=talk)
+
+    def _spend(self, now: float) -> tuple[float, float]:
+        """The last seven days of this project and of everything, read again every half minute."""
+        if now - self._spend_cache[0] > 30:
+            week = time.time() - 7 * 86400
+            usage = self.hub.usage
+            self._spend_cache = (now, usage.spent(week, self.profile.name), usage.spent(week))
+        return self._spend_cache[1], self._spend_cache[2]
+
+    def _watch_context(self) -> None:
+        """Say so, once, when the Maestro's context is getting large."""
+        if self.maestro is None:
+            return
+        notice = self.maestro.context_notice()
+        if notice:
+            self.hub.note(notice)
+            self.notify(notice, title="Contexto del Maestro", severity="warning", timeout=12)
+
+    def _write_fleet_file(self, views, now: float, stall: float) -> None:
+        """Snapshot for ``orq status`` run from another terminal (or by the Maestro)."""
+        if int(now) % 2:
+            return
+        agents = [{
+            "number": v.number, "badge": badge(v.lab) if v.engine != "-" else " - ", "role": v.role,
+            "model": v.model + (f" {v.effort}" if v.effort else ""), "ticket": v.ticket_id,
+            "state": v.shown_state(now, stall), "activity": shorten(v.activity, 80),
+        } for v in views if v.live or (v.ended and now - v.ended < 300) or v.conversation]
+        try:
+            atomic_write_text(self.hub.state_dir / "fleet.json", json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
+        except OSError:
+            pass
+
+    def _refresh_tickets(self) -> None:
+        stamps = self.hub.mailbox.mtimes()
+        if stamps == self._ticket_stamp and not self._first_ticket_pass:
+            return
+        self._ticket_stamp = stamps
+        tickets = self.hub.mailbox.list()
+        self._tickets = {t.id: t for t in tickets}
+        shown = [t for t in tickets if t.state != M.CANCELLED]
+        shown.sort(key=lambda t: (t.state in (M.DONE,), -t.created))
+        keys = [t.id for t in shown]
+        table = self._main("#tickets", DataTable)
+        focused_key = self._shown_ticket
+        table.clear()
+        for ticket in shown:
+            table.add_row(*render.ticket_row(ticket), key=ticket.id, height=2)
+        self._ticket_keys = keys
+        if table.has_focus and focused_key in keys:
+            table.move_cursor(row=keys.index(focused_key))
+        if self.detail_mode == "ticket" and self._shown_ticket in self._tickets:
+            self._show_ticket(self._shown_ticket)
+        for ticket in tickets:
+            before = self._states.get(ticket.id)
+            self._states[ticket.id] = ticket.state
+            if self._first_ticket_pass or before == ticket.state:
+                continue
+            if ticket.state in SETTLED:
+                self._ticket_settled(ticket)
+        self._first_ticket_pass = False
+
+    def _ticket_settled(self, ticket: M.Ticket) -> None:
+        note = ticket.history[-1].note if ticket.history else ""
+        severity = "error" if ticket.state == M.FAILED else ("warning" if ticket.state != M.DONE else "information")
+        self.notify(f"{ticket.title}\n{note}", title=f"{ticket.id}: {ticket.state_label()}", severity=severity, timeout=10)
+        self.bell()
+        if self.maestro is not None and ticket.created_by == "maestro":
+            message = (f"[aviso de orq] El ticket {ticket.id} («{ticket.title}») pasó a {ticket.state_label()}. {note} "
+                       f"Consulta el detalle con `orq ticket show {ticket.id}`.")
+            self._spawn(self._send_to_maestro(message, quiet=True, internal="aviso"))
+
+    # -- detail pane -----------------------------------------------------
+
+    def _show_agent(self, agent_id: str) -> None:
+        view = self.hub.fleet.agents.get(agent_id)
+        if view is not None and view.parent_id:
+            agent_id = view.parent_id      # a subagent's activity lives in its parent's log
+        self.selected = agent_id
+        self.detail_mode = "agent"
+        self._shown_ticket = None
+        self._typing = ""
+        self._main("#typing", Static).update("")
+        log = self._main("#log", RichLog)
+        log.clear()
+        for item in self.logs.get(agent_id, ()):
+            log.write(item)
+        self._main("#detail-title", Static).update(render.agent_title(self.hub.fleet.agents.get(agent_id), time.time()))
+
+    def _show_ticket(self, ticket_id: str) -> None:
+        ticket = self._tickets.get(ticket_id)
+        if ticket is None:
+            return
+        self.detail_mode = "ticket"
+        self._shown_ticket = ticket_id
+        self._main("#typing", Static).update("")
+        self._main("#detail-title", Static).update(Text(f" Ticket {ticket_id} · Enter para abrirlo", style="bold"))
+        log = self._main("#log", RichLog)
+        log.clear()
+        for item in render.ticket_card(ticket):
+            log.write(item)
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        """Moving into a table shows the row under its cursor, without waiting for an arrow key."""
+        widget = event.widget
+        if not isinstance(widget, DataTable) or not widget.row_count:
+            return
+        try:
+            key = widget.coordinate_to_cell_key(widget.cursor_coordinate).row_key.value
+        except Exception:
+            return
+        if not key:
+            return
+        if widget.id == "fleet":
+            self._show_agent(key)
+        elif widget.id == "tickets":
+            self._show_ticket(key)
+
+    @on(DataTable.RowHighlighted, "#fleet")
+    def _fleet_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self._main("#fleet", DataTable).has_focus and event.row_key and event.row_key.value:
+            if event.row_key.value != self.selected or self.detail_mode != "agent":
+                self._show_agent(event.row_key.value)
+
+    @on(DataTable.RowHighlighted, "#tickets")
+    def _ticket_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self._main("#tickets", DataTable).has_focus and event.row_key and event.row_key.value:
+            if event.row_key.value != self._shown_ticket:
+                self._show_ticket(event.row_key.value)
+
+    @on(DataTable.RowSelected, "#tickets")
+    def _ticket_selected(self, event: DataTable.RowSelected) -> None:
+        if event.row_key and event.row_key.value:
+            self._open_ticket(event.row_key.value)
+
+    # -- talking to the Maestro ------------------------------------------
+
+    @on(Input.Submitted, "#prompt")
+    def _submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        event.input.value = ""
+        if not text:
+            return
+        if text.startswith("/"):
+            self._command(text)
+            return
+        if self.maestro is None:
+            self._queued_text = text
+            self.notify("Elige primero quién será el Maestro.", timeout=4)
+            self.action_pick_maestro()
+            return
+        if self.selected != GENERAL or self.detail_mode != "agent":
+            self._show_agent(GENERAL)
+        self._spawn(self._send_to_maestro(text))
+
+    async def _send_to_maestro(self, text: str, quiet: bool = False, internal: str | None = None) -> None:
+        if self.maestro is None:
+            return
+        try:
+            await self.maestro.send(text, internal=internal)
+        except LaunchRefused as exc:
+            if not quiet:
+                self.notify(str(exc), title="El Maestro no arrancó", severity="error", timeout=10)
+            self.hub.note(f"El Maestro no arrancó: {exc}")
+
+    def _command(self, text: str) -> None:
+        name = text[1:].split()[0].lower() if len(text) > 1 else ""
+        rest = text[1 + len(name):].strip()
+        from ..core import slash
+
+        if slash.parse(text)[0] is not None:
+            # /plan and /goal are the Maestro's (core/slash.py): they go to it as a message
+            if self.maestro is None:
+                self.notify("Elige primero quién será el Maestro.", timeout=4)
+                self.action_pick_maestro()
+                return
+            if self.selected != GENERAL or self.detail_mode != "agent":
+                self._show_agent(GENERAL)
+            self._spawn(self._send_to_maestro(text))
+        elif name in ("maestro", "m", "model", "modelo"):
+            self.action_pick_maestro()
+        elif name in ("nuevo", "nueva", "new", "clear", "limpiar"):
+            self.action_new_conversation()
+        elif name in ("sesiones", "sesion", "sesión", "retomar", "resume", "historial", "sessions", "continuar"):
+            self.action_sessions()
+        elif name in ("compactar", "compact", "resumir"):
+            self.action_compact()
+        elif name in ("contexto", "context", "ctx"):
+            self.action_context()
+        elif name in ("memoria", "memory", "recordar"):
+            self.action_memory(rest)
+        elif name == "init":
+            if self.maestro is None:
+                self.notify("Elige primero quién será el Maestro (F2).", timeout=4)
+            else:
+                self._show_agent(GENERAL)
+                self._spawn(self._send_to_maestro(INIT_PROMPT))
+        elif name in ("renombrar", "rename", "titulo", "título"):
+            if self.maestro is not None and rest:
+                self.maestro.conversation.title = shorten(rest, 80)
+                self.hub.conversations.save(self.maestro.conversation)
+                self.hub.note(f"{self.maestro.conversation.id} ahora se llama «{self.maestro.conversation.title}».")
+            else:
+                self.notify("Uso: /renombrar <título>", timeout=4)
+        elif name in ("parar", "stop"):
+            if self.maestro is not None:
+                self._spawn(self.maestro.interrupt())
+                self.hub.note("Turno del Maestro detenido. Tu próximo mensaje continúa la conversación.")
+        elif name in ("cuota", "quota"):
+            self.action_refresh_quota()
+        elif name in ("rc", "remoto", "telefono", "teléfono"):
+            self._start_remote()
+        elif name in ("ayuda", "help", "?"):
+            self.action_help()
+        elif name in ("salir", "quit", "exit"):
+            self.action_request_quit()
+        else:
+            self.notify(f"No conozco la orden {text}. Prueba /ayuda.", severity="warning")
+
+    # -- conversations ---------------------------------------------------
+
+    def _set_maestro(self, spec: MaestroSpec | None) -> None:
+        """The person chose a Maestro: open the conversation with it, or hand the open one over to it."""
+        if spec is None:
+            old, self.maestro = self.maestro, None
+            if old is not None:
+                old.detach()
+                self._spawn(old.close())
+            self.maestro_spec = None
+            self.hub.note("Sin Maestro.")
+            return
+        if self.maestro is None:
+            self._open_conversation(spec, fresh=self._fresh)
+            self._fresh = False
+            return
+        if spec.label() == self.maestro.spec.label():
+            return
+        self.maestro_spec = spec
+        pending, self._queued_text = self._queued_text, None
+        self._spawn(self._hand_to(spec, pending))
+
+    async def _hand_to(self, spec: MaestroSpec, then: str | None = None) -> None:
+        """Give the open conversation to another Maestro and, once that is done, deliver what was waiting."""
+        session = self.maestro
+        if session is None:
+            return
+        try:
+            how = await session.switch(spec)
+        except Exception as exc:        # the change must never leave the interface without a Maestro
+            how = f"El cambio a {spec.label()} no se completó ({exc}); se hará con tu próximo mensaje"
+        self.hub.emit(Ev(E.STATUS, how[:1].upper() + how[1:].rstrip(".") + ".",
+                         {"orq": True, "maestro_label": spec.label(), "resumed": True}, agent_id="orq"))
+        self._refresh_fleet()
+        if then:
+            self._show_agent(GENERAL)
+            await self._send_to_maestro(then)
+
+    def _open_conversation(self, spec: MaestroSpec, *, fresh: bool = False, conversation: str | None = None) -> None:
+        """Put a conversation on screen: a new one, the project's last one, or one picked from the list."""
+        old = self.maestro
+        try:
+            session = MaestroSession(self.hub, spec, resume=not fresh, conversation=conversation)
+        except MailboxError as exc:
+            self.notify(str(exc), title="No se pudo abrir la conversación", severity="error", timeout=8)
+            return
+        if old is not None:
+            old.detach()
+            self._spawn(old.close())
+        self.maestro, self.maestro_spec = session, spec
+        session.remember()
+        talk = session.conversation
+        self._show_conversation()
+        name = talk.id + (f" «{shorten(talk.title, 50)}»" if talk.title else "")
+        if not session.resumed:
+            tail = f"conversación nueva ({talk.id})"
+        elif talk.label() != spec.label():
+            tail = f"continúa la conversación {name}, que llevaba {talk.label()}"
+        else:
+            tail = f"continúa la conversación {name}"
+        # This line is also what tells an older orq where each conversation begins in the event log.
+        self.hub.emit(Ev(E.STATUS, f"Maestro: {spec.label()} · {tail}. /sesiones lista las demás; /nuevo empieza otra.",
+                         {"orq": True, "maestro_label": spec.label(), "resumed": session.resumed}, agent_id="orq"))
+        self._refresh_fleet()
+
+    def _show_conversation(self, limit: int = 80) -> None:
+        """Clear the Maestro's log and write back what the open conversation already said."""
+        buffer = self.logs.setdefault(GENERAL, deque(maxlen=1500))
+        buffer.clear()
+        self._maestro_typing = ""
+        if self.maestro is not None:
+            talk = self.maestro.conversation
+            lines: list = []
+            for ev in self.hub.conversations.events(talk.id, limit=limit):
+                if ev.kind != E.STATUS:
+                    ev.agent_id = MAESTRO_ID
+                lines.extend(render.event_lines(ev))
+            if lines:
+                buffer.append(Text(f"— {talk.id}: lo anterior de esta conversación —", style="grey50"))
+                buffer.extend(lines)
+        conversation = self._main("#maestro-log", RichLog)
+        conversation.clear()
+        for item in buffer:
+            conversation.write(item)
+        if self.selected == GENERAL and self.detail_mode == "agent":
+            log = self._main("#log", RichLog)
+            log.clear()
+            for item in buffer:
+                log.write(item)
+
+    def _maestro_is_free(self) -> bool:
+        if self.maestro is not None and self.maestro.busy:
+            self.notify("El Maestro está trabajando. Espera a que termine el turno o córtalo con /parar.", timeout=5)
+            return False
+        return True
+
+    def action_new_conversation(self) -> None:
+        if self.maestro_spec is None:
+            self.action_pick_maestro()
+            return
+        if self._maestro_is_free():
+            self._open_conversation(self.maestro_spec, fresh=True)
+
+    def action_sessions(self) -> None:
+        current = self.maestro.conversation.id if self.maestro is not None else None
+        self.push_screen(SessionPicker(self.hub.conversations.list(), current), self._session_picked)
+
+    def _session_picked(self, picked: str | None) -> None:
+        if not picked or (self.maestro is not None and picked == self.maestro.conversation.id):
+            return
+        if picked == NEW_CONVERSATION:
+            self.action_new_conversation()
+            return
+        if not self._maestro_is_free():
+            return
+        spec = self._holder_of(picked) or self.maestro_spec
+        if spec is None:
+            self.notify("Esa conversación no dice quién la llevaba. Elige un Maestro con F2 y vuelve a abrirla.", timeout=6)
+            return
+        self._open_conversation(spec, conversation=picked)
+
+    def action_compact(self) -> None:
+        session = self.maestro
+        if session is None:
+            self.notify("No hay ninguna conversación abierta.", timeout=4)
+            return
+
+        async def go() -> None:
+            try:
+                done = await session.compact()
+            except Exception as exc:
+                done = f"No se pudo compactar: {exc}"
+            self.hub.note(done)
+
+        self._spawn(go())
+
+    def action_context(self) -> None:
+        if self.maestro is None:
+            self.notify("No hay ninguna conversación abierta.", timeout=4)
+            return
+        talk = self.maestro.conversation
+        tokens, window = self.maestro.context()
+        lines = [f"# {talk.id} · {talk.shown_title()}", ""]
+        if tokens:
+            share = (f", el {tokens / window:.0%} de su ventana de {fmt_tokens(window)}" if window
+                     else " (este motor no informa del tamaño de su ventana)")
+            lines.append(f"**Contexto ahora:** {fmt_tokens(tokens)} tokens en la última llamada{share}.")
+        else:
+            lines.append("**Contexto ahora:** sin medir todavía; se conoce tras la primera respuesta.")
+        lines += ["", f"**Mensajes tuyos:** {talk.messages}", "", "**Tramos** (cada uno es una sesión del CLI):", ""]
+        origin = {"nueva": "inicio", "relevo": "relevo desde otro motor", "compacta": "sesión limpia tras compactar"}
+        for index, stretch in enumerate(talk.stretches, start=1):
+            when = time.strftime("%d-%m %H:%M", time.localtime(stretch.started))
+            lines.append(f"{index}. {when} · {stretch.label()} · {origin.get(stretch.origin, stretch.origin)}"
+                         f" · sesión {(stretch.session_id or 'sin abrir')[:8]}")
+        if talk.handoff:
+            lines += ["", f"**Último resumen de relevo** (de {talk.handoff_from}):", "", talk.handoff]
+        lines += ["", "`/compactar` resume y sigue en una sesión limpia · `/nuevo` empieza otra conversación · "
+                      "`/sesiones` vuelve a una anterior."]
+        self.push_screen(TextScreen("Contexto de la conversación", "\n".join(lines)))
+
+    def action_memory(self, fact: str = "") -> None:
+        if fact:
+            number, new = memory.add(self.profile, fact)
+            self.hub.note(f"Memoria del proyecto: hecho {number} {'guardado' if new else 'ya estaba'}. "
+                          f"El Maestro lo verá al empezar la próxima conversación o tras /compactar.")
+            return
+        facts = memory.entries(self.profile)
+        body = "\n".join(f"{index}. {item}" for index, item in enumerate(facts, start=1)) if facts else (
+            "Todavía no hay nada guardado.\n\n`/init` pide al Maestro que explore el proyecto y la llene; "
+            "`/memoria <hecho>` añade uno tú mismo.")
+        self.push_screen(TextScreen(
+            f"Memoria del proyecto {self.profile.name}", body,
+            hint=f"{self.profile.memory_path()}  ·  /memoria <hecho> añade · orq memory rm <n> quita · Esc cierra"))
+
+    # -- actions ---------------------------------------------------------
+
+    def action_focus_prompt(self) -> None:
+        self._main("#prompt", Input).focus()
+        if self.detail_mode == "ticket":
+            self._show_agent(self.selected)
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen())
+
+    def action_zoom(self) -> None:
+        """Make the main text bigger: the Maestro's conversation in the schema, the log in the table."""
+        if self.orq_view == "schema":
+            schema = self._main(SchemaView)
+            if schema.toggle_maestro():
+                self._main("#maestro-log", RichLog).scroll_end(animate=False)
+            self._sync_schema()
+        else:
+            self.screen.toggle_class("zoom")
+
+    def action_toggle_view(self) -> None:
+        self.screen.remove_class(f"mode-{self.orq_view}")
+        self.orq_view = "table" if self.orq_view == "schema" else "schema"
+        self.screen.add_class(f"mode-{self.orq_view}")
+        self.profile.save_session(view=self.orq_view)
+        self._main("#prompt", Input).focus()
+        if self.orq_view == "schema":
+            self._sync_schema()
+        else:
+            self._show_agent(self.selected)
+
+    def open_agent(self, agent_id: str) -> None:
+        view = self.hub.fleet.agents.get(agent_id)
+        if view is not None and view.parent_id:
+            agent_id = view.parent_id
+        self.push_screen(AgentDetailScreen(self.hub.fleet, self.logs, agent_id))
+
+    def open_ticket(self, ticket_id: str) -> None:
+        self._open_ticket(ticket_id)
+
+    def action_refresh_quota(self) -> None:
+        async def go() -> None:
+            await self.hub.refresh_agy_quota()
+            if await asyncio.to_thread(local_server_up):
+                self.hub.quota.has_local()
+        self._spawn(go())
+
+    def action_pick_maestro(self) -> None:
+        async def go() -> None:
+            choices = self._choices if self._choices is not None else await all_choices()
+            self._choices = choices
+            self.push_screen(MaestroPicker(choices, self.hub.quota, self.maestro_spec, self.profile.confirm_models),
+                             self._maestro_picked)
+        self._spawn(go())
+
+    def _maestro_picked(self, result) -> None:
+        if result is None:
+            self._queued_text = None
+            return
+        if result == NO_MAESTRO:
+            self._queued_text = None
+            self._set_maestro(None)
+            return
+        spec: MaestroSpec = result
+
+        def apply(confirmed: bool | None = True) -> None:
+            if not confirmed:
+                self._queued_text = None
+                return
+            # With a conversation open, this hands it over and delivers whatever was waiting once that is done.
+            self._set_maestro(spec)
+            pending, self._queued_text = self._queued_text, None
+            if pending:
+                self._show_agent(GENERAL)
+                self._spawn(self._send_to_maestro(pending))
+
+        if spec.model in self.profile.confirm_models:
+            overage = self.hub.quota.overage.get("status") or "sin datos"
+            self.push_screen(ConfirmScreen(
+                f"{spec.model} puede facturar créditos de uso en modo no interactivo, según el plan.\n"
+                f"Estado del excedente en tu cuenta: {overage}. orq detiene los lanzamientos si cambia.\n"
+                f"¿Usar {spec.label()} como Maestro?", yes=f"Sí, usar {spec.model}", no="No, elegir otro"), apply)
+        else:
+            apply(True)
+
+    def action_inbox(self) -> None:
+        tickets = [t for t in self.hub.mailbox.list() if t.state in render.NEEDS_HUMAN]
+        self.push_screen(InboxScreen(self.hub.decisions.pending(), tickets), self._inbox_picked)
+
+    def _inbox_picked(self, result) -> None:
+        if not result:
+            return
+        kind, item_id = result
+        if kind == "ticket":
+            self._open_ticket(item_id)
+            return
+        try:
+            decision = self.hub.decisions.get(item_id)
+        except MailboxError:
+            return
+
+        def answered(answer: str | None) -> None:
+            if not answer:
+                return
+            decision.answer, decision.state = answer, "answered"
+            self.hub.decisions.save(decision)
+            self.hub.note(f"Decisión {decision.id} contestada: {answer}")
+            # a permission is answered to the agent that waits for it, not told to the Maestro
+            if self.maestro is not None and decision.kind != "permiso":
+                self._spawn(self._send_to_maestro(
+                    f"[aviso de orq] La persona contestó la decisión {decision.id} («{decision.question}»): {answer}",
+                    quiet=True, internal="aviso"))
+
+        self.push_screen(DecisionScreen(decision), answered)
+
+    def _open_ticket(self, ticket_id: str) -> None:
+        try:
+            ticket = self.hub.mailbox.get(ticket_id)
+        except MailboxError:
+            return
+
+        def acted(action: str | None) -> None:
+            if not action:
+                return
+            if action == "deliveries":
+                self.push_screen(DeliveriesScreen(ticket_id, self.hub.state_dir))
+                return
+            if action == "integrate":
+                def confirmed(yes: bool | None) -> None:
+                    if not yes:
+                        return
+                    from ..core import integrate
+
+                    try:
+                        # the same checks as `orq ticket integrate`, on the ticket as it is now: it may have
+                        # moved while the dialogs were open
+                        integrate.request(self.profile, self.hub.mailbox, ticket_id)
+                    except (integrate.Stop, MailboxError) as exc:
+                        self.notify(str(exc), severity="warning", markup=False, timeout=12)
+                        return
+                    self.hub.note(f"{ticket_id}: integración pedida; orq fusiona, pasa las compuertas y no hace push.")
+
+                target = self.profile.integrate.branch or "la rama del proyecto"
+                self.push_screen(ConfirmScreen(f"¿Integrar {ticket_id} en {target}? Un commit, sus compuertas y sin push.",
+                                               yes="Sí, integrar", no="No"), confirmed)
+                return
+            target = {"approve": M.DONE, "requeue": M.QUEUED, "cancel": M.CANCELLED}[action]
+            try:
+                self.hub.mailbox.transition(ticket_id, target, {"approve": "aprobado por la persona",
+                                                                "requeue": "devuelto a la cola",
+                                                                "cancel": "cancelado por la persona"}[action], by="humano")
+            except MailboxError as exc:
+                self.notify(str(exc), severity="error")
+                return
+            self._states[ticket_id] = target      # the user did this: no need to announce it back
+            self._ticket_stamp = {}
+            self._refresh_tickets()
+
+        from ..core import deliveries
+        self.push_screen(TicketScreen(ticket, delivered=len(deliveries.files_of(self.hub.state_dir, ticket_id))), acted)
+
+    def action_stop_agent(self) -> None:
+        target = self.selected
+        if self.orq_view == "schema":
+            focused = self.focused
+            target = focused.agent_key if isinstance(focused, AgentCard) else MAESTRO_ID
+        view = self.hub.fleet.agents.get(target)
+        if view is None or not view.live:
+            self.notify("Ese agente no está en marcha. Elige uno con Tab y las flechas.", timeout=4)
+            return
+
+        def confirmed(yes: bool | None) -> None:
+            if not yes:
+                return
+            if view.agent_id == MAESTRO_ID and self.maestro is not None:
+                self._spawn(self.maestro.interrupt())
+            else:
+                self._spawn(self.hub.stop(view.agent_id))
+            self.hub.note(f"Detenido {view.number} {view.role}.")
+
+        self.push_screen(ConfirmScreen(f"¿Detener {view.number} {view.role} ({view.activity})?",
+                                       yes="Sí, detener", no="No"), confirmed)
+
+    def action_request_quit(self) -> None:
+        working = [v for v in self.hub.fleet.live() if not v.conversation]
+        if not working and not (self.maestro and self.maestro.busy):
+            self._spawn(self._close_everything())
+            return
+
+        def confirmed(yes: bool | None) -> None:
+            if yes:
+                self._spawn(self._close_everything())
+
+        count = len(working) + (1 if self.maestro and self.maestro.busy else 0)
+        self.push_screen(ConfirmScreen(
+            f"Hay {count} agente(s) trabajando. Al salir se detienen; sus tickets quedan interrumpidos y "
+            f"se pueden reanudar al volver a abrir orq.\n¿Salir?", yes="Sí, salir", no="No, seguir"), confirmed)
+
+    async def _close_everything(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        if self.remote is not None:
+            try:
+                await self.remote.stop()
+            except Exception:
+                pass
+        for task in list(self.scheduler.active.values()):
+            task.cancel()
+        if self.maestro is not None:
+            try:
+                await self.maestro.close()
+            except Exception:
+                pass
+        try:
+            await self.hub.stop_all()
+        except Exception:
+            pass
+        try:
+            (self.hub.state_dir / "fleet.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.exit(0)
+
+
+class _RemoteHost:
+    """The interface as a phone's bridge sees it (``orq --rc``): the same Maestro, the same doors."""
+
+    def __init__(self, app: "OrqApp") -> None:
+        self.app = app
+        self.hub = app.hub
+
+    @property
+    def maestro(self) -> MaestroSession | None:
+        return self.app.maestro
+
+    async def say(self, text: str) -> None:
+        session = self.app.maestro
+        if session is None:
+            return
+        try:
+            await session.send(text)
+        except LaunchRefused as exc:
+            self.hub.note(f"El Maestro no arrancó: {exc}")
+            raise
+
+    async def switch(self, spec: MaestroSpec) -> str:
+        app = self.app
+        session = app.maestro
+        if session is None:
+            app._set_maestro(spec)
+            return f"Maestro: {spec.label()}"
+        if spec.label() == session.spec.label():
+            return f"El Maestro ya es {spec.label()}"
+        app.maestro_spec = spec
+        try:
+            how = await session.switch(spec)
+        except Exception as exc:        # the change must never leave the interface without a Maestro
+            how = f"El cambio a {spec.label()} no se completó ({exc}); se hará con tu próximo mensaje"
+        text = how[:1].upper() + how[1:].rstrip(".") + "."
+        self.hub.emit(Ev(E.STATUS, text, {"orq": True, "maestro_label": spec.label(), "resumed": True}, agent_id="orq"))
+        app._refresh_fleet()
+        return text
+
+    def open_conversation(self, conversation: str | None) -> None:
+        app = self.app
+        spec = (app._holder_of(conversation) if conversation else None) or app.maestro_spec
+        if spec is not None:
+            app._open_conversation(spec, fresh=conversation is None, conversation=conversation)
+
+
+def run_app(profile: Profile, maestro: MaestroSpec | None = None, no_maestro: bool = False, fresh: bool = False,
+            resume: str | None = None, rc=None) -> int:
+    app = OrqApp(profile, maestro=maestro, no_maestro=no_maestro, fresh=fresh, resume=resume, rc=rc)
+    result = app.run()
+    return result or 0

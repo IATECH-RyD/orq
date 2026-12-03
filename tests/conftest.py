@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+FIXTURES = Path(__file__).parent / "fixtures"
+FAKE_CLI = Path(__file__).parent / "fakes" / "fake_cli.py"
+
+
+@pytest.fixture(autouse=True)
+def orq_home(tmp_path, monkeypatch):
+    """Every test gets its own data directory: nothing touches the real one."""
+    home = tmp_path / "orq-home"
+    monkeypatch.setenv("ORQ_HOME", str(home))
+    return home
+
+
+class FakeCard:
+    """The graphics card as the tests see it: free unless a test says otherwise."""
+
+    def __init__(self) -> None:
+        self.blockers: list = []
+        self.used_mb, self.total_mb = 2000, 24564
+        self.loaded: list[tuple[str, int]] = []
+        self.unloaded = 0
+
+    def unload(self) -> list[str]:
+        self.unloaded += 1
+        names = [name for name, _ in self.loaded]
+        self.loaded = []
+        return names
+
+
+@pytest.fixture(autouse=True)
+def card(monkeypatch) -> FakeCard:
+    """Never read the real card or the real process list: Unity may well be running while tests do."""
+    from orq.adapters import ollama
+    from orq.core import gpu
+
+    fake = FakeCard()
+    gpu.clear_cache()
+    ollama._context_cache.clear()          # what one test learnt about the local server must not leak into the next
+    ollama._context_missed.clear()
+    monkeypatch.setattr(gpu, "find_blockers", lambda: list(fake.blockers))
+    monkeypatch.setattr(gpu, "read_card", lambda: (fake.used_mb, fake.total_mb, 0))
+    monkeypatch.setattr(gpu, "loaded_local_models", lambda: list(fake.loaded))
+    monkeypatch.setattr(gpu, "unload_local_models", fake.unload)
+    return fake
+
+
+def fixture_lines(name: str) -> list[str]:
+    return (FIXTURES / name).read_text(encoding="utf-8").splitlines()
+
+
+def fixture_cwd(name: str) -> Path:
+    """Working folder recorded in a captured stream, so relative paths come out as they did live."""
+    first = json.loads(fixture_lines(name)[0])
+    cwd = first.get("cwd") or (first.get("init") or {}).get("cwd")
+    return Path(cwd)
+
+
+def git(repo: Path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path) -> Path:
+    """A small git repository with two commits."""
+    root = tmp_path / "proyecto"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "test@example.com")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "commit.gpgsign", "false")
+    (root / "src").mkdir()
+    (root / "src" / "calc.py").write_text("def suma(a, b):\n    return a + b\n", encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "inicial")
+    (root / "src" / "calc.py").write_text(
+        "def suma(a, b):\n    return a + b\n\n\ndef divide(a, b):\n    return a / b\n", encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "divide")
+    return root
+
+
+def fake_argv(scenario_by_role: dict[str, str]):
+    """An argv factory for ``Hub.argv_factory`` that runs the scripted CLI instead of a real one."""
+    def factory(spec):
+        scenario = scenario_by_role.get(spec.role, scenario_by_role.get("*", "ok"))
+        # A local model runs inside Claude Code, so it speaks Claude Code's stream.
+        dialect = "agy" if spec.engine == "agy" else "claude"
+        return [sys.executable, str(FAKE_CLI), dialect, scenario]
+    return factory

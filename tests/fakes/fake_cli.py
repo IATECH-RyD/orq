@@ -1,0 +1,208 @@
+"""A scripted stand-in for ``claude`` and ``agy`` in stream-json mode.
+
+Usage: fake_cli.py <claude|agy> <scenario>
+
+For every user message read from stdin it prints the events of one turn in the
+real CLI's format. Scenarios:
+  ok        answers with a short text
+  fail      ends the turn with an error
+  verdict   answers with a structured verdict taken from FAKE_VERDICT (JSON)
+  author    creates a file in the working folder, commits it, then answers
+  dirty     creates a file and leaves it uncommitted
+  quota     reports a tripped usage limit and fails
+  slow      waits FAKE_SLEEP seconds before answering
+  linger    answers, then stays alive after its input ends (a command it left running in the background)
+
+Environment, all optional:
+  FAKE_LOG           file where every message received is appended, one JSON object per line
+  FAKE_LS            with FAKE_LOG, also record the files under the working folder and .orq/DIFF.patch
+  FAKE_SUMMARY       what to answer when orq asks for a handover summary
+  FAKE_INPUT_TOKENS  context size to report on each reply
+  FAKE_DIE_FILE      if this file exists, delete it and exit with an error before reading anything
+                     (a session that cannot be resumed)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+sys.stdin.reconfigure(encoding="utf-8")        # the real CLIs read UTF-8, whatever the console's code page
+engine, scenario = sys.argv[1], sys.argv[2]
+session = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
+turn = 0
+READ = int(os.environ.get("FAKE_INPUT_TOKENS") or 120)
+
+die = os.environ.get("FAKE_DIE_FILE")
+if die and os.path.exists(die):
+    os.remove(die)
+    sys.stderr.write("No conversation found with that session ID\n")
+    sys.exit(1)
+
+
+def out(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def received(line: str) -> str:
+    """The text of one user message, whatever the dialect."""
+    try:
+        content = (json.loads(line).get("message") or {}).get("content")
+    except ValueError:
+        return line
+    return content if isinstance(content, str) else json.dumps(content)
+
+
+def remember(text: str) -> None:
+    path = os.environ.get("FAKE_LOG")
+    if not path:
+        return
+    entry = {"engine": engine, "session": session, "turn": turn, "text": text, "cwd": os.getcwd()}
+    if os.environ.get("FAKE_LS"):
+        # What an agent could read from where it stands: the files, and the patch it was handed.
+        files = []
+        for folder, _, names in os.walk("."):
+            if ".git" in folder.replace("\\", "/").split("/"):
+                continue
+            files += [os.path.join(folder, name).replace("\\", "/")[2:] for name in names]
+        entry["files"] = sorted(files)[:400]
+        try:
+            with open(os.path.join(".orq", "DIFF.patch"), encoding="utf-8") as fh:
+                entry["patch"] = fh.read()
+        except OSError:
+            entry["patch"] = None
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def claude_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake", "cwd": os.getcwd(),
+         "permissionMode": "acceptEdits", "tools": ["Read"], "apiKeySource": "none"})
+    for i, (name, tool_input) in enumerate(tools):
+        tid = f"toolu_{turn}_{i}"
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": tool_input}],
+                         "usage": {"input_tokens": 100, "output_tokens": 10}}})
+        out({"type": "user", "parent_tool_use_id": None,
+             "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}})
+    if ok:
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"content": [{"type": "text", "text": text}], "usage": {"input_tokens": READ, "output_tokens": 20}}})
+    result = {"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok,
+              "result": text if ok else "", "session_id": session, "num_turns": turn, "total_cost_usd": 0.01 * turn,
+              "usage": {"input_tokens": READ, "output_tokens": 20}, "terminal_reason": "completed" if ok else "error",
+              "modelUsage": {"claude-fake": {"contextWindow": 200000}}, "permission_denials": []}
+    if structured is not None:
+        result["structured_output"] = structured
+    out(result)
+
+
+def agy_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
+    out({"event": "init", "conversation_id": session, "init": {"model": "gemini-fake", "cwd": os.getcwd(),
+                                                              "tools": [], "permission_mode": "request-review"}})
+    step = 1
+    for name, params in tools:
+        out({"event": "step_update", "step_update": {"step_index": step, "state": "ACTIVE", "step_type": "tool",
+                                                    "tool_name": name, "tool_info": {"name": name, "parameters": params}}})
+        out({"event": "step_update", "step_update": {"step_index": step, "state": "DONE", "step_type": "tool",
+                                                    "tool_name": name, "tool_info": {"name": name, "parameters": params, "output": "ok"}}})
+        step += 1
+    if ok:
+        out({"event": "step_update", "step_update": {"step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": text}})
+        out({"event": "step_update", "step_update": {"step_index": step, "state": "DONE", "step_type": "agent_response",
+                                                    "usage": {"input_tokens": READ, "output_tokens": 20}}})
+    result = {"conversation_id": session, "status": "SUCCESS" if ok else "ERROR", "response": text if ok else "",
+              "num_turns": turn, "usage": {"input_tokens": READ, "output_tokens": 20}}
+    if structured is not None:
+        result["structured_output"] = structured
+    out({"event": "result", "result": result})
+
+
+def emit(text: str, **kw) -> None:
+    (claude_turn if engine == "claude" else agy_turn)(text, **kw)
+
+
+def git(*args: str) -> None:
+    subprocess.run(["git", *args], check=True, capture_output=True)
+
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    turn += 1
+    said = received(line)
+    remember(said)
+    if "[orq: relevo]" in said and os.environ.get("FAKE_SUMMARY"):
+        emit(os.environ["FAKE_SUMMARY"])
+    elif scenario == "ok":
+        emit(f"respuesta {turn}")
+    elif scenario == "fail":
+        emit("", ok=False)
+    elif scenario == "verdict":
+        verdict = json.loads(os.environ["FAKE_VERDICT"])
+        emit(json.dumps(verdict), structured=verdict)
+    elif scenario == "author":
+        # A resumed session is a new process: count what is already on disk, not turns.
+        where = os.environ.get("FAKE_AUTHOR_DIR") or "."        # a subfolder, for tests about which paths a ticket touches
+        os.makedirs(where, exist_ok=True)
+        n = len([f for f in os.listdir(where) if f.startswith("nuevo_")]) + 1
+        name = f"nuevo_{n}.txt" if where == "." else f"{where}/nuevo_{n}.txt"
+        with open(name, "w", encoding="utf-8") as fh:
+            fh.write(f"contenido {n}\n")
+        git("add", "-A")
+        git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"cambio {n}")
+        tool = ("Write", {"file_path": os.path.join(os.getcwd(), name)}) if engine == "claude" else ("write_file", {"Path": os.path.join(os.getcwd(), name)})
+        emit(f"hecho en la ronda {n}", tools=[tool])
+    elif scenario == "asks":
+        # Claude Code with --permission-prompt-tool stdio: asks its host and waits, mid-turn, for the answer
+        out({"type": "control_request", "request_id": f"req-{turn}", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "npm pack simple-icons"},
+            "description": "Descargar los iconos"}})
+        answer = json.loads(sys.stdin.readline())
+        response = answer["response"]["response"]
+        assert answer["response"]["request_id"] == f"req-{turn}"
+        emit(f"permitido: {response['updatedInput']['command']}" if response["behavior"] == "allow"
+             else f"rechazado: {response['message']}")
+    elif scenario in ("once", "blocked", "stuck"):
+        # once: commits only the first time, then answers without changing anything (T-002's author);
+        # blocked: commits, then says which permission it lacks
+        def turn_marker_exists() -> bool:
+            return os.path.exists("una_vez.txt") and not first
+
+        first = not os.path.exists("una_vez.txt")
+        if first:
+            with open("una_vez.txt", "w", encoding="utf-8") as fh:
+                fh.write("hecho\n")
+            git("add", "-A")
+            git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "una vez")
+        if scenario == "stuck" and turn_marker_exists():
+            emit("## SIN CAMBIOS: sigue faltando la red para bajar los iconos")
+        elif scenario == "blocked":
+            emit("**BLOQUEADO POR PERMISO:** ejecutar `npm pack simple-icons` para descargar los iconos\n\nLo demás está hecho.")
+        else:
+            emit("no puedo corregirlo sin red")
+    elif scenario == "dirty":
+        if not os.path.exists("suelto.txt"):
+            with open("suelto.txt", "w", encoding="utf-8") as fh:
+                fh.write("sin commit\n")
+            emit("lo dejé sin commit")
+        else:
+            git("add", "-A")
+            git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "ahora sí")
+            emit("confirmado")
+    elif scenario == "quota":
+        out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
+                                                             "resetsAt": time.time() + 3600, "overageStatus": "rejected"}})
+        emit("", ok=False)
+    elif scenario == "slow":
+        time.sleep(float(os.environ.get("FAKE_SLEEP", "30")))
+        emit("tarde")
+    elif scenario == "linger":
+        emit("hecho")
+        sys.stdout.flush()
+        time.sleep(120)
