@@ -11,6 +11,7 @@ import { fileKind } from '../net.js';
 import { micButton } from '../voice.js';
 import { route } from './esquema.js';
 import { reviewPanel } from './revision.js';
+import { openReassignPicker, runSuggestedReassign } from './reasignar.js';
 
 export const fileRoute = (ticket, name) => '#view=archivo/' + encodeURIComponent(ticket) + '/' + encodeURIComponent(name);
 export const baseName = (path) => String(path || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || String(path || '');
@@ -41,6 +42,8 @@ const ACTIONS = {
   integrate: { label: 'Integrar', icon: 'merge' },
   approve: { label: 'Aprobar', icon: 'check' },
   requeue: { label: 'Devolver', icon: 'undo' },
+  reassign: { label: 'Reasignar', icon: 'swap' },
+  reassign_suggested: { label: 'Reasignar', icon: 'swap' },
   maestro: { label: 'Pasar al Maestro', icon: 'chat' },
   budget: { label: 'Subir presupuesto', icon: 'gauge' },
   cancel: { label: 'Cancelar ticket', icon: 'close' },
@@ -50,13 +53,14 @@ const MORE = {
   integrate: ['Integrar tal como está', 'Lo llevas a la rama del proyecto en un solo commit, con sus compuertas'],
   approve: ['Aprobar sin integrar', 'Lo das por bueno sin llevarlo a la rama del proyecto'],
   requeue: ['Devolver al autor', 'Vuelve a la cola, con una nota tuya si quieres'],
+  reassign: ['Reasignar a otro motor', 'Lo sigue otro motor o modelo; si ya tenía rama, continúa sobre ella'],
   maestro: ['Pasar al Maestro', 'Le dices o le dictas qué hacer y él se encarga: devolverlo, rehacerlo, partirlo'],
   budget: ['Subir presupuesto', 'Le das más margen y vuelve a la cola'],
   cancel: ['Cancelar ticket', 'Se cierra sin integrar nada'],
 };
 
 /** The action in front for each reason a ticket waits: stuck tickets go to the Maestro, who has the context. */
-const MAIN_OF = { integrate: 'integrate', approve: 'approve', decide: 'maestro', budget: 'budget' };
+const MAIN_OF = { integrate: 'integrate', approve: 'approve', decide: 'maestro', budget: 'budget', reassign_suggested: 'reassign_suggested' };
 
 /** Run one of the PC's actions on a ticket, asking first where it matters. Resolves true when it was done. */
 export async function runAction(ctx, ticket, action) {
@@ -141,6 +145,8 @@ export async function runAction(ctx, ticket, action) {
       }
       return await send({ op: 'ticket.budget', id, usd }, `${id} vuelve a la cola con ${usd} $.`);
     }
+    if (action === 'reassign') return openReassignPicker(ctx, ticket);
+    if (action === 'reassign_suggested') return runSuggestedReassign(ctx, ticket);
     if (action === 'cancel') {
       const ok = await confirm({
         title: `Cancelar ${id}`,
@@ -189,8 +195,10 @@ function moreButton(ctx, ticket, names, after, able) {
 export function actionButtons(ctx, ticket, actions, after, { detail = '' } = {}) {
   const able = canOrder();
   // Anything not closed may go to the Maestro, when the session has one: the PC answers `say` either way.
-  const all = S.maestro && !ticket.closed && actions.length ? [...actions, 'maestro'] : actions;
-  const have = ['integrate', 'approve', 'budget', 'requeue', 'maestro', 'cancel'].filter((name) => all.includes(name));
+  const why = ticket.waiting_for || {};
+  const withSuggested = why.action === 'reassign_suggested' && why.agent && actions.includes('reassign') ? [...actions, 'reassign_suggested'] : actions;
+  const all = S.maestro && !ticket.closed && withSuggested.length ? [...withSuggested, 'maestro'] : withSuggested;
+  const have = ['integrate', 'approve', 'budget', 'reassign_suggested', 'requeue', 'reassign', 'maestro', 'cancel'].filter((name) => all.includes(name));
   if (!have.length) return null;
   const make = (name, kind, label) => {
     const btn = button(label || ACTIONS[name].label, {
@@ -206,18 +214,30 @@ export function actionButtons(ctx, ticket, actions, after, { detail = '' } = {})
   };
   const row = h('div', { class: 'actions' });
   // why it waits says which action moves it on (src/orq/core/models.py Ticket.waiting_for)
-  const wanted = MAIN_OF[(ticket.waiting_for || {}).action];
+  const wanted = MAIN_OF[why.action];
   const main = wanted && have.includes(wanted) ? wanted : have.find((name) => name !== 'cancel' && name !== 'maestro');
   let rest = have.filter((name) => name !== main);
   if (!main || main === 'requeue') {
-    // Nothing to approve: returning it, passing it to the Maestro and cancelling it are all there is, all in sight.
+    // Nothing to approve: returning it, reassigning, passing it to the Maestro and cancelling it.
     if (main) row.append(make(main, 'primary', 'Devolver al autor'));
-    for (const name of rest) row.append(make(name, name === 'cancel' ? 'danger-soft' : ''));
+    if (rest.includes('reassign')) {
+      row.append(make('reassign', ''));
+      rest = rest.filter((name) => name !== 'reassign');
+    }
+    if (rest.length > 2 || (main && rest.length > 1 && row.childNodes.length >= 2)) {
+      row.append(moreButton(ctx, ticket, rest, after, able));
+    } else {
+      for (const name of rest) row.append(make(name, name === 'cancel' ? 'danger-soft' : ''));
+    }
     return row;
   }
-  row.append(make(main, main === 'maestro' || main === 'budget' ? 'primary' : 'go'));
+  const mainLabel = main === 'reassign_suggested' && why.to_label ? `Reasignar a ${why.to_label}` : '';
+  row.append(make(main, main === 'maestro' || main === 'budget' || main === 'reassign' || main === 'reassign_suggested' ? 'primary' : 'go', mainLabel));
   if (detail) {
     row.append(h('a', { class: 'btn', href: detail }, h('span', { text: 'Ver detalle' })));
+  } else if (main === 'reassign_suggested' && rest.includes('reassign')) {
+    row.append(make('reassign', ''));
+    rest = rest.filter((name) => name !== 'reassign');
   } else if (rest.includes('requeue')) {
     row.append(make('requeue', ''));
     rest = rest.filter((name) => name !== 'requeue');
@@ -286,8 +306,8 @@ export function mergeSteps(t, merge, { compact = false } = {}) {
     compact ? h('p', { class: 'mg-sum', text: `${done} de ${steps.length} pasos hechos` }) : null);
 }
 
-const WAITING_STATES = new Set(['AWAITING_HUMAN', 'ESCALATED', 'FAILED']);
-const WAIT_TONE = { ready: 'ok', review: 'ok', queued: 'live', integrating: 'live', budget: 'warn' };
+const WAITING_STATES = new Set(['AWAITING_HUMAN', 'ESCALATED', 'FAILED', 'PAUSED_QUOTA']);
+const WAIT_TONE = { ready: 'ok', review: 'ok', queued: 'live', integrating: 'live', budget: 'warn', quota_reassign: 'quota' };
 
 export function standing(t, verdicts = []) {
   const said = baseStanding(t, verdicts);
@@ -306,6 +326,14 @@ function waitText(t, why, fallback) {
     return counts ? `Los hallazgos que bloquean no bajan entre rondas (${counts[1]}). El Maestro puede acotarlo, partirlo o integrarlo como está.` : fallback;
   }
   if (why.kind === 'permission') return note.replace(/^el autor pide permiso:\s*/i, 'Pide: ');
+  if (why.kind === 'quota_reassign') {
+    if (why.target === 'review') {
+      return `El revisor espera cuota: puedes cambiarlo a ${why.to_label || 'otro motor'} sin tocar el autor.`;
+    }
+    return why.started
+      ? `Lleva días esperando cuota: puedes reasignarlo a ${why.to_label || 'otro motor'} y seguirá sobre su rama con el relevo de lo hecho.`
+      : `Todavía no empezó: puedes reasignarlo a ${why.to_label || 'otro motor'} para no esperar.`;
+  }
   return fallback;
 }
 
@@ -627,6 +655,9 @@ export function mount(root, ctx, params) {
       t.cost ? [fmtMoney(t.cost), 'equiv. API'] : null,
     ].filter(Boolean);
     if (kpis.length) panels.resumen.append(h('div', { class: 'kpis' }, kpis.map(([value, label]) => h('div', { class: 'kpi' }, h('b', { text: value }), h('span', { text: label })))));
+    // what it may spend and where that comes from («4 $ × 3 por L»): src/orq/core/presupuesto.py
+    const budget = full.budget && typeof full.budget === 'object' ? full.budget : null;
+    if (budget && budget.source) panels.resumen.append(h('p', { class: 'quiet tk-budget', text: `Presupuesto: ${budget.source}.` }));
     const people = h('div', { class: 'card people' });
     const person = (role, req) => h('div', { class: 'person' }, h('span', { class: 'person-r', text: role }), reqEl(req), engineEl(reqEngine(req)),
       h('code', { class: 'person-l', text: req.label || '' }));

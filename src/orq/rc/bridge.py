@@ -136,6 +136,9 @@ def ticket_actions(ticket: M.Ticket) -> list[str]:
             allowed.append("integrate")
     if ticket.state in (M.AWAITING_HUMAN, M.ESCALATED, M.INTERRUPTED, M.FAILED, M.PAUSED_QUOTA, M.DRAFT):
         allowed.append("requeue")
+    from ..core.reassign import ALLOWED_STATES as REASSIGN_STATES
+    if ticket.state in REASSIGN_STATES and ticket.kind != "asset" and not ticket.merge_requested and not ticket.merged_commit:
+        allowed.append("reassign")
     waiting = ticket.waiting_for() or {}
     if waiting.get("kind") == "budget":
         allowed.append("budget")            # raise it and send it back to the queue (ticket.budget)
@@ -158,12 +161,13 @@ def merge_view(ticket: M.Ticket, waiting: str = "") -> dict | None:
 
 
 def ticket_summary(ticket: M.Ticket, state_dir: Path, files: int | None = None, waiting: str = "",
-                   position: int = 0) -> dict:
+                   position: int = 0, quota_alt: dict | None = None) -> dict:
     author = ticket.author
     merge = merge_view(ticket, waiting)
     return {
         "id": ticket.id, "kind": ticket.kind, "title": slim(ticket.title, 200), "state": ticket.state,
-        "label": ticket.state_label(), "needs_human": ticket.state in NEEDS_HUMAN and not ticket.merge_requested,
+        "label": ticket.state_label(),
+        "needs_human": (ticket.state in NEEDS_HUMAN and not ticket.merge_requested) or (quota_alt is not None),
         "active": ticket.state in M.ACTIVE_STATES, "closed": ticket.state in M.TERMINAL_STATES, "round": ticket.round,
         "author": who(author.model, author.engine, author.effort) if author else who(ticket.reviewed_model),
         "reviewers": [who(r.model, r.engine, r.effort) for r in ticket.reviews],
@@ -175,7 +179,7 @@ def ticket_summary(ticket: M.Ticket, state_dir: Path, files: int | None = None, 
         "merge": merge if merge and merge["phase"] != "ended" else None,
         "note": slim(ticket.history[-1].note, 240) if ticket.history else "",
         # why it waits and the one action that moves it on (models.Ticket.waiting_for)
-        "waiting_for": ticket.waiting_for(waiting, position),
+        "waiting_for": ticket.waiting_for(waiting, position) or quota_alt,
         "updated": round(ticket.updated, 1),
     }
 
@@ -257,8 +261,8 @@ def review_rounds(ticket: M.Ticket, state_dir: Path) -> list[dict]:
     return out
 
 
-def ticket_full(ticket: M.Ticket, state_dir: Path, waiting: str = "") -> dict:
-    out = ticket_summary(ticket, state_dir, waiting=waiting)
+def ticket_full(ticket: M.Ticket, state_dir: Path, waiting: str = "", quota_alt: dict | None = None) -> dict:
+    out = ticket_summary(ticket, state_dir, waiting=waiting, quota_alt=quota_alt)
     out.update({
         "merge": merge_view(ticket, waiting),
         "reviews": review_rounds(ticket, state_dir),
@@ -438,7 +442,18 @@ class Bridge:
         queue = [t.id for t, _ in sorted((p for p in tickets if p[0].state == M.AWAITING_HUMAN and p[0].merge_requested),
                                          key=lambda p: p[0].merge_requested_at or p[0].updated)]
         return [ticket_summary(ticket, self.hub.state_dir, files, waits.get(ticket.id, ""),
-                               queue.index(ticket.id) + 1 if ticket.id in queue else 0) for ticket, files in shown]
+                               queue.index(ticket.id) + 1 if ticket.id in queue else 0,
+                               quota_alt=self._quota_alt(ticket)) for ticket, files in shown]
+
+    def _quota_alt(self, ticket: M.Ticket) -> dict | None:
+        """With autopilot off, a PAUSED_QUOTA ticket waiting days with margin in another lab goes to Te esperan."""
+        from ..core.autopilot import autopilot
+        from ..core.reassign import quota_suggestion
+
+        if ticket.state != M.PAUSED_QUOTA or autopilot(self.hub):
+            return None
+        sug = quota_suggestion(ticket, self.hub.profile, self.hub.quota)
+        return sug.waiting_for() if sug is not None else None
 
     def _waits(self) -> dict[str, str]:
         """Why tickets that could start do not (a lock someone holds), as the scheduler last saw it."""
@@ -804,7 +819,13 @@ class Bridge:
 
     async def _op_ticket_get(self, order: dict, device: Device) -> dict | None:
         ticket = self._ticket(order)
-        return {"ticket": ticket_full(ticket, self.hub.state_dir, self._waits().get(ticket.id, ""))}
+        full = ticket_full(ticket, self.hub.state_dir, self._waits().get(ticket.id, ""),
+                           quota_alt=self._quota_alt(ticket))
+        # what it may spend and where that comes from («4 $ × 3 por L»): core/presupuesto.py
+        from ..core import presupuesto
+
+        full["budget"] = presupuesto.view(ticket, self.hub.profile.limits)
+        return {"ticket": full}
 
     def _allowed(self, ticket: M.Ticket, action: str) -> None:
         if action not in ticket_actions(ticket):
@@ -844,9 +865,14 @@ class Bridge:
         spent = sum(r.cost_usd or 0 for r in ticket.runs)
         if usd <= spent:
             raise Stop(f"{ticket.id} ya gastó {spent:.2f} $: el presupuesto nuevo tiene que ser mayor.")
+        from ..core import presupuesto
+
+        before = presupuesto.of(ticket, self.hub.profile.limits)
         ticket.budget_usd = usd
         ticket.history.append(M.HistoryItem(state=ticket.state, by="humano", note=f"presupuesto subido a {usd:g} $ desde {device.name}"))
         self.hub.mailbox.save(ticket)
+        # orq rsi learns from every raise (core/presupuesto.py)
+        presupuesto.record_raise(self.hub.state_dir, ticket, before, presupuesto.of(ticket, self.hub.profile.limits), "humano")
         self.hub.mailbox.transition(ticket.id, M.QUEUED, f"vuelve a la cola con {usd:g} $ de presupuesto", by="humano")
 
     async def _op_ticket_cancel(self, order: dict, device: Device) -> dict | None:
@@ -863,6 +889,33 @@ class Bridge:
         if note:
             leave_note(self.hub.state_dir, ticket.id, note, by="humano")
         self.hub.mailbox.transition(ticket.id, M.QUEUED, "devuelto a la cola" + (" con una nota" if note else ""), by="humano")
+
+    async def _op_ticket_reassign(self, order: dict, device: Device) -> dict | None:
+        from ..core import reassign as R
+
+        ticket = self._ticket(order)
+        agent = self._text(order, "agent", 120, required=False) or None
+        motivo = self._text(order, "motivo", 400, required=False)
+        raw_review = order.get("review")
+        if isinstance(raw_review, str):
+            reviews = [raw_review.strip()] if raw_review.strip() else None
+        elif isinstance(raw_review, list):
+            reviews = [str(r).strip() for r in raw_review if isinstance(r, str) and r.strip()] or None
+        elif raw_review is None:
+            reviews = None
+        else:
+            raise Stop("El revisor llega en un formato que no entiendo.")
+        try:
+            done = R.reassign(
+                self.hub.profile, self.hub.mailbox, ticket.id, agent,
+                reviews=reviews, motivo=motivo or f"desde {device.name or 'un teléfono'}",
+                by="humano", hub=self.hub, scheduler=getattr(self.host, "scheduler", None),
+            )
+        except R.ReassignError as exc:
+            raise Stop(str(exc)) from exc
+        msg = done.summary + (f" {done.warning}" if done.warning else "")
+        self.hub.note(msg)
+        return {"text": msg}
 
     async def _op_ticket_note(self, order: dict, device: Device) -> dict | None:
         from ..core.scheduler import leave_note

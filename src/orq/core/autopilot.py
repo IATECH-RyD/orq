@@ -25,7 +25,45 @@ KEY = "autopilot"
 
 
 def autopilot(hub) -> bool:
-    return bool(hub.profile.load_session().get(KEY))
+    return autopilot_of(hub.profile)
+
+
+def autopilot_of(profile) -> bool:
+    """The same, from a process that has the profile but no hub (``orq ticket aceptar``)."""
+    return bool(profile.load_session().get(KEY))
+
+
+#: read-only kinds whose escalation for a permission the Maestro may close when the report is enough. Not
+#: ``asset``, which never writes either but delivers images the person chooses from, not a report
+ACCEPTABLE_KINDS = ("research", "audit_only", "spec_review")
+
+
+def may_accept(profile, ticket, caller: str) -> str | None:
+    """Why ``orq ticket aceptar`` may not close this ticket for this caller, or None when it may.
+
+    With the autopilot on, the Maestro may close a read-only ticket that escalated because its agent lacked a
+    permission, when the report it delivered is there: what was blocked was secondary. Nothing else: a ticket
+    that writes code, one stopped for any other reason, or one without a report stays the person's, and so
+    does everything with the autopilot off. The person may always (they could approve it anyway)."""
+    from . import caller as callers, context, models as M
+
+    if caller not in (callers.PERSON, callers.MAESTRO):
+        return "`orq ticket aceptar` es del Maestro: un agente de un ticket no cierra tickets."
+    if ticket.kind not in ACCEPTABLE_KINDS or ticket.kind not in M.READ_ONLY_KINDS:
+        return (f"{ticket.id} es {ticket.kind}: solo se aceptan así los tickets de solo lectura "
+                f"({', '.join(ACCEPTABLE_KINDS)}). Un ticket que escribe código lo decide la persona.")
+    waiting = ticket.waiting_for() or {}
+    if ticket.state != M.ESCALATED or waiting.get("kind") != "permission":
+        return (f"{ticket.id} está {ticket.state_label()}"
+                + ("" if ticket.state != M.ESCALATED else " por otra razón que un permiso")
+                + ": solo se acepta así un ticket escalado porque a su agente le faltó un permiso.")
+    report = context.delivered_report(ticket.delivery)
+    if not context.substantial_report(report):
+        return f"{ticket.id} no tiene un informe entregado que baste: lo decide la persona."
+    if caller == callers.MAESTRO and not autopilot_of(profile):
+        return (f"El piloto automático está apagado: cerrar {ticket.id} lo decide la persona. Cuéntale qué entregó el "
+                f"informe y qué quedó bloqueado; desde «Te esperan» puede cerrarlo (Aprobar) o concederle el permiso.")
+    return None
 
 
 def set_autopilot(hub, on: bool) -> None:

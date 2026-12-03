@@ -161,7 +161,7 @@ _OPAQUE = re.compile(r"\$\(|`|<<")
 _CD = re.compile(r"^(?:cd|chdir|set-location|sl|pushd)(?:\s+/d)?\s+(.+)$", re.IGNORECASE)
 _GIT_C = re.compile(r"""^(git(?:\.exe)?)\s+-C\s+("[^"]*"|'[^']*'|\S+)\s+(.*)$""", re.IGNORECASE)
 #: writing to a file is not what a rule for a command allows: a command that redirects (but to null) is not covered
-_REDIRECT = re.compile(r"(?<![0-9&])>{1,2}(?!\s*(?:/dev/null|\$null|nul)\b)|[0-9]>{1,2}(?!&|\s*(?:/dev/null|\$null|nul)\b)",
+_REDIRECT = re.compile(r"(?<![0-9&])>{1,2}(?!\s*(?:/dev/null|\$null|nul)(?![^\s;&|)]))|[0-9]>{1,2}(?!&|\s*(?:/dev/null|\$null|nul)(?![^\s;&|)]))",
                        re.IGNORECASE)
 
 

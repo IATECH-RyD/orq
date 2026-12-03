@@ -18,10 +18,17 @@ MODE_MAESTRO = "maestro"      # reads the project and drives orq; never edits
 
 #: ``orq`` subcommands that close, approve, integrate or delete: the person's. Every engine is told that an
 #: agent working a ticket never runs them, and ``orq`` itself refuses them from one (core.caller)
+#: ``orq`` subcommands the Maestro may run but an author or a reviewer never: closing a read-only ticket whose
+#: report is enough, with the autopilot on (core/autopilot.py ``may_accept``). They go into PERSON_ONLY so that
+#: every engine's deny rules for agents (built from it) close them too; ``cli._person_only`` lets the Maestro by.
+#: Raising a ticket's budget too, within its ceiling and with a reason (core/presupuesto.py), and moving a ticket
+#: to another engine (core/reassign.py)
+MAESTRO_ONLY = ("ticket aceptar", "ticket budget", "ticket reasignar")
+
 PERSON_ONLY = ("ticket approve", "ticket close", "ticket cancel", "ticket integrate", "worktree remove",
                "worktree prune", "decision answer", "rc",
                # switching the autopilot on would widen an agent's own permissions (core/autopilot.py)
-               "piloto")
+               "piloto", *MAESTRO_ONLY)
 
 #: built-in tools by what the agent is for (names as Claude Code spells them)
 READ_TOOLS = ("Read", "Grep", "Glob")

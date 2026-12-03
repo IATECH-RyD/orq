@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from . import paths
 from .core import labs as lab_table
@@ -30,6 +30,10 @@ ENGINE_LABEL = {"claude": "Claude Code", "agy": "Antigravity (Gemini, y Claude/G
 #: what may be chosen for one session (from the phone): agents at a time per lab, and the share of a quota
 AGENTS_PER_LAB_RANGE = (1, 8)
 STOP_AT_RANGE = (0.50, 1.00)
+#: a ticket's default budget is the profile's times this, by its difficulty (core/presupuesto.py)
+BUDGET_FACTOR = {"S": 1.0, "M": 2.0, "L": 3.0}
+#: the most the Maestro may raise a ticket's budget to, in times that default budget
+MAESTRO_BUDGET_MAX = 3.0
 
 DEFAULT_NEVER_READ = [
     "**/.env*",
@@ -121,12 +125,26 @@ class Limits(BaseModel):
     #: what one ticket may spend before the person decides whether it goes on: dollars and tokens; 0: no limit
     ticket_budget_usd: float = 0.0
     ticket_budget_tokens: int = 0
+    #: those two are a ticket of difficulty S; one of M or L gets them times its factor (the declared difficulty,
+    #: or orq's prior). ``{ S = 1, M = 2, L = 3 }``; what the profile leaves out keeps its default
+    budget_factor: dict[str, float] = Field(default_factory=lambda: dict(BUDGET_FACTOR))
+    #: the Maestro may raise a ticket's budget up to this many times its default; above that, the person
+    maestro_budget_max: float = MAESTRO_BUDGET_MAX
     #: the window of models whose CLI does not say it (agy reports none): model id or its start -> tokens.
     #: ``{ "gemini-4-neon" = 1000000 }``
     context_windows: dict[str, int] = Field(default_factory=dict)
     #: where no window is known, the Maestro is handed over to a clean session at this many tokens read per
     #: call, so a Gemini Maestro is protected as a Claude one is; 0 turns it off
     context_compact_tokens: int = 500_000
+
+    @field_validator("budget_factor")
+    @classmethod
+    def _whole_factors(cls, value: dict[str, float]) -> dict[str, float]:
+        given = {str(k).strip().upper(): float(v) for k, v in (value or {}).items()}
+        bad = [k for k, v in given.items() if k not in BUDGET_FACTOR or v <= 0]
+        if bad:
+            raise ValueError(f"budget_factor: {', '.join(bad)} no vale (S, M o L, cada uno mayor que 0)")
+        return {**BUDGET_FACTOR, **given}
 
     def window_for(self, model: str) -> int:
         """The declared window of a model: the longest key that is the model id or its start."""
@@ -757,6 +775,8 @@ stall_minutes = 10
 # context_compact_tokens = 500000    # sin ventana conocida: relevo al leer tantos tokens por llamada
 # ticket_budget_usd = 15             # lo que puede gastar un ticket antes de que decidas si sigue (--budget)
 # ticket_budget_tokens = 5000000     # lo mismo en tokens, para los motores que no dan coste (agy)
+# budget_factor = {{ S = 1, M = 2, L = 3 }}   # esos dos, por la dificultad del ticket (declarada o la previa de orq)
+# maestro_budget_max = 3             # el Maestro sube un presupuesto hasta tantas veces el del ticket; mas, tu
 
 # Compuertas: comandos sin modelo que deben pasar antes de pedir una revision.
 # {{wt}} es la carpeta de trabajo del ticket.

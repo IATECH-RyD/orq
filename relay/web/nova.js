@@ -115,7 +115,7 @@ function readTone(now) {
   if (perms) return ['perm', fresh, perms];      // `fresh` goes along so that the failure is looked at again when it ages
   if (fresh > 0) return ['fail', fresh, 0];
   const open = S.tickets.filter((t) => !t.closed);
-  const stuck = open.filter((t) => t.needs_human && t.state !== 'AWAITING_HUMAN').length;
+  const stuck = open.filter((t) => t.needs_human && t.state !== 'AWAITING_HUMAN' && t.state !== 'PAUSED_QUOTA').length;
   if (stuck) return ['stuck', 0, stuck];
   const held = S.auto && Array.isArray(S.auto.held) ? S.auto.held.length : 0;
   if (mood === 'quota' || held || open.some((t) => t.state === 'PAUSED_QUOTA')) return ['quota', 0, 0];

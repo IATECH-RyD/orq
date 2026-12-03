@@ -446,24 +446,25 @@ export function createDemo(variant) {
 
   ticket('T-010', 'implement', 'Entorno de pruebas con Docker Compose', 'FAILED', 'FALLO', {
     needs_human: true, author: FLASH, reviewers: [HAIKU], cost: 0.08, note: 'compuerta e2e: la base de datos no arrancó (el puerto 5432 ya estaba en uso)', updated: t0 - 1900,
-    brief: 'Un `docker compose up` que levante la app, Postgres y un buzón de correo de pruebas, para las pruebas de extremo a extremo.', gates: ['e2e'], locks: ['db'], actions: ['requeue', 'cancel'],
+    brief: 'Un `docker compose up` que levante la app, Postgres y un buzón de correo de pruebas, para las pruebas de extremo a extremo.', gates: ['e2e'], locks: ['db'], actions: ['requeue', 'reassign', 'cancel'],
     history: [{ ts: t0 - 2600, state: 'AUTHORING', label: 'AUTOR', by: 'orq', note: '' }, { ts: t0 - 2000, state: 'GATE', label: 'COMPUERTAS', by: 'orq', note: 'e2e' },
       { ts: t0 - 1900, state: 'FAILED', label: 'FALLO', by: 'orq', note: 'compuerta e2e: la base de datos no arrancó (el puerto 5432 ya estaba en uso)' }],
     runs: [{ role: 'autor', model: FLASH.model, lab: 'google', lab_name: 'Google', turns: 9, cost: 0.08, started: t0 - 2600, ended: t0 - 2050, ok: true }],
   });
 
-  // held by the quota of Gemini (D.auto.held and the Gemini pool say the same): it goes on by itself
+  // held by the quota of Gemini before starting, while Anthropic has margin (bridge._quota_alt)
   ticket('T-011', 'implement', 'Página de precios y planes', 'PAUSED_QUOTA', 'PAUSA CUOTA', {
-    author: FLASH, reviewers: [SONNET], cost: 0.06, note: 'cuota de Gemini agotada: se reanuda solo cuando la ventana se restablezca', updated: t0 - 1200,
-    brief: 'Una página con los tres planes, sus precios y lo que incluye cada uno, enlazada desde la portada.', gates: ['lint', 'tests'], actions: ['requeue', 'cancel'],
-    history: [{ ts: t0 - 1700, state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' }, { ts: t0 - 1650, state: 'AUTHORING', label: 'AUTOR', by: 'orq', note: '' },
-      { ts: t0 - 1200, state: 'PAUSED_QUOTA', label: 'PAUSA CUOTA', by: 'orq', note: 'cuota de Gemini agotada: se reanuda solo cuando la ventana se restablezca' }],
-    runs: [{ role: 'autor', model: FLASH.model, lab: 'google', lab_name: 'Google', turns: 6, cost: 0.06, started: t0 - 1650, ended: t0 - 1200, ok: null }],
+    needs_human: true, author: FLASH, reviewers: [SONNET], cost: 0, note: 'ventana de 5h agotada en Gemini', updated: t0 - 1200,
+    waiting_for: { kind: 'quota_reassign', label: 'Espera cuota de Gemini; Anthropic tiene margen', action: 'reassign_suggested', from_label: 'Gemini', to_label: 'Anthropic', agent: 'claude:sonnet@medium' },
+    brief: 'Una página con los tres planes, sus precios y lo que incluye cada uno, enlazada desde la portada.', gates: ['lint', 'tests'], actions: ['reassign', 'requeue', 'cancel'],
+    history: [{ ts: t0 - 86400 * 3 - 500, state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' },
+      { ts: t0 - 86400 * 3, state: 'PAUSED_QUOTA', label: 'PAUSA CUOTA', by: 'orq', note: 'ventana de 5h agotada en Gemini' }],
+    runs: [],
   });
 
   ticket('T-012', 'implement', 'Calendario de horas libres sin reservas dobles', 'AWAITING_HUMAN', 'TE ESPERA', {
     needs_human: true, round: 1, author: NEON, reviewers: [GPT], cost: 1.27, note: 'veredicto APPROVE: 1 hallazgos, 1 con cita verificada', updated: t0 - 240,
-    files: FILES, actions: ['approve', 'integrate', 'requeue', 'cancel'],
+    files: FILES, actions: ['approve', 'integrate', 'requeue', 'reassign', 'cancel'],
     waiting_for: { kind: 'ready', label: 'Listo para integrar', action: 'integrate' },
     evidence: [
       { gate: 'lint', ok: true, seconds: 8, totals: {}, xml: [], failed: [] },
@@ -527,7 +528,7 @@ export function createDemo(variant) {
     needs_human: true, round: 2, author: SONNET, reviewers: [NEON], cost: 3.84, updated: t0 - 600,
     note: 'no converge: 4 → 4 → 5 hallazgos que bloquean en las últimas rondas. revisor pide cambios. Decide si sigue, se acota o se integra como está.',
     waiting_for: { kind: 'no_agreement', label: 'Parado: sin acuerdo tras 2 revisiones', action: 'decide' },
-    actions: ['approve', 'integrate', 'requeue', 'cancel'],
+    actions: ['approve', 'integrate', 'reassign', 'requeue', 'cancel'],
     brief: 'Cancelar gratis hasta 24 h antes; después, devolver el 50 %. Lo que diga D-004.', gates: ['lint', 'tests'],
     // method v3: orq gave it to a cheaper rung, and a cheaper shadow reviewer looked at the same rounds
     evaluation: { explored: { from: 'claude:sonnet@high', to: 'claude:sonnet@medium', skipped: false, would: null, rescued: null },
@@ -568,14 +569,17 @@ export function createDemo(variant) {
     needs_human: true, round: 1, author: req('claude:opus@high', 'anthropic'), reviewers: [NEON], cost: 15.42, updated: t0 - 1500,
     note: 'presupuesto agotado (15.42 $ de 15 $). Para que siga, súbelo y devuélvelo a la cola; o cancélalo',
     waiting_for: { kind: 'budget', label: 'Parado: presupuesto agotado', action: 'budget' },
-    actions: ['approve', 'integrate', 'budget', 'requeue', 'cancel'],
+    actions: ['approve', 'integrate', 'budget', 'reassign', 'requeue', 'cancel'],
     brief: 'Un panel para el negocio: las reservas del día, cancelar una y bloquear horas.', gates: ['lint', 'tests', 'e2e'],
     history: [
       { ts: t0 - 9800, state: 'AUTHORING', label: 'AUTOR', by: 'orq', note: '' },
       { ts: t0 - 6100, state: 'REVIEW', label: 'REVISION', by: 'orq', note: '' },
       { ts: t0 - 5600, state: 'REWORK', label: 'CORRECCION', by: 'orq', note: 'veredicto REQUEST_CHANGES: 2 hallazgos' },
+      { ts: t0 - 3200, state: 'REWORK', label: 'CORRECCION', by: 'maestro', note: 'el Maestro subió el presupuesto a 15 $: le queda un hallazgo y la segunda ronda va bien' },
       { ts: t0 - 1500, state: 'ESCALATED', label: 'ESCALADO', by: 'orq', note: 'presupuesto agotado (15.42 $ de 15 $)' },
     ],
+    // what it may spend and where that comes from (src/orq/core/presupuesto.py view)
+    budget: { usd: 15, default_usd: 12, manual: true, band: 'L', factor: 3, source: '15 $, puesto a mano (sin eso serían 12 $: 4 $ × 3 por L)', why: '4 $ × 3 por L', maestro_max_usd: 36, spent_usd: 15.42 },
     runs: [
       { role: 'autor', model: 'opus', effort: 'high', lab: 'anthropic', lab_name: 'Anthropic', turns: 64, cost: 9.87, started: t0 - 9800, ended: t0 - 6150, ok: true },
       { role: 'revisor', model: NEON.model, effort: 'high', lab: 'google', lab_name: 'Google', turns: 12, cost: 0, started: t0 - 6100, ended: t0 - 5620, ok: true },
@@ -623,7 +627,9 @@ export function createDemo(variant) {
     t.needs_human = ['AWAITING_HUMAN', 'ESCALATED', 'INTERRUPTED', 'FAILED'].includes(state);
     t.closed = ['DONE', 'CANCELLED'].includes(state);
     t.actions = state === 'AWAITING_HUMAN' ? (t.kind === 'implement' ? ['approve', 'integrate', 'requeue', 'cancel'] : ['approve', 'requeue', 'cancel'])
-      : state === 'FAILED' || state === 'INTERRUPTED' ? ['requeue', 'cancel'] : t.closed ? [] : ['cancel'];
+      : state === 'FAILED' || state === 'INTERRUPTED' ? ['requeue', 'cancel']
+      : ['QUEUED', 'PAUSED_QUOTA', 'WAITING_LOCK', 'ESCALATED'].includes(state) && t.kind !== 'asset' ? ['reassign', 'cancel']
+      : t.closed ? [] : ['cancel'];
     t.history.push({ ts: now(), state, label, by, note });
     dirty.add('tickets');
     orqNote(`${t.id}: ${label}` + (note ? `. ${note}` : ''));
@@ -979,7 +985,7 @@ export function createDemo(variant) {
       }
       case 'ticket.get':
         if (!t) fail(`No existe el ticket ${body.id}.`);
-        return { ticket: { ...summary(t), brief: t.brief, criteria: t.criteria, gates: t.gates, locks: t.locks, history: t.history, verdicts: t.verdicts, reviews: t.reviews || [], summary: t.summary, runs: t.runs, files: t.files, actions: t.actions, evidence: t.evidence || [], evidence_skipped: t.evidence_skipped || [], evaluation: t.evaluation || null } };
+        return { ticket: { ...summary(t), brief: t.brief, criteria: t.criteria, gates: t.gates, locks: t.locks, history: t.history, verdicts: t.verdicts, reviews: t.reviews || [], summary: t.summary, runs: t.runs, files: t.files, actions: t.actions, evidence: t.evidence || [], evidence_skipped: t.evidence_skipped || [], evaluation: t.evaluation || null, budget: t.budget || null } };
       case 'ticket.resolve': {
         // the person sets a finding aside, with its reason (src/orq/rc/bridge.py _op_ticket_resolve)
         if (!t) fail(`No existe el ticket ${body.id}.`);
@@ -996,6 +1002,7 @@ export function createDemo(variant) {
         if (!t) fail(`No existe el ticket ${body.id}.`);
         t.waiting_for = null;
         t.actions = ['cancel'];
+        if (t.budget) Object.assign(t.budget, { usd: Number(body.usd), manual: true, source: `${body.usd} $, puesto a mano (sin eso serían ${t.budget.default_usd} $: ${t.budget.why})` });
         move(t, 'QUEUED', 'EN COLA', `vuelve a la cola con ${body.usd} $ de presupuesto`, 'humano');
         return { text: `${t.id} vuelve a la cola con ${body.usd} $.` };
       }
@@ -1052,6 +1059,66 @@ export function createDemo(variant) {
         if (!t || !t.actions.includes('requeue')) fail(`${body.id} no se puede devolver ahora.`);
         move(t, 'QUEUED', 'EN COLA', body.note ? 'nota para el autor: ' + body.note : 'devuelto a la cola', 'humano');
         return {};
+      case 'ticket.reassign': {
+        if (!t) fail(`No existe el ticket ${body.id}.`);
+        const okStates = ['DRAFT', 'QUEUED', 'PAUSED_QUOTA', 'WAITING_LOCK', 'ESCALATED', 'INTERRUPTED', 'FAILED', 'AWAITING_HUMAN'];
+        if (!okStates.includes(t.state) || t.kind === 'asset' || t.merge_requested || t.merged) {
+          fail(`${t.id} está ${t.label}: no se puede reasignar ahora.`);
+        }
+        const raw = String(body.agent || '').trim();
+        const hasReview = Boolean(Array.isArray(body.review) ? body.review.filter(Boolean).length : String(body.review || '').trim());
+        if (!raw && !hasReview) fail('Indica un motor/modelo o un revisor.');
+        const before = t.author ? t.author.label : 'nadie';
+        let nextAuthor = t.author;
+        let authorLab = t.author ? t.author.lab : '';
+        if (raw) {
+          const base = raw.split('@')[0];
+          const choice = CHOICES.find((c) => c.label === base);
+          if (!choice) fail(`orq no conoce el modelo ${raw}.`);
+          nextAuthor = req(raw, choice.lab);
+          authorLab = choice.lab;
+        }
+        const priorLabs = new Set((t.runs || []).filter((r) => r && r.role === 'autor' && r.lab).map((r) => r.lab));
+        const forbidden = new Set([authorLab, ...priorLabs].filter(Boolean));
+        let revNote = '';
+        if (hasReview) {
+          const revRaw = String(Array.isArray(body.review) ? body.review[0] : body.review).trim();
+          const revChoice = CHOICES.find((c) => c.label === revRaw.split('@')[0]);
+          if (!revChoice) fail(`orq no conoce el modelo ${revRaw}.`);
+          if (forbidden.has(revChoice.lab)) fail('El revisor tiene que ser de otro laboratorio.');
+          t.reviewers = [req(revRaw, revChoice.lab)];
+          revNote = ` (revisor: ${revRaw})`;
+        } else if (raw && (t.reviewers || []).some((r) => r && forbidden.has(r.lab))) {
+          const cross = CHOICES.find((c) => !forbidden.has(c.lab) && c.engine !== 'ollama');
+          if (!cross) fail('El revisor es del mismo laboratorio y no hay otro disponible.');
+          const crossLabel = cross.efforts.length ? `${cross.label}@${cross.efforts.includes('high') ? 'high' : cross.efforts[0]}` : cross.label;
+          t.reviewers = [req(crossLabel, cross.lab)];
+          revNote = ` (revisor: ${crossLabel})`;
+        }
+        const motivo = String(body.motivo || '').trim();
+        let note = '';
+        let summaryText = '';
+        if (raw) {
+          t.author = nextAuthor;
+          if (t.evaluation && t.evaluation.explored && t.evaluation.explored.to && !t.evaluation.explored.rescued) {
+            t.evaluation = { ...t.evaluation, explored: null };
+          }
+          note = `reasignado de ${before} a ${raw}` + (motivo ? `: ${motivo}` : '') + revNote;
+          summaryText = `${t.id} reasignado de ${before} a ${raw}${revNote}.`;
+        } else {
+          const afterRev = (t.reviewers || []).map((r) => r.label).join(', ');
+          note = `revisor reasignado a ${afterRev}` + (motivo ? `: ${motivo}` : '');
+          summaryText = `${t.id}: revisor reasignado a ${afterRev}.`;
+        }
+        if (D.auto && Array.isArray(D.auto.held)) {
+          D.auto.held = D.auto.held.map((h) => ({ ...h, tickets: (h.tickets || []).filter((x) => x !== t.id) })).filter((h) => h.tickets.length || h.maestro);
+          dirty.add('auto');
+        }
+        const nextState = t.state === 'DRAFT' ? 'DRAFT' : 'QUEUED';
+        const nextLabel = nextState === 'DRAFT' ? 'BORRADOR' : 'EN COLA';
+        move(t, nextState, nextLabel, note, 'humano');
+        return { text: summaryText };
+      }
       case 'ticket.cancel':
         if (!t || !t.actions.includes('cancel')) fail(`${body.id} no se puede cancelar ahora.`);
         for (const a of D.fleet.filter((x) => x.ticket === t.id && x.live)) Object.assign(a, { live: false, state: 'DETENIDO', ended: now(), activity: 'ticket cancelado' });

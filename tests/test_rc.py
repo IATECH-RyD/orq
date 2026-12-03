@@ -422,7 +422,7 @@ async def test_orders_do_what_the_terminal_does_and_nothing_else(repo):
     assert not wire.result(n + 1)["ok"] and box.get("T-001").state == M.AWAITING_HUMAN
 
     full = (await give(bridge, wire, dev, key, {"op": "ticket.get", "id": "t-001"}, n + 2))["ticket"]
-    assert full["actions"] == ["approve", "requeue", "cancel"] and full["history"][-1]["label"] == "TE ESPERA"
+    assert full["actions"] == ["approve", "requeue", "reassign", "cancel"] and full["history"][-1]["label"] == "TE ESPERA"
     assert ticket_actions(box.get("T-002")) == ["cancel"]
 
     # what the state does not allow is refused: an active ticket cannot be approved from a phone either
@@ -988,3 +988,41 @@ async def test_the_phone_chooses_agents_per_lab_and_how_far_each_quota_goes(repo
         result = await give(bridge, wire, dev, key, {"op": "limits.set", **bad}, n)
         assert not result["ok"] and says in result["error"], (bad, result)
     assert hub.profile.agents_per_lab() == 3 and hub.profile.stop_for("claude") == 1.0        # nothing changed
+
+
+async def test_the_phone_reassigns_a_ticket_to_another_engine(repo, monkeypatch):
+    from orq.core import catalog
+    from orq.core.models import ReviewReq
+
+    monkeypatch.setattr(catalog, "installed_quota_engines", lambda max_age_s=300: ["claude", "agy"])
+    monkeypatch.setattr(catalog, "model_problem", lambda engine, model: None)
+    bridge, wire, _ = bridge_for(repo)
+    dev, key, _ = paired_phone()
+    box = bridge.hub.mailbox
+    box.create(Ticket(
+        id="T-001", kind="implement", title="Precios", state=M.PAUSED_QUOTA,
+        author=AgentReq(engine="agy", model="gemini-4-neon", effort="high", role="autor"),
+        reviews=[ReviewReq(engine="claude", model="opus", effort="high", role="auditor")],
+    ))
+    n = int(time.time() * 1000)
+    full = (await give(bridge, wire, dev, key, {"op": "ticket.get", "id": "T-001"}, n))["ticket"]
+    assert "reassign" in full["actions"]
+
+    done = await give(bridge, wire, dev, key, {
+        "op": "ticket.reassign", "id": "T-001", "agent": "claude:sonnet@medium", "motivo": "cuota de Gemini",
+    }, n + 1)
+    assert done["ok"] and "T-001 reasignado" in done["text"]
+    ticket = box.get("T-001")
+    assert ticket.state == M.QUEUED and ticket.author.label() == "claude:sonnet@medium"
+    assert ticket.reviews[0].lab == "google"
+    assert "reasignado de agy:gemini-4-neon@high a claude:sonnet@medium: cuota de Gemini" in ticket.history[-1].note
+
+    refused = await give(bridge, wire, dev, key, {
+        "op": "ticket.reassign", "id": "T-001", "agent": "claude:opus@high", "review": "claude:haiku",
+    }, n + 2)
+    assert not refused["ok"] and "mismo laboratorio" in refused["error"]
+
+    rev_only = await give(bridge, wire, dev, key, {
+        "op": "ticket.reassign", "id": "T-001", "review": "codex:codex@high",
+    }, n + 3)
+    assert rev_only["ok"] and box.get("T-001").reviews[0].label() == "codex:codex@high"

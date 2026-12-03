@@ -270,3 +270,350 @@ def test_the_real_allow_list():
                  "docs/capturas/propuesta-ejemplo/1.png", "marca/muestra.png",
                  "marca/escena/capturas/nova.png", "src/orq/__pycache__/cli.pyc", "otra/cosa.txt"):
         assert not allow.allows(path), path
+
+
+# ---- --publicar and --push --------------------------------------------------------------------------
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch):
+    """Isolate orq config (ORQ_HOME) and global git config so tests never touch real user settings."""
+    orq_home = tmp_path / "orq-home"
+    orq_home.mkdir()
+    monkeypatch.setenv("ORQ_HOME", str(orq_home))
+    global_git = tmp_path / "global.gitconfig"
+    global_git.write_text(
+        "[user]\n"
+        "\tname = Persona Global\n"
+        "\temail = persona.global@example.invalid\n"
+        "[commit]\n"
+        "\tgpgsign = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_git))
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    return orq_home
+
+
+@pytest.fixture
+def fast_gates(monkeypatch):
+    """Stub gitleaks and the nested test suite so --publicar tests exercise all gates quickly."""
+    monkeypatch.setattr(exportar, "find_gitleaks", lambda: "fake-gitleaks")
+    monkeypatch.setattr(exportar, "gate_gitleaks", lambda say, binary, copy, report: True)
+    monkeypatch.setattr(exportar, "TESTS", (("falsas", [sys.executable, "-c", "pass"]),))
+
+
+@pytest.fixture
+def clone_and_remote(tmp_path: Path) -> tuple[Path, Path]:
+    bare = tmp_path / "remoto.git"
+    bare.mkdir()
+    git(bare, "init", "--bare", "-q")
+    repo = tmp_path / "publico-remoto-clone"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    commit(repo, {"src/viejo.py": "ya no existe\n", "src/a.py": "antes\n"})
+    git(repo, "remote", "add", "origin", str(bare))
+    return repo, bare
+
+
+def test_publicar_uses_configured_author_not_global(private, terms, clone, isolated_env, fast_gates, capsys):
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Organizacion Demo"\ncorreo = "pub@org-demo.invalid"\n',
+        encoding="utf-8",
+    )
+    code = run(private, terms, "--publicar", str(clone), "--mensaje", "Publica versión 1.0", gates=())
+    assert code == 0
+    said = capsys.readouterr().out
+    assert "files changed" in said or "file changed" in said
+    assert "sin push" in said.casefold()
+    assert "git -C" in said and "push" in said
+
+    meta = git(clone, "log", "-1", "--format=%an|%ae|%cn|%ce").strip()
+    assert meta == "Organizacion Demo|pub@org-demo.invalid|Organizacion Demo|pub@org-demo.invalid"
+    assert "Persona Global" not in meta
+    body = git(clone, "log", "-1", "--format=%B").strip()
+    assert body == "Publica versión 1.0"
+    assert "Claude-Session:" not in body
+
+    # CLI flags --autor and --correo override config.toml without touching git's global identity.
+    commit(private, {"src/a.py": "print('segunda')\n"})
+    code = run(
+        private, terms, "--publicar", str(clone), "--mensaje", "Actualiza a.py",
+        "--autor", "Equipo Publico", "--correo", "equipo@org-demo.invalid", gates=(),
+    )
+    assert code == 0
+    meta2 = git(clone, "log", "-1", "--format=%an|%ae|%cn|%ce").strip()
+    assert meta2 == "Equipo Publico|equipo@org-demo.invalid|Equipo Publico|equipo@org-demo.invalid"
+
+
+def test_publicar_refuses_without_author_without_message_or_with_skipped_gates(
+    private, terms, clone, isolated_env, fast_gates, capsys,
+):
+    head = git(clone, "rev-parse", "HEAD")
+
+    # Missing author/email (global gitconfig has user.name/user.email, which must NEVER be used).
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "hola", gates=()) == 1
+    assert "falta autor y correo" in capsys.readouterr().out.casefold()
+    assert git(clone, "rev-parse", "HEAD") == head
+
+    # Only author, missing email.
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "hola", "--autor", "Org", gates=()) == 1
+    assert "falta correo" in capsys.readouterr().out.casefold()
+
+    # Configure author & email for the remaining refusal checks.
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+
+    # Missing --mensaje.
+    assert run(private, terms, "--publicar", str(clone), gates=()) == 1
+    assert "--mensaje" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == head
+
+    # Refuses --sin-pruebas.
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "hola", gates=("--sin-pruebas",)) == 1
+    assert "--sin-pruebas" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == head
+
+    # Refuses --sin-gitleaks.
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "hola", gates=("--sin-gitleaks",)) == 1
+    assert "--sin-gitleaks" in capsys.readouterr().out
+    assert git(clone, "rev-parse", "HEAD") == head
+
+    # Refuses --push without --publicar.
+    assert run(private, terms, "--repo", str(clone), "--push") == 1
+    assert "--push" in capsys.readouterr().out
+
+    # Refuses --repo together with --publicar.
+    assert run(private, terms, "--repo", str(clone), "--publicar", str(clone), "--mensaje", "hola", gates=()) == 1
+    assert "no ambos" in capsys.readouterr().out.casefold()
+
+
+def test_publicar_without_push_does_not_push_and_skips_when_unchanged(
+    private, terms, clone_and_remote, isolated_env, fast_gates, capsys,
+):
+    repo, bare = clone_and_remote
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    branch = git(repo, "symbolic-ref", "--short", "HEAD").strip()
+    initial_local = git(repo, "rev-parse", "HEAD").strip()
+    assert not git(bare, "for-each-ref").strip()
+
+    # Without --push: commit is created locally, bare remote stays untouched, and prints real push -u command.
+    assert run(private, terms, "--publicar", str(repo), "--mensaje", "Primera entrega", gates=()) == 0
+    said = capsys.readouterr().out
+    assert "sin push" in said.casefold()
+    assert f"git -C {exportar.shown(repo)} push -u origin {branch}" in said
+    local_after_first = git(repo, "rev-parse", "HEAD").strip()
+    assert local_after_first != initial_local
+    assert not git(bare, "for-each-ref").strip()
+
+    # Running again with no changes makes no new commit.
+    assert run(private, terms, "--publicar", str(repo), "--mensaje", "Sin cambios", gates=()) == 0
+    assert "sin cambios" in capsys.readouterr().out.casefold()
+    assert git(repo, "rev-parse", "HEAD").strip() == local_after_first
+
+
+def test_publicar_uses_plumbing_ignoring_hooks_and_gpgsign(
+    private, terms, clone, isolated_env, fast_gates, tmp_path,
+):
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    hooks = tmp_path / "ganchos"
+    hooks.mkdir()
+    prepare = hooks / "prepare-commit-msg"
+    prepare.write_text('#!/bin/sh\necho "" >> "$1"\necho "Linea-Gancho: inyectada" >> "$1"\n', encoding="utf-8")
+    prepare.chmod(0o755)
+    commit_msg = hooks / "commit-msg"
+    commit_msg.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    commit_msg.chmod(0o755)
+
+    git(clone, "config", "commit.gpgsign", "true")
+    git(clone, "config", "core.hooksPath", str(hooks))
+
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "Mensaje exacto", gates=()) == 0
+    raw_commit = git(clone, "cat-file", "-p", "HEAD")
+    assert "gpgsig" not in raw_commit
+    assert "Linea-Gancho" not in raw_commit
+    assert git(clone, "log", "-1", "--format=%B").strip() == "Mensaje exacto"
+    assert not git(clone, "status", "--porcelain")
+
+
+def test_publicar_with_push_pushes_to_local_bare_remote(
+    private, terms, clone_and_remote, isolated_env, fast_gates, capsys,
+):
+    repo, bare = clone_and_remote
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    branch = git(repo, "symbolic-ref", "--short", "HEAD").strip()
+    assert not git(bare, "for-each-ref").strip()
+
+    assert run(private, terms, "--publicar", str(repo), "--mensaje", "Entrega con push", "--push", gates=()) == 0
+    said = capsys.readouterr().out
+    assert "push hecho" in said.casefold()
+    local_head = git(repo, "rev-parse", "HEAD").strip()
+    assert git(bare, "rev-parse", f"refs/heads/{branch}").strip() == local_head
+    assert git(repo, "config", "--get", f"branch.{branch}.remote").strip() == "origin"
+
+
+def test_publicar_with_push_refuses_clone_without_remote(
+    private, terms, clone, isolated_env, fast_gates, capsys,
+):
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    head = git(clone, "rev-parse", "HEAD").strip()
+    assert run(private, terms, "--publicar", str(clone), "--mensaje", "Sin remoto", "--push", gates=()) == 1
+    assert "ningún remoto" in capsys.readouterr().out.casefold()
+    assert git(clone, "rev-parse", "HEAD").strip() == head
+
+
+def test_publicar_failed_gate_leaves_clone_and_remote_untouched(
+    private, terms, clone_and_remote, isolated_env, fast_gates, capsys,
+):
+    repo, bare = clone_and_remote
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    before_local = git(repo, "rev-parse", "HEAD").strip()
+
+    commit(private, {"src/a.py": "# " + "RTX " + "4090\n"})
+    assert run(private, terms, "--publicar", str(repo), "--mensaje", "No debe salir", "--push", gates=()) == 1
+    said = capsys.readouterr().out
+    assert "EXPORTACIÓN PARADA" in said
+    assert git(repo, "rev-parse", "HEAD").strip() == before_local
+    assert not git(bare, "for-each-ref").strip()
+    assert not git(repo, "status", "--porcelain")
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected", "secret"),
+    [
+        (["--mensaje", "Corrige bug en ZAFIRO-Inventado"], "términos prohibidos", "zafiro-inventado"),
+        (["--mensaje", "Probado " + "en mi " + "máquina"], "medicion-personal", "máquina"),
+        (["--mensaje", "Ruta C:\\Users\\" + "fulano\\repo"], "ruta-usuario", "fulano"),
+        (["--mensaje", "Limpio", "--autor", "Equipo ZAFIRO-Inventado"], "términos prohibidos", "zafiro-inventado"),
+        (["--mensaje", "Limpio", "--autor", "Autor " + "RTX " + "4090"], "hardware", "RTX"),
+        (["--mensaje", "Limpio", "--correo", "zafiro-inventado@org.invalid"], "términos prohibidos", "zafiro-inventado"),
+        (["--mensaje", "Limpio", "--correo", "build@D:" + "/privado.invalid"], "unidad-local", "privado"),
+    ],
+)
+def test_publicar_rejects_forbidden_terms_and_restos_in_metadata(
+    private, terms, clone, isolated_env, fast_gates, capsys, extra, expected, secret,
+):
+    (isolated_env / "config.toml").write_text(
+        '[publico]\nautor = "Org Publica"\ncorreo = "pub@org.invalid"\n',
+        encoding="utf-8",
+    )
+    head = git(clone, "rev-parse", "HEAD").strip()
+    assert run(private, terms, "--publicar", str(clone), *extra, gates=()) == 1
+    said = "".join(capsys.readouterr())
+    assert "EXPORTACIÓN PARADA" in said
+    assert expected in said
+    assert secret.casefold() not in said.casefold()
+    assert git(clone, "rev-parse", "HEAD").strip() == head
+    assert not git(clone, "status", "--porcelain")
+
+
+# ---- «restos» gate ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("category", "payload", "secret_fragment"),
+    [
+        ("ruta-usuario", "ruta = r'C:\\Users\\" + "fulano\\proyecto\\a.py'\n", "fulano"),
+        ("ruta-usuario", "ruta = r'C:\\\\\\\\Users\\\\\\\\" + "fulano\\\\\\\\proyecto\\\\\\\\a.py'\n", "fulano"),
+        ("ruta-usuario", "ruta = 'C:/Users/" + "fulano/proyecto/a.py'\n", "fulano"),
+        ("ruta-usuario", "ruta = '/home/" + "fulano/proyecto'\n", "fulano"),
+        ("ruta-usuario", "env = 'PATH=/usr/bin:/home/" + "fulano/bin'\n", "fulano"),
+        ("ruta-usuario", "scp = 'host:/home/" + "fulano/proyecto'\n", "fulano"),
+        ("ruta-usuario", "ruta = '/Users/" + "fulano/proyecto'\n", "fulano"),
+        ("ruta-usuario", "env = 'PATH=/usr/bin:/c/Users/" + "fulano/bin'\n", "fulano"),
+        ("unidad-local", "datos = r'D:" + "\\privado\\archivo.txt'\n", "privado"),
+        ("unidad-local", "datos = r'D:" + "\\\\\\\\datos\\\\\\\\archivo.txt'\n", "datos"),
+        ("unidad-local", "datos = 'E:" + "/modelos/pesos.bin'\n", "modelos"),
+        ("hardware", "gpu = '" + "RTX " + "4090'\n", "RTX"),
+        ("hardware", "gpu = '" + "GTX " + "1080'\n", "GTX"),
+        ("hardware", "placa = '" + "Jetson " + "Or" + "in'\n", "Or" + "in"),
+        ("hardware", "placa = '" + "Jetson " + "Nano'\n", "Nano"),
+        ("hardware", "placa = '" + "Jetson " + "AGX'\n", "AGX"),
+        ("hardware", "placa = '" + "Jetson " + "Xav" + "ier'\n", "Xav" + "ier"),
+        ("hardware", "placa = 'en la " + "Or" + "in va rápido'\n", "Or" + "in"),
+        ("hardware", "movil = '" + "Pixel " + "8'\n", "Pixel"),
+        ("hardware", "movil = '" + "Galaxy " + "S24'\n", "Galaxy"),
+        ("hardware", "movil = '" + "iPhone " + "15'\n", "iPhone"),
+        ("hardware", "portatil = '" + "M3 " + "Max'\n", "M3"),
+        ("medicion-personal", "# tardó 2 s " + "en mi " + "máquina\n", "máquina"),
+        ("medicion-personal", "# probado " + "en mi " + "equipo\n", "equipo"),
+        ("medicion-personal", "# corre " + "en mi " + "tarjeta\n", "tarjeta"),
+        ("medicion-personal", "# probado " + "en mi " + "placa\n", "placa"),
+        ("medicion-personal", "# valor " + "medido " + "en mi escritorio\n", "medido"),
+        ("medicion-personal", "# benchmark " + "on my " + "machine\n", "machine"),
+        ("medicion-personal", "# tested " + "on my " + "laptop\n", "laptop"),
+        ("medicion-personal", "# fps " + "on my " + "card\n", "card"),
+    ],
+)
+def test_restos_gate_detects_each_category_without_printing_text(
+    private, terms, tmp_path, capsys, category, payload, secret_fragment,
+):
+    commit(private, {"src/nota.py": "primera = 1\n" + payload})
+    assert run(private, terms, "--destino", str(tmp_path / "copia")) == 1
+    said = "".join(capsys.readouterr())
+    assert f"src/nota.py:2: categoría {category}" in said
+    assert "restos: FALLA" in said
+    assert secret_fragment.casefold() not in said.casefold()
+    assert not (tmp_path / "copia").exists()
+
+
+def test_restos_gate_allows_authoring_and_safe_examples(private, terms, tmp_path, capsys):
+    safe_content = (
+        "STATE = 'AUTHORING'\n"
+        "lower = 'authoring'\n"
+        "win_ok = r'C:\\Users\\usuario\\Documents\\mi-proyecto'\n"
+        "win_json4_ok = '{\"p\": \"C:\\\\\\\\Users\\\\\\\\usuario\\\\\\\\a.txt\"}'\n"
+        "doc_ok = 'C:/Users/tu-usuario/proyectos'\n"
+        "short_ok = r'C:\\Users\\a\\x.txt'\n"
+        "example_ok = r'C:\\Users\\John Smith\\Documents\\nota.txt'\n"
+        "ellipsis_ok = r'C:\\Users\\...\\proyecto\\a.py'\n"
+        "c_drive_ok = r'C:\\repos\\orq'\n"
+        "accent_nl = 'espera tu aprobación:\\n\\nplan'\n"
+        "generic_hw = 'NVIDIA Jetson (L4T R36) y iPhone como PWA'\n"
+        "url_ok = 'https://ejemplo.net/home/panel/vista'\n"
+    )
+    commit(private, {"src/seguro.py": safe_content})
+    assert run(private, terms, "--destino", str(tmp_path / "copia")) == 0
+    said = capsys.readouterr().out
+    assert "restos: pasa (0 coincidencias, 0 excepciones)" in said
+
+
+def test_restos_gate_respects_scoped_exceptions(capsys):
+    files = {
+        "tests/sintetico.py": exportar.Entry(("x = r'C:\\Users\\" + "alice\\docs'\n").encode("utf-8")),
+    }
+    sources = {"tests/sintetico.py": "tests/sintetico.py"}
+    exc = (
+        exportar.RestosException(
+            path="tests/sintetico.py",
+            category="ruta-usuario",
+            pattern=r"^alice$",
+            reason="dato de prueba",
+        ),
+    )
+    ok, hits, excepted = exportar.gate_restos(exportar.Console(), files, sources, exceptions=exc)
+    assert ok is True and hits == 0 and excepted == 1
+
+    # A non-excepted username in the same file still fails.
+    files["tests/sintetico.py"] = exportar.Entry(("x = r'C:\\Users\\" + "fulano\\docs'\n").encode("utf-8"))
+    ok2, hits2, excepted2 = exportar.gate_restos(exportar.Console(), files, sources, exceptions=exc)
+    assert ok2 is False and hits2 == 1 and excepted2 == 0
+    said = capsys.readouterr().out
+    assert "tests/sintetico.py:1: categoría ruta-usuario" in said
+    assert "fulano" not in said.casefold()

@@ -272,10 +272,13 @@ def reviewer_notes(profile: Profile) -> list[str]:
 
 def analyse(profile: Profile) -> tuple[list[Proposal], list[str]]:
     """New proposals (never one already set aside or applied) and what is worth knowing."""
+    from . import presupuesto
     from .retro import cards as read_cards
 
     cards = read_cards(profile.state_dir)
     found = (permission_proposals(profile) + rule_proposals(profile) + budget_proposals(profile, cards)
+             # a default that keeps falling short for one kind and difficulty (core/presupuesto.py)
+             + presupuesto.proposals(profile)
              + lesson_proposals(profile))
     old = {p.id: p for p in known(profile)}
     fresh = [p for p in found if p.id not in old]

@@ -163,6 +163,9 @@ class Scheduler:
         from .resume import QuotaWatch
         #: tells the person when quota stops the work and when it goes on; resumes the Maestro's turn
         self.watch = QuotaWatch(hub, self._first_agent)
+        from .reassign import QuotaReassignWatch
+        #: with autopilot on, tells the Maestro when an unstarted PAUSED_QUOTA ticket has another lab with margin
+        self.reassign_watch = QuotaReassignWatch(hub, lambda: self.watch.maestro())
 
     # -- loop ------------------------------------------------------------
 
@@ -231,6 +234,10 @@ class Scheduler:
             self.watch.tick()
         except Exception as exc:        # a notice must never stop the queue
             self.hub.note(f"Error al vigilar la cuota: {exc}")
+        try:
+            self.reassign_watch.tick()
+        except Exception:
+            pass
         try:
             self._health()
         except Exception:
@@ -368,6 +375,7 @@ class Scheduler:
                     claimed |= needed
                     self._told.pop(ticket.id, None)
                     self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+                    self._sync_active_claims()
                 continue
             if ticket.state != M.QUEUED:
                 continue
@@ -386,6 +394,7 @@ class Scheduler:
                     continue                    # one generation at a time: they share the card and the server
                 self._told.pop(ticket.id, None)
                 self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+                self._sync_active_claims()
                 continue
             req = self._first_agent(ticket)
             if req is None:
@@ -407,6 +416,18 @@ class Scheduler:
                 continue
             self._told.pop(ticket.id, None)
             self.active[ticket.id] = asyncio.create_task(self._guard(ticket.id))
+            self._sync_active_claims()
+
+    def _sync_active_claims(self) -> None:
+        """Expose active tickets to other orq processes (e.g. CLI reassign) before an agent registers."""
+        path = self.hub.state_dir / "claims" / f"sched-{os.getpid()}.json"
+        if not self.active:
+            path.unlink(missing_ok=True)
+            return
+        try:
+            atomic_write_text(path, json.dumps({"pid": os.getpid(), "ids": sorted(self.active)}))
+        except OSError:
+            pass
 
     def _starting(self, wanted: AgentReq) -> int:
         """Tickets already picked up, competing for the same slots, whose agent is not in the fleet yet."""
@@ -514,17 +535,18 @@ class Scheduler:
                 locks.release_all(held, self._lock_holder(ticket_id))
                 self.hub.note(f"{ticket_id}: suelta {', '.join(held)}")
             self.active.pop(ticket_id, None)
+            self._sync_active_claims()
 
     def _check_budget(self, ticket_id: str) -> None:
-        """Before another run: a ticket that spent its budget stops for the person; at 80 % orq says so."""
+        """Before another run: a ticket that spent its budget stops for the person; at 80 % orq says so, to the
+        person and to the Maestro (with how to raise it). The budget goes by its difficulty (core/presupuesto.py)."""
+        from . import presupuesto
+
         ticket = self.hub.mailbox.get(ticket_id)
-        limits = self.hub.profile.limits
-        dollars = ticket.budget_usd or limits.ticket_budget_usd
-        tokens = ticket.budget_tokens or limits.ticket_budget_tokens
+        budget = presupuesto.of(ticket, self.hub.profile.limits)
+        dollars, tokens = budget.usd, budget.tokens
         # a shadow reviewer's runs are orq's measurement, not the ticket's work: they never stop it (method v3)
-        own = [r for r in ticket.runs if r.role != SHADOW_ROLE]
-        spent = sum(r.cost_usd or 0 for r in own)
-        used = sum((r.tokens_in or 0) + (r.tokens_out or 0) for r in own)
+        spent, used = presupuesto.spent(ticket)
         over = []
         if dollars and spent >= dollars:
             over.append(f"{spent:.2f} $ de {dollars:g} $")
@@ -542,6 +564,7 @@ class Scheduler:
         if near:
             self._tell(f"{ticket_id}:presupuesto", f"{ticket_id} lleva más del 80 % de su presupuesto "
                                                      f"({spent:.2f} $" + (f" de {dollars:g} $" if dollars else "") + ")")
+            presupuesto.warn_maestro(self.hub, ticket, budget, spent, used, self.__dict__.setdefault("_budget_told", set()))
 
     def _fail(self, ticket_id: str, note: str) -> None:
         try:
@@ -773,11 +796,15 @@ class Scheduler:
         self.hub.note(f"{ticket_id}: cortado por cuota; " + ("se reanuda solo cuando vuelva a haber margen" if auto_resume(self.hub)
                       else "la reanudación automática está apagada: devuélvelo a la cola cuando haya margen"))
 
-    def _last_session(self, ticket: Ticket, role: str) -> str | None:
+    def _last_session(self, ticket: Ticket, role: str, engine: str | None = None) -> str | None:
         rescued = ((ticket.explored or {}).get("rescued") or {}).get("at") or 0
+        reassigned = (ticket.reassigned or {}).get("at") or 0
+        cutoff = max(rescued, reassigned)
         for record in reversed(ticket.runs):
-            if record.started < rescued:
-                break                       # the explored author's sessions are not the rescuer's
+            if record.started < cutoff:
+                break                       # the explored or previous author's sessions cannot be resumed
+            if engine and record.engine != engine:
+                continue                    # sessions are not portable across engines
             if record.role == role and record.session_id:
                 return record.session_id
         return None
@@ -789,12 +816,21 @@ class Scheduler:
         assert req is not None
         root = self.hub.profile.root
         self._move(ticket.id, M.AUTHORING)
-        cwd, snapshot = root, None
-        if req.engine == "agy" and await gitops.is_repo(root):
+        cwd, snapshot, copied, live = root, None, None, None
+        in_repo = await gitops.is_repo(root)
+        if req.engine != "agy" and in_repo:
+            # Claude reads the project folder itself, without a shell: its brief says which commit that is and
+            # what differs from it, which is what it would otherwise ask git for (T-010)
+            head = await gitops.rev_parse(root, "HEAD")
+            if head:
+                live = (head, await gitops.status_porcelain(root))
+        if req.engine == "agy" and in_repo:
             # Claude Code can be held to read-only tools (also when it runs a local model); agy cannot,
-            # so it works on a copy.
+            # so it works on a copy. Of a fixed commit, which its brief names: otherwise the agent spends a
+            # permission (git ls-files) finding out whether the copy is what git has
             snapshot = self.hub.state_dir / "snapshots" / ticket.id
-            await gitops.export_snapshot(root, "HEAD", snapshot)
+            copied = await gitops.rev_parse(root, "HEAD")
+            await gitops.export_snapshot(root, copied or "HEAD", snapshot)
             cwd = snapshot
         try:
             reading = self._reading(ticket, req, "research")
@@ -805,7 +841,8 @@ class Scheduler:
                 reading.files = [self._bring_in(name, snapshot) for name in reading.files]
             if snapshot is not None:
                 self._write_index(snapshot)
-            outcome = await self._run_agent(ticket.id, req, context.research_brief(ticket, self.hub.profile, reading),
+            outcome = await self._run_agent(ticket.id, req, context.research_brief(ticket, self.hub.profile, reading,
+                                                                                   commit=copied, live=live),
                                             cwd=cwd, mode=MODE_READONLY, reading=reading, add_dirs=outside)
         finally:
             if snapshot is not None:
@@ -821,10 +858,16 @@ class Scheduler:
         self.hub.mailbox.save(ticket)
         asked = context.blocked_by(outcome.text, outcome.denials)
         if asked:
-            # the report is there, but something it was asked for needs a permission: the person decides
-            self._move(ticket.id, M.ESCALATED, f"informe en {path}; pide permiso: {shorten(asked, 200)}")
+            # the report is there, but the agent says it could not deliver without a permission: it escalates,
+            # because the agent said so. When the report has substance, what was blocked may have been secondary:
+            # the person can close it from Te esperan, and with the autopilot on so can the Maestro
+            # (orq ticket aceptar, core/autopilot.may_accept)
+            whole = context.substantial_report(outcome.text)
+            self._move(ticket.id, M.ESCALATED, f"informe en {path}; pide permiso: {shorten(asked, 200)}"
+                       + ("; el informe está entregado: si lo bloqueado era secundario, basta con cerrarlo" if whole else ""))
             return
-        self._move(ticket.id, M.DONE, f"informe en {path}")
+        left = context.unverified(outcome.text)
+        self._move(ticket.id, M.DONE, f"informe en {path}" + (f"; quedó sin verificar: {shorten(left, 200)}" if left else ""))
 
     @staticmethod
     def _write_index(folder: Path) -> None:
@@ -944,7 +987,7 @@ class Scheduler:
                 touched = [ticket.target]
             reading = self._reading(ticket, review, "reviewer", touched)
             brief = context.review_brief(ticket, review, self.hub.profile, stat=stat, has_diff=diff, reading=reading,
-                                         has_evidence=(snapshot / ".orq" / "PRUEBAS.md").is_file())
+                                         has_evidence=(snapshot / ".orq" / "PRUEBAS.md").is_file(), commit=commit)
             outcome = await self._run_agent(ticket_id, review, brief, cwd=snapshot, mode=MODE_READONLY,
                                             schema=VERDICT_SCHEMA, reading=reading, shadow=shadow)
             if not outcome.ok:
@@ -1029,8 +1072,10 @@ class Scheduler:
         if author is None:
             self._fail(ticket.id, "un ticket de implementación necesita autor")
             return
+        from . import reassign
+
         for review in ticket.reviews:
-            problem = lab_rule_violation(author.model, review.model)
+            problem, _ = reassign.check_review_independence(self.hub.profile, ticket, author.model, review.model)
             if problem:
                 self._fail(ticket.id, problem)
                 return
@@ -1099,7 +1144,7 @@ class Scheduler:
             # a context file outside the project (a report in orq's deliveries) is denied unless its folder is
             # part of the session. Not for agy: it would work inside that folder instead.
             extra_dirs += [d for d in context.outside_dirs(ticket, root) if d not in extra_dirs]
-        session = self._last_session(ticket, author.role)
+        session = self._last_session(ticket, author.role, engine=author.engine)
         reading: context.Reading | None = None
         reviewed_head: str | None = None
         if session:
@@ -1116,6 +1161,14 @@ class Scheduler:
                 reading.files = [self._bring_in(name, worktree) for name in reading.files]
                 keep_out_of_git(worktree, Path(".orq"))
             message = context.author_brief(ticket, self.hub.profile, str(worktree), branch, reading, engine=author.engine)
+            if ticket.reassigned:
+                from . import reassign
+                handoff = await reassign.handoff_section(ticket, worktree, base, self.hub.state_dir)
+                if handoff:
+                    message = message + "\n" + handoff
+                pending = take_notes(self.hub.state_dir, ticket.id)
+                if pending:
+                    message = message + "\n" + notes_message(pending)
         while True:
             await self._hold_locks(ticket.id)
             self._move(ticket.id, M.AUTHORING, f"ronda {self.hub.mailbox.get(ticket.id).round}")
@@ -1176,7 +1229,13 @@ class Scheduler:
                 if ticket.reviews:
                     self._lend_locks(ticket.id)     # reviewers read a copy: Unity, the phone... are free meanwhile
                 for review in ticket.reviews:
-                    _, independence = authorship(author.model, review.model, {})
+                    problem, independence = reassign.check_review_independence(
+                        self.hub.profile, self.hub.mailbox.get(ticket.id), author.model, review.model,
+                        head=head, base=base, git_root=worktree,
+                    )
+                    if problem:
+                        self._fail(ticket.id, problem)
+                        return
                     shadow_task = self._start_shadow(ticket.id, review, head, base)
                     try:
                         verdict, checked, _ = await self._one_review(ticket.id, review, head, base, diff=True,

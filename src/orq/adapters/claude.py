@@ -110,6 +110,11 @@ class ClaudeAdapter:
         if tools is not None:
             argv += ["--tools", ",".join(tools)]
         if spec.mode == MODE_READONLY:
+            # A reader keeps Read, Grep and Glob (base.READ_TOOLS), without a shell, on purpose: Claude Code matches
+            # --allowedTools by text prefix, so a shell narrowed to read-only git by rules can be talked past (an
+            # option in quotes, after a tab, built by the shell). What a reader needs from git comes in its brief:
+            # its copy is exactly one commit (core/context.py). agy readers have a shell because orq's own hook
+            # reads each word as the shell would (core/agy_hook.reads_only).
             argv += ["--permission-mode", "dontAsk"]
             if spec.allowed_tools:
                 argv += ["--allowedTools", *spec.allowed_tools]

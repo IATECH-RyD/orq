@@ -246,7 +246,16 @@ contestar permisos, por ejemplo de noche. Se enciende en «Te esperan» → «Pi
 - el Maestro de agy deja de preguntarte y decide la revisión del propio agy;
 - los autores de agy ya trabajaban así (el modo automático de agy) y no cambian; con o sin piloto, no
   pueden escribir archivos fuera de su carpeta de trabajo;
+- el Maestro puede cerrar un ticket de solo lectura (research, audit_only, spec_review) que se paró porque
+  a su agente le faltó un permiso, si el informe ya responde lo que se pidió y lo bloqueado era secundario
+  (`orq ticket aceptar`). Deja el motivo en el historial del ticket («cerrado por el Maestro: …») y te
+  llega como cualquier cambio de estado. Con el piloto apagado ese ticket te espera en «Te esperan» →
+  «Fallos y atascos»: lo cierras con «⋯» → «Aprobar sin integrar», o le pasas el permiso;
 - aprobar, integrar, borrar, hacer push y encender el piloto siguen siendo solo tuyos.
+
+Un informe que se entrega pero deja algo secundario sin comprobar ya no se para: queda HECHO y su ficha
+dice «quedó sin verificar: …» (la sección «## Sin verificar» del informe). Un implement o un spike sin
+revisor lo dice en su línea de tiempo («creado sin revisión»).
 
 Desde el teléfono cambia también a los autores de Claude que ya están trabajando; con `orq piloto` en
 el ordenador, solo a los que arranquen después. Lo que ya estaba preguntado sigue en «Te esperan».

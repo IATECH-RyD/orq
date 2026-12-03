@@ -290,6 +290,64 @@ def blocked_by(text: str, denials: list[dict]) -> str | None:
     return f"{asked}" + (f" (denegado: {seen})" if seen else "")
 
 
+#: a heading «Sin verificar» (``## Sin verificar``, ``**Sin verificar**``), where a report says what it could not check
+_UNVERIFIED = re.compile(r"^\s*(#{1,6}\s*|\*\*\s*)«?sin verificar»?\s*:?\s*(?:\*\*)?\s*:?\s*$", re.IGNORECASE)
+_HEADING = re.compile(r"^\s*(#{1,6})\s+\S")
+#: a report shorter than this, once the permission line is out, does not answer anything by itself
+SUBSTANTIAL_CHARS = 400
+
+
+def unverified(text: str) -> str | None:
+    """What a read-only report left unchecked, from its «## Sin verificar» section, in one line; None when it has
+    no such section or the section says nothing was left («nada», «ninguno»...)."""
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        found = _UNVERIFIED.match(line)
+        if not found:
+            continue
+        marker = found.group(1).strip()
+        level = len(marker) if marker.startswith("#") else 6
+        body: list[str] = []
+        for rest in lines[i + 1:]:
+            heading = _HEADING.match(rest)
+            if heading and len(heading.group(1)) <= level:
+                break
+            item = rest.strip().lstrip("-*•").strip()
+            if item:
+                body.append(item)
+        joined = "; ".join(body).strip()
+        if not joined or _only_nothing(joined):
+            return None
+        return joined
+    return None
+
+
+def _only_nothing(text: str) -> bool:
+    """Whether a «Sin verificar» section says only that nothing was left: «Nada.», «Ninguno», «-». A line that
+    starts the same way and goes on («No hay acceso a la red», «Sin permisos para ejecutar pytest», «Ningún test
+    ejecutado») says what was left, whatever its prefix."""
+    cleaned = text.strip().strip("*_`'\"«»").strip()
+    found = _NOTHING.match(cleaned)
+    return bool(found) and not re.search(r"[A-Za-zÁÉÍÓÚáéíóúñÑ0-9]", cleaned[found.end():])
+
+
+def delivered_report(path: str | None) -> str:
+    """The text of a ticket's report, or "" when it has none or it cannot be read."""
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
+def substantial_report(text: str) -> bool:
+    """Whether a report says something beyond the permission it asks for: an agent that marked a block and still
+    delivered its work, against one that only explains why it stopped."""
+    body = "\n".join(line for line in (text or "").splitlines() if permission_asked(line) is None)
+    return len(body.strip()) >= SUBSTANTIAL_CHARS
+
+
 def no_changes(text: str) -> str | None:
     """Why an author made no change in a correction round, if it said so in its header."""
     return _marked(text, NO_CHANGES_MARK)
@@ -321,8 +379,9 @@ def readonly_tools(engine: str, *, ask: bool = True, unchecked: str = "not_check
         # orq's hook lets an agy reader run what only reads (core/agy_hook.install_reader), the
         # same reach a Claude reviewer has with Grep and Glob
         read = ("read_file, y órdenes que solo leen, de una en una y dentro de tu carpeta: `dir`, `Get-ChildItem`, "
-                "`rg`, `Select-String`, `Get-Content`, `git log`/`show`/`diff`/`grep`. La lista de todos los archivos "
-                f"de tu carpeta está también en `{FILE_INDEX}`")
+                "`rg`, `Select-String`, `Get-Content` (rutas con `/`; un argumento con espacios, comodines o `\\`, "
+                "entero entre comillas simples: `rg -n 'def main' src`). Tu copia no tiene `.git`. La lista de todos "
+                f"los archivos de tu carpeta está también en `{FILE_INDEX}`")
         have = (f"Solo lees: tienes {read}. No escribes archivos ni ejecutas otras órdenes (python, las pruebas, "
                 "instalar): se deniegan.\n")
     else:
@@ -332,7 +391,36 @@ def readonly_tools(engine: str, *, ask: bool = True, unchecked: str = "not_check
     if not ask:
         return ("\n## Tus herramientas\n" + have + "Lo que no puedas comprobar sin ejecutar algo, dilo en `" + unchecked + "`; "
                 "no lo intentes con un rodeo.\n")
-    return _ask_dont_work_around(have)
+    return _ask_dont_work_around(have) + (
+        f"Usa `{PERMISSION_MARK}` solo si sin ese permiso NO puedes entregar lo que se te pidió. Si entregas el trabajo "
+        "y queda una comprobación secundaria sin hacer (algo que confirmaría un detalle, no lo que se pide), no uses la "
+        "marca: ponla en la sección «## Sin verificar» del informe, con lo que habría hecho falta para comprobarla.\n")
+
+
+def copy_line(commit: str | None) -> str:
+    """What an agent working on an exported copy is told about it: which commit it is, so that it does not ask
+    for a permission (``git ls-files``, ``git status``) to find out whether what is on disk is what git has."""
+    if not commit:
+        return ""
+    return (f"Tu copia es exactamente el commit `{commit[:10]}`: lo que hay en disco es lo que tiene ese commit, sin "
+            "archivos fuera de git ni cambios a medias (orq solo añade su carpeta `.orq/` y aparta lo que no debes leer). "
+            "No hace falta git para comprobarlo.\n")
+
+
+def live_line(commit: str | None, changed: list[str] | None) -> str:
+    """What a reader working in the project folder itself (Claude, which runs without a shell) is told about it:
+    the commit it sits on and what differs from it, so that it does not need ``git ls-files`` / ``git status``."""
+    if not commit:
+        return ""
+    changed = changed or []
+    if not changed:
+        rest = "sin cambios a medias ni archivos fuera de git (salvo los que git ignora)"
+    else:
+        shown = ", ".join(f"`{line[3:].strip()}`" for line in changed[:30])
+        more = f" y {len(changed) - 30} más" if len(changed) > 30 else ""
+        rest = f"más {len(changed)} archivo(s) con cambios sin commit o fuera de git: {shown}{more}"
+    return (f"Lees la carpeta del proyecto tal como está: el commit `{commit[:10]}`, {rest}. "
+            "No hace falta git para comprobarlo.\n")
 
 
 def _author_tools(profile: Profile, engine: str) -> str:
@@ -350,23 +438,27 @@ def _author_tools(profile: Profile, engine: str) -> str:
             "salga de él (la red, otras carpetas) puede denegarse.\n")
 
 
-def research_brief(ticket: Ticket, profile: Profile, reading: Reading | None = None) -> str:
+def research_brief(ticket: Ticket, profile: Profile, reading: Reading | None = None, commit: str | None = None,
+                   live: tuple[str, list[str]] | None = None) -> str:
+    """``commit``: the commit of the exported copy it works on, when it works on one (agy). ``live``: the commit
+    and the ``git status --porcelain`` lines of the project folder, when it reads that folder itself (Claude)."""
     return (
         f"# Encargo {ticket.id}: {ticket.title}\n\n"
         f"Proyecto «{profile.name}». Trabajas en solo lectura: no modifiques ningún archivo.\n"
-        f"{_never_read(profile)}"
+        f"{copy_line(commit) or (live_line(*live) if live else '')}{_never_read(profile)}"
         f"\n## Qué se pide\n{ticket.brief.strip() or ticket.title}\n"
         f"{_context(ticket, reading)}{_criteria(ticket)}"
         + readonly_tools(ticket.author.engine if ticket.author else "claude")
         + "\n## Entrega\n"
         "Tu respuesta final es el informe completo, en Markdown y en español. "
         "Respalda cada afirmación con `archivo:línea` o con el comando y su salida. "
-        "Separa lo que comprobaste de lo que supones, y termina con una sección «Sin verificar».\n"
+        "Separa lo que comprobaste de lo que supones, y termina con una sección «## Sin verificar»: lo que no "
+        "pudiste comprobar y por qué, o «nada» si lo comprobaste todo.\n"
     )
 
 
 def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: str, has_diff: bool,
-                 reading: Reading | None = None, has_evidence: bool = False) -> str:
+                 reading: Reading | None = None, has_evidence: bool = False, commit: str | None = None) -> str:
     if review.mode == "spec_review":
         task = (
             "Revisa la especificación indicada antes de que se implemente. Busca: reglas que se contradicen, "
@@ -387,7 +479,7 @@ def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: s
         f"# Revisión independiente {ticket.id}: {ticket.title}\n\n"
         f"Estás en una copia exportada del commit a revisar, de solo lectura. No conoces la justificación del autor "
         f"y no la necesitas: juzga lo que hay.\n"
-        f"{_never_read(profile)}"
+        f"{copy_line(commit)}{_never_read(profile)}"
         f"\n## Tarea\n{task}\n\n{what}"
         f"{('## Indicaciones del encargo' + chr(10) + ticket.brief.strip() + chr(10)) if ticket.brief.strip() else ''}"
         f"{_context(ticket, reading)}{_criteria(ticket)}"

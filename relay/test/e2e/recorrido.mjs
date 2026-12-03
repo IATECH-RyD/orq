@@ -231,6 +231,7 @@ async function main() {
       await until('las cuatro secciones', `return ['permisos','preguntas','listos','fallos'].every((k) => document.querySelector('[data-section="' + k + '"]'));`);
       await until('los botones de los tickets', `return document.querySelectorAll('[data-section="fallos"] article .actions').length >= 3;`);
       const mains = await run(`return [...document.querySelectorAll('[data-section="fallos"] article')].map((a) => a.querySelector('.tk-id').textContent + ':' + (a.querySelector('.actions .btn') || {}).textContent);`);
+      if (!mains.some((m) => /T-011:.*Reasignar a Anthropic/.test(m))) throw new Error('T-011 no ofrece «Reasignar a Anthropic» primero: ' + mains);
       if (!mains.some((m) => /T-016:.*Pasar al Maestro/.test(m))) throw new Error('T-016 no ofrece «Pasar al Maestro» primero: ' + mains);
       if (!mains.some((m) => /T-017:.*Subir presupuesto/.test(m))) throw new Error('T-017 no ofrece «Subir presupuesto» primero: ' + mains);
       await tidy('Te esperan');
@@ -260,11 +261,34 @@ async function main() {
     await step('un presupuesto agotado se sube y el ticket vuelve a la cola', async () => {
       await go('#view=ticket/T-017');
       await until('el titular', `return /presupuesto agotado/.test((document.querySelector('.vb') || {}).textContent || '');`);
+      // where its budget comes from («4 $ × 3 por L») and that the Maestro raised it (src/orq/core/presupuesto.py)
+      await until('de dónde sale el presupuesto', `const s = (document.querySelector('.tk-budget') || {}).textContent || ''; return s.includes('Presupuesto: 15 $, puesto a mano') && s.includes('4 $ × 3 por L');`);
+      await run(`document.querySelector('#tk-tab-actividad').click(); return true;`);
+      await until('la subida del Maestro en la línea de tiempo', `return document.querySelector('#tk-panel-actividad').textContent.includes('el Maestro subió el presupuesto a 15 $');`);
       await click('.tkx-bar button', 'Subir presupuesto');
       await until('la hoja', `return /Subir el presupuesto de T-017/.test(document.body.innerText);`);
       await fill('25');
       await click('dialog[open] button', 'Subir y seguir');
       await until('en cola', `return /En cola/i.test((document.querySelector('.vb') || {}).textContent || '');`);
+    });
+    await step('un ticket en pausa por cuota se reasigna a otro motor desde su ficha', async () => {
+      await go('#view=ticket/T-011');
+      await until('el titular de cuota', `return /Espera cuota de Gemini; Anthropic tiene margen/.test((document.querySelector('.vb') || {}).textContent || '');`);
+      await tidy('ticket cuota');
+      await click('.tkx-bar button', 'Reasignar');
+      await until('el selector de motores', `return /Reasignar T-011/.test(document.body.innerText) && document.querySelectorAll('dialog[open] .picker-i').length >= 3;`);
+      await fill('Gemini sin cuota');
+      await run(`
+        const card = [...document.querySelectorAll('dialog[open] .picker-i')].find((el) => /Claude Sonnet/i.test(el.textContent));
+        if (!card) throw new Error('no está Claude Sonnet en el selector');
+        const btn = [...card.querySelectorAll('.chip-btn')].find((b) => b.textContent.trim() === 'medium');
+        if (!btn) throw new Error('no está el esfuerzo medium');
+        btn.click();
+        return true;`);
+      await until('reasignado y en cola', `return /En cola/i.test((document.querySelector('.vb') || {}).textContent || '') && /claude:sonnet@medium/.test(document.body.innerText);`);
+      await run(`document.querySelector('#tk-tab-actividad').click(); return true;`);
+      await until('el historial de reasignación', `return /reasignado de agy:gemini-3\\.8-flash a claude:sonnet@medium: Gemini sin cuota/.test(document.querySelector('#tk-panel-actividad').textContent);`);
+      await tidy('ticket reasignado');
     });
     await step('integrar un ticket enseña sus pasos hasta terminar', async () => {
       await go('#view=ticket/T-012');

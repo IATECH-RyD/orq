@@ -2,11 +2,14 @@
 
     uv run python tools/publico/exportar.py [--commit HEAD] [--destino DIR] [--prohibidos FILE]
                                             [--sin-pruebas] [--sin-gitleaks] [--repo CLONE]
+                                            [--publicar CLONE --mensaje MSG [--autor NAME] [--correo EMAIL] [--push]]
 
 Export, never mirror: the files come from ``git archive <commit>`` (never from the working directory), only
 what ``tools/publico/publico.allow`` of that same commit lists goes out, whatever is under ``publico/``
-lands at the root, and the gates stop the export when they fail. With ``--repo`` the result is staged in a
-clone of the public repository; the commit and the push are a person's to make.
+lands at the root, and the gates (gitleaks, forbidden terms, generic leftovers, and tests) stop the export
+when they fail. With ``--repo`` the result is staged in a clone of the public repository; with ``--publicar``
+all gates are mandatory, the commit is created with the configured organization identity (never global git
+user.name/user.email) and without session lines, and ``--push`` pushes the current branch to its remote.
 
 Nothing this script prints may carry a forbidden term, so every line goes through ``Console``.
 Standard library and git only.
@@ -25,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -110,6 +114,51 @@ def default_terms_file() -> Path:
     return Path.home() / ".config" / "orq" / "publico-prohibidos.txt"
 
 
+def default_config_file() -> Path:
+    override = os.environ.get("ORQ_HOME")
+    if override:
+        return Path(override) / "config.toml"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "orq" / "config.toml"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "orq" / "config.toml"
+
+
+def load_publish_identity(cli_author: str | None, cli_email: str | None,
+                          config_path: Path | None = None) -> tuple[str, str]:
+    """Commit author and email from CLI flags or ``[publico]`` in orq's config.toml; never git's globals."""
+    author = (cli_author or "").strip()
+    email = (cli_email or "").strip()
+    path = config_path or default_config_file()
+    if not author or not email:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            raw: dict = {}
+        except UnicodeError:
+            raise Stop(f"La configuración de orq no está en UTF-8: {shown(path)}") from None
+        else:
+            try:
+                raw = tomllib.loads(text)
+            except tomllib.TOMLDecodeError:     # never echo config contents: it may hold private tokens
+                raise Stop(f"La configuración de orq no es TOML válido: {shown(path)}") from None
+        section = raw.get("publico")
+        if isinstance(section, dict):
+            if not author and isinstance(section.get("autor"), str):
+                author = section["autor"].strip()
+            if not email and isinstance(section.get("correo"), str):
+                email = section["correo"].strip()
+    if not author or not email:
+        missing = " y ".join(name for name, value in (("autor", author), ("correo", email)) if not value)
+        raise Stop(
+            f"--publicar: falta {missing}. Configura [publico] autor y correo en {shown(path)} "
+            "o pásalos con --autor y --correo (nunca se usa la configuración global de git)."
+        )
+    if any(ch in author or ch in email for ch in ("\n", "\r")):
+        raise Stop("--publicar: el autor y el correo deben ir en una sola línea.")
+    return author, email
+
+
 def load_terms(path: Path) -> Terms:
     try:
         data = path.read_bytes()
@@ -153,9 +202,10 @@ def shown(path: Path) -> str:
 
 # ---- git --------------------------------------------------------------------------------------------
 
-def git(repo: Path, *args: str, data: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
+def git(repo: Path, *args: str, data: bytes | None = None, check: bool = True,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     try:
-        done = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True)
+        done = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True, env=env)
     except OSError as error:
         raise Stop(f"No puedo ejecutar git: {error.strerror}") from None
     if check and done.returncode:
@@ -343,6 +393,159 @@ def gate_terms(say: Console, terms: Terms, files: dict[str, Entry], sources: dic
     return False
 
 
+# ---- generic leftovers gate («restos») --------------------------------------------------------------
+
+# Example usernames allowed in user-home paths (matched case-insensitively).
+ALLOWED_USERNAMES = frozenset({
+    "usuario",
+    "tu-usuario",
+    "ejemplo",
+    "user",
+    "example",
+    "a",
+    "...",
+    "…",
+    "john smith",
+    "jane doe",
+})
+
+_USER_WIN_BS = re.compile(
+    r"(?<!\w)[A-Za-z]:\\+Users\\+"
+    r"([^\s\\/\"`<>*?:|={};,\r\n]+(?: [^\s\\/\"`<>*?:|={};,\r\n]+){0,2})\\",
+    re.IGNORECASE,
+)
+_USER_WIN_FS = re.compile(
+    r"(?<!\w)[A-Za-z]:/Users/"
+    r"([^\s\\/\"`<>*?:|={};,\r\n]+(?: [^\s\\/\"`<>*?:|={};,\r\n]+){0,2})/",
+    re.IGNORECASE,
+)
+_USER_UNIX_HOME = re.compile(
+    r"(?<![A-Za-z0-9_.-])/home/([^\s\\/\"'`<>*?:|={};,\r\n]+)/",
+    re.IGNORECASE,
+)
+_USER_UNIX_USERS = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:/[A-Za-z])?/Users/"
+    r"([^\s\\/\"`<>*?:|={};,\r\n]+(?: [^\s\\/\"`<>*?:|={};,\r\n]+){0,2})/",
+    re.IGNORECASE,
+)
+_OTHER_DRIVE = re.compile(
+    r"(?<!\w)(?<![.:-])[A-BD-Za-bd-z]:(?:\\+|/)(?![nrt](?:[^A-Za-z0-9_]|$))[A-Za-z0-9_.\-~]"
+)
+# Character classes like [O]rin keep this script from matching its own pattern definition.
+_HARDWARE = re.compile(
+    r"\b(?:"
+    r"(?:RTX|GTX)\s*-?\s*\d{3,4}(?:\s*(?:Ti|Super))?"
+    r"|Jetson\s+(?:[O]rin|[N]ano|AGX|[X]avier|TX\d|TK\d)"
+    r"|[O]rin|[X]avier"
+    r"|Pixel\s+\d+(?:\s*(?:a|Pro|XL|Fold))?"
+    r"|Galaxy\s+S\d+(?:\s*(?:Ultra|Plus|FE))?"
+    r"|iPhone\s+\d+(?:\s*(?:Pro|Max|Plus|Mini|e))?"
+    r"|M[1-4]\s+(?:Pro|Max|Ultra)"
+    r")\b",
+    re.IGNORECASE,
+)
+_PERSONAL_MEASURE = re.compile(
+    r"\b(?:"
+    r"en\s+mi\s+(?:m[aá]quina|equipo|tarjeta|placa)"
+    r"|medid[oa]\s+en\s+mi"
+    r"|on\s+my\s+(?:machine|laptop|card)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class RestosException:
+    """A justified false positive for the «restos» gate, scoped by file glob, category, and matched value."""
+    path: str
+    category: str
+    pattern: str
+    reason: str
+
+
+# Keep this list minimal: every entry must name a concrete, verified false positive.
+RESTOS_EXCEPTIONS: tuple[RestosException, ...] = (
+    RestosException(
+        path="tests/test_sanear_fixtures.py",
+        category="ruta-usuario",
+        pattern=r"^(?:alice|bob|carol|dave|usuario smith|o'connor \(dev\))$",
+        reason="Pruebas sintéticas del saneador de fixtures: usan rutas ficticias para verificar su reemplazo.",
+    ),
+)
+
+
+def _is_placeholder_user(name: str) -> bool:
+    folded = _nfc(name).strip().casefold()
+    if folded in ALLOWED_USERNAMES:
+        return True
+    if (folded.startswith("%") and folded.endswith("%") and len(folded) > 2) or folded.startswith("$"):
+        return True
+    return False
+
+
+def _restos_line_matches(line: str) -> list[tuple[str, str]]:
+    """Return ``(category, value)`` pairs found on a single line (values are never printed)."""
+    found: list[tuple[str, str]] = []
+    win_fs_spans: list[tuple[int, int]] = []
+    for rx in (_USER_WIN_BS, _USER_WIN_FS, _USER_UNIX_HOME, _USER_UNIX_USERS):
+        for match in rx.finditer(line):
+            if rx is _USER_WIN_FS:
+                win_fs_spans.append(match.span())
+            elif rx is _USER_UNIX_USERS and any(start <= match.start() < end for start, end in win_fs_spans):
+                continue
+            user = match.group(1).strip()
+            if not _is_placeholder_user(user):
+                found.append(("ruta-usuario", user))
+    for category, rx in (("unidad-local", _OTHER_DRIVE), ("hardware", _HARDWARE),
+                         ("medicion-personal", _PERSONAL_MEASURE)):
+        for match in rx.finditer(line):
+            found.append((category, match.group(0)))
+    return found
+
+
+def check_publish_metadata(terms: Terms, *, message: str, author: str, email: str) -> None:
+    """Stop if the commit message, author, or email carries a forbidden term or generic leftover."""
+    for label, text in (("--mensaje", message), ("autor", author), ("correo", email)):
+        found_terms = terms.found(text)
+        if found_terms:
+            places = ", ".join(terms.where(n) for n in found_terms)
+            raise Stop(f"--publicar: {label} contiene términos prohibidos ({places}).")
+        categories = sorted({cat for line in text.split("\n") for cat, _ in _restos_line_matches(line)})
+        if categories:
+            raise Stop(f"--publicar: {label} no pasa la compuerta de restos (categoría: {', '.join(categories)}).")
+
+
+def gate_restos(say: Console, files: dict[str, Entry], sources: dict[str, str],
+                exceptions: tuple[RestosException, ...] = RESTOS_EXCEPTIONS) -> tuple[bool, int, int]:
+    """Generic leftover check: reports ``file:line`` and category only, never the matched text."""
+    compiled = [(glob_regex(exc.path), exc.category, re.compile(exc.pattern, re.IGNORECASE)) for exc in exceptions]
+    hits: list[str] = []
+    excepted = 0
+    for path, entry in files.items():
+        text = decode(entry.data)
+        if text is None:
+            continue
+        origin = f" (sale de {sources[path]})" if sources[path] != path else ""
+        file_exceptions = [(cat, val_rx) for path_rx, cat, val_rx in compiled if path_rx.fullmatch(path)]
+        for lineno, content in enumerate(text.split("\n"), 1):
+            seen_categories: set[str] = set()
+            for category, value in _restos_line_matches(content):
+                if any(exc_cat == category and val_rx.search(value) for exc_cat, val_rx in file_exceptions):
+                    excepted += 1
+                    continue
+                if category not in seen_categories:
+                    seen_categories.add(category)
+                    hits.append(f"  {path}:{lineno}{origin}: categoría {category}")
+    if not hits:
+        return True, 0, excepted
+    say(f"Restos: {len(hits)} coincidencia(s) en la copia:")
+    for hit in hits[:MAX_LISTED]:
+        say(hit)
+    if len(hits) > MAX_LISTED:
+        say(f"  … y {len(hits) - MAX_LISTED} más")
+    return False, len(hits), excepted
+
+
 def binaries(files: dict[str, Entry]) -> list[str]:
     return [path for path, entry in files.items()
             if PurePosixPath(path).suffix.lower() in IMAGES | OPAQUE or decode(entry.data) is None]
@@ -380,24 +583,61 @@ def gate_tests(say: Console, copy: Path, scratch: Path) -> bool:
 
 # ---- the public clone -------------------------------------------------------------------------------
 
-def check_clone(clone: Path, origin: Path, sha: str) -> None:
+def check_clone(clone: Path, origin: Path, sha: str, *, flag: str = "--repo") -> None:
     """Syncing deletes files, so be sure of what is on the other side before doing anything."""
     if not clone.is_dir():
-        raise Stop(f"--repo: no existe la carpeta {shown(clone)}")
+        raise Stop(f"{flag}: no existe la carpeta {shown(clone)}")
     top = git(clone, "rev-parse", "--show-toplevel", check=False)
     if top.returncode or Path(top.stdout.decode("utf-8", "replace").strip()).resolve() != clone.resolve():
-        raise Stop(f"--repo: {shown(clone)} no es la raíz de un clone de git")
+        raise Stop(f"{flag}: {shown(clone)} no es la raíz de un clone de git")
     for root in git_text(origin, "rev-list", "--max-parents=0", sha).split():
         if git(clone, "cat-file", "-e", f"{root}^{{commit}}", check=False).returncode == 0:
-            raise Stop(f"--repo: {shown(clone)} comparte historial con el repositorio privado. "
+            raise Stop(f"{flag}: {shown(clone)} comparte historial con el repositorio privado. "
                        "El público es un repositorio aparte, sin ese historial.")
     if git(clone, "status", "--porcelain", "--untracked-files=all").stdout.strip():
-        raise Stop(f"--repo: {shown(clone)} tiene cambios sin commit o archivos sin seguimiento. "
+        raise Stop(f"{flag}: {shown(clone)} tiene cambios sin commit o archivos sin seguimiento. "
                    "Haz commit o descártalos antes de sincronizar.")
 
 
-def sync_clone(say: Console, clone: Path, files: dict[str, Entry]) -> None:
-    literal = ("-c", "core.autocrlf=false", "--literal-pathspecs")
+def clone_branch(clone: Path) -> str:
+    done = git(clone, "symbolic-ref", "--short", "HEAD", check=False)
+    branch = done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else ""
+    if not branch:
+        raise Stop(f"--push: {shown(clone)} está en HEAD desacoplado (sin rama actual).")
+    return branch
+
+
+def clone_remote(clone: Path, branch: str) -> str:
+    configured = git(clone, "config", "--get", f"branch.{branch}.remote", check=False)
+    name = configured.stdout.decode("utf-8", "replace").strip() if configured.returncode == 0 else ""
+    if name:
+        return name
+    remotes = [r.strip() for r in git_text(clone, "remote").splitlines() if r.strip()]
+    if "origin" in remotes:
+        return "origin"
+    if len(remotes) == 1:
+        return remotes[0]
+    if not remotes:
+        raise Stop(f"--push: {shown(clone)} no tiene ningún remoto configurado.")
+    raise Stop(
+        f"--push: {shown(clone)} tiene varios remotos ({', '.join(remotes)}) y la rama «{branch}» no apunta a ninguno."
+    )
+
+
+NO_HOOKS_OR_SIGN = ("-c", "commit.gpgsign=false", "-c", "core.hooksPath=")
+
+
+def commit_env(author: str, email: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "EMAIL"}
+    env["GIT_AUTHOR_NAME"] = author
+    env["GIT_AUTHOR_EMAIL"] = email
+    env["GIT_COMMITTER_NAME"] = author
+    env["GIT_COMMITTER_EMAIL"] = email
+    return env
+
+
+def stage_clone(clone: Path, files: dict[str, Entry], *, flag: str = "--repo") -> str:
+    literal = (*NO_HOOKS_OR_SIGN, "-c", "core.autocrlf=false", "--literal-pathspecs")
     from_stdin = ("--pathspec-from-file=-", "--pathspec-file-nul")
 
     def nul(paths: list[str]) -> bytes:
@@ -410,18 +650,79 @@ def sync_clone(say: Console, clone: Path, files: dict[str, Entry]) -> None:
     for path, entry in files.items():
         target = clone / path
         if not target.parent.resolve().is_relative_to(root):
-            raise Stop(f"--repo: {path} saldría del clone a través de un enlace")
+            raise Stop(f"{flag}: {path} saldría del clone a través de un enlace")
         if target.is_symlink():
             target.unlink()
         write_copy(clone, {path: entry})
     git(clone, *literal, "add", "-f", *from_stdin, data=nul(list(files)))     # -f: its .gitignore does not vote
     for path in (p for p, e in files.items() if e.executable):
         git(clone, *literal, "update-index", "--chmod=+x", "--", path)
+    return git(clone, "status", "--short").stdout.decode("utf-8", "replace").rstrip()
+
+
+def sync_clone(say: Console, clone: Path, files: dict[str, Entry]) -> None:
+    status = stage_clone(clone, files, flag="--repo")
     say()
     say(f"git -C {shown(clone)} status --short")
-    status = git(clone, "status", "--short").stdout.decode("utf-8", "replace").rstrip()
     say(status or "(sin cambios)")
     say("Cambios preparados, sin commit ni push: revísalos y haz tú ambos.")
+
+
+def _hint_push_target(clone: Path) -> tuple[str, str]:
+    try:
+        hint_branch = clone_branch(clone)
+    except Stop:
+        return "<remoto>", "<rama>"
+    try:
+        hint_remote = clone_remote(clone, hint_branch)
+    except Stop:
+        hint_remote = "<remoto>"
+    return hint_remote, hint_branch
+
+
+def publish_clone(say: Console, clone: Path, files: dict[str, Entry], *, author: str, email: str, message: str,
+                  push: bool, branch: str | None = None, remote: str | None = None) -> None:
+    status = stage_clone(clone, files, flag="--publicar")
+    say()
+    if not status:
+        say("Sin cambios en el clon público: no se crea commit" + (" ni se hace push." if push else "."))
+        return
+    env = commit_env(author, email)
+    tree = git_text(clone, *NO_HOOKS_OR_SIGN, "write-tree")
+    parent_done = git(clone, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False)
+    parent = parent_done.stdout.decode("utf-8", "replace").strip() if parent_done.returncode == 0 else ""
+    with tempfile.TemporaryDirectory(prefix="orq-msg-") as tmpdir:
+        msg_file = Path(tmpdir) / "mensaje.txt"
+        msg_file.write_bytes((message.rstrip("\n") + "\n").encode("utf-8"))
+        commit_args = [*NO_HOOKS_OR_SIGN, "commit-tree", tree]
+        if parent:
+            commit_args += ["-p", parent]
+        commit_args += ["-F", str(msg_file)]
+        commit_sha = git(clone, *commit_args, env=env).stdout.decode("utf-8", "replace").strip()
+    ref_done = git(clone, "symbolic-ref", "-q", "HEAD", check=False)
+    target_ref = ref_done.stdout.decode("utf-8", "replace").strip() if ref_done.returncode == 0 else "HEAD"
+    update_args = [*NO_HOOKS_OR_SIGN, "update-ref", "-m", "publicar", target_ref, commit_sha]
+    if parent:
+        update_args.append(parent)
+    git(clone, *update_args, env=env)
+
+    head_short = git_text(clone, "rev-parse", "--short", "HEAD")
+    if parent:
+        stat = git(clone, "diff", "--stat", parent, "HEAD").stdout.decode("utf-8", "replace").rstrip()
+    else:
+        stat = git(clone, "show", "--stat", "--format=", "HEAD").stdout.decode("utf-8", "replace").strip()
+    say(f"Commit {head_short} creado en {shown(clone)}:")
+    say(stat)
+    if push:
+        target_branch = branch or clone_branch(clone)
+        target_remote = remote or clone_remote(clone, target_branch)
+        git(clone, *NO_HOOKS_OR_SIGN, "push", "-u", target_remote, target_branch)
+        say(f"Push hecho: rama «{target_branch}» subida a «{target_remote}».")
+    else:
+        shown_clone = shown(clone)
+        hint_remote, hint_branch = _hint_push_target(clone)
+        say("Commit creado, sin push. Para subirlo:")
+        say(f"  git -C {shown_clone} push -u {hint_remote} {hint_branch}")
 
 
 # ---- the export -------------------------------------------------------------------------------------
@@ -434,6 +735,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--sin-pruebas", action="store_true", help="no correr las pruebas dentro de la copia")
     p.add_argument("--sin-gitleaks", action="store_true", help="no pasar gitleaks")
     p.add_argument("--repo", type=Path, help="clone del repositorio público donde dejar los cambios preparados")
+    p.add_argument("--publicar", type=Path,
+                   help="clone del repositorio público donde dejar los cambios y hacer commit (con todas las compuertas)")
+    p.add_argument("--mensaje", help="mensaje del commit para --publicar (obligatorio, sin líneas de sesión)")
+    p.add_argument("--autor", help="autor del commit para --publicar (si no, [publico] autor en config.toml)")
+    p.add_argument("--correo", help="correo del commit para --publicar (si no, [publico] correo en config.toml)")
+    p.add_argument("--push", action="store_true", help="junto a --publicar, hace push de la rama actual a su remoto")
     p.add_argument("--origen", type=Path, default=Path(__file__).resolve().parents[2],
                    help="repositorio del que se exporta (por defecto, el de este guion)")
     return p
@@ -441,6 +748,24 @@ def parser() -> argparse.ArgumentParser:
 
 def export(say: Console, args: argparse.Namespace) -> bool:
     say.terms = terms = load_terms(args.prohibidos or default_terms_file())
+    if args.repo and args.publicar:
+        raise Stop("Usa --repo o --publicar, no ambos a la vez.")
+    if args.push and not args.publicar:
+        raise Stop("--push solo puede usarse junto a --publicar.")
+    if not args.publicar and any((args.mensaje, args.autor, args.correo)):
+        raise Stop("--mensaje, --autor y --correo solo pueden usarse junto a --publicar.")
+    author = email = message = ""
+    if args.publicar:
+        if args.sin_pruebas:
+            raise Stop("--publicar no admite --sin-pruebas: publicar exige todas las compuertas.")
+        if args.sin_gitleaks:
+            raise Stop("--publicar no admite --sin-gitleaks: publicar exige todas las compuertas.")
+        message = (args.mensaje or "").strip()
+        if not message:
+            raise Stop("--publicar exige --mensaje con el texto del commit.")
+        author, email = load_publish_identity(args.autor, args.correo)
+        check_publish_metadata(terms, message=message, author=author, email=email)
+
     gitleaks = None if args.sin_gitleaks else find_gitleaks()
     if not args.sin_gitleaks and not gitleaks:
         raise Stop("gitleaks no está instalado (en Windows: winget install gitleaks). "
@@ -450,8 +775,14 @@ def export(say: Console, args: argparse.Namespace) -> bool:
     destination = args.destino.absolute() if args.destino else None
     if destination and destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise Stop(f"--destino tiene que ser una carpeta nueva o vacía: {shown(destination)}")
-    if args.repo:
-        check_clone(args.repo, origin, sha)
+    target_clone = args.publicar or args.repo
+    clone_flag = "--publicar" if args.publicar else "--repo"
+    push_branch = push_remote = None
+    if target_clone:
+        check_clone(target_clone, origin, sha, flag=clone_flag)
+        if args.push:
+            push_branch = clone_branch(target_clone)
+            push_remote = clone_remote(target_clone, push_branch)
 
     tree = snapshot(origin, sha)
     if ALLOW_FILE not in tree:
@@ -463,8 +794,8 @@ def export(say: Console, args: argparse.Namespace) -> bool:
     files = {target: tree[source] for target, source in sources.items()}
     if not files:
         raise Stop("La lista blanca no deja salir ningún archivo")
-    if args.repo and "README.md" not in files:
-        raise Stop(f"--repo: el commit no tiene {PUBLIC_DIR}README.md y el clone público se quedaría sin README")
+    if target_clone and "README.md" not in files:
+        raise Stop(f"{clone_flag}: el commit no tiene {PUBLIC_DIR}README.md y el clone público se quedaría sin README")
 
     work = Path(tempfile.mkdtemp(prefix="orq-publico-"))
     copy, scratch, report = work / "copia", work / "pruebas", work / "gitleaks.json"
@@ -479,6 +810,13 @@ def export(say: Console, args: argparse.Namespace) -> bool:
         results["gitleaks"] = "SALTADA (--sin-gitleaks)"
     ok = gate_terms(say, terms, files, sources)
     results["términos prohibidos"] = f"pasa ({len(terms)} términos)" if ok else "FALLA"
+    passed = passed and ok
+    ok, restos_hits, restos_excepted = gate_restos(say, files, sources)
+    exc_label = "excepción" if restos_excepted == 1 else "excepciones"
+    results["restos"] = (
+        f"pasa (0 coincidencias, {restos_excepted} {exc_label})"
+        if ok else f"FALLA ({restos_hits} coincidencia(s), {restos_excepted} {exc_label})"
+    )
     passed = passed and ok
 
     opaque = binaries(files)
@@ -528,7 +866,10 @@ def export(say: Console, args: argparse.Namespace) -> bool:
         say(f"EXPORTACIÓN PARADA. La copia rechazada queda en {shown(copy)} para revisarla: NO la publiques.")
         return False
     say(f"copia: {shown(copy)}")
-    if args.repo:
+    if args.publicar:
+        publish_clone(say, args.publicar, files, author=author, email=email, message=message,
+                      push=args.push, branch=push_branch, remote=push_remote)
+    elif args.repo:
         sync_clone(say, args.repo, files)
     return True
 

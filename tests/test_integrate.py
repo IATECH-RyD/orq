@@ -604,3 +604,26 @@ async def test_integrations_go_in_the_order_they_were_asked_for_and_each_knows_i
     assert list(scheduler.active) == ["T-003"]
     await asyncio.wait_for(scheduler.active["T-003"], 60)
     await hub.stop_all()
+
+
+async def test_approving_an_escalated_ticket_with_a_branch_points_to_integrate_instead_of_closing_it(repo, capsys):
+    """`orq ticket approve` on an escalated implement ticket used to close it with its branch left out (T-015).
+    A ticket that escalates after its review rounds never had a delivered commit: what counts is its branch (T-020)."""
+    hub, _ = _approved(repo)
+    hub.mailbox.create(Ticket(id="T-001", kind="implement", title="añadir archivo", author=AgentReq(model="opus", role="autor")))
+    git(repo, "checkout", "-q", "-b", "orq/t-001")
+    (repo / "nuevo.txt").write_text("hola\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "nuevo")
+    git(repo, "checkout", "-q", "-")
+    hub.mailbox.transition("T-001", M.AUTHORING, "empieza")
+    hub.mailbox.transition("T-001", M.ESCALATED, "tras 2 rondas de corrección sigue fallando")
+    assert hub.mailbox.get("T-001").delivered_commit is None
+    assert cli.main(["ticket", "approve", "T-001", "-C", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "orq ticket integrate T-001" in err and "orq ticket close T-001" in err
+    assert hub.mailbox.get("T-001").state == M.ESCALATED
+    # with nothing left out (no branch, or its work already in the target), approving closes it as before
+    git(repo, "branch", "-q", "-D", "orq/t-001")
+    assert cli.main(["ticket", "approve", "T-001", "-C", str(repo)]) == 0
+    assert hub.mailbox.get("T-001").state == M.DONE

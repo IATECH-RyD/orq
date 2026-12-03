@@ -4,6 +4,44 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.11.0 (2026-12-03)
+- **Presupuesto por dificultad.** Un ticket puede gastar el presupuesto del perfil por un factor según su
+  dificultad (declarada o la previa de orq): S × 1, M × 2, L × 3 (`[limits] budget_factor`). **Tú puedes subirlo**
+  con `orq ticket budget T-NNN --usd N --motivo "…"`, solo hacia arriba y hasta un techo (`maestro_budget_max`,
+  3 × el de por defecto); el motivo queda en su historial. Más que eso, pídeselo a la persona. Al 80 % orq te avisa
+  con la orden exacta. `orq rsi` propone subir el presupuesto base cuando ve que un tipo de ticket lo agota a menudo.
+- **Reasignar.** `orq ticket reasignar T-NNN --agent <motor:modelo[@esfuerzo]>` y/o `--review …` cambia quién
+  trabaja o quién revisa un ticket que no terminó, conservando su rama, y respeta la regla de laboratorios
+  (también con quien ya escribió commits en ella). Con el piloto encendido, si un ticket lleva días parado por
+  cuota, orq te propone a qué motor pasarlo.
+- **`orq ticket aceptar T-NNN --motivo "…"`** (con el piloto encendido): cierras tú un ticket de solo lectura
+  cuyo informe ya responde lo pedido, aunque haya escalado por un permiso secundario. Los informes tienen ahora
+  una sección «Sin verificar» para lo secundario que no se pudo comprobar, que ya no escala por sí sola.
+- **Un `implement` sin `--review` lleva revisor de otro laboratorio por defecto.**
+- **Lectores.** Un revisor o investigador de Claude no tiene shell: su encargo dice en qué commit lee y qué
+  archivos difieren de él, así que no necesita git. Uno de agy tiene shell solo para leer, con una gramática
+  estricta: cada argumento sin comillas (rutas con `/`) o entero entre comillas simples, sin variables, barras
+  invertidas ni comodines salvo para listar; su copia no tiene `.git`.
+- **`orq ticket approve`** ya no cierra un ticket escalado cuya rama no se integró: para aceptarlo tal cual,
+  `orq ticket integrate`; para cerrarlo sin integrar, `orq ticket close`.
+- **Copia pública:** `tools/publico/exportar.py --publicar <clon> --mensaje "…" [--push]` exporta, comprueba y
+  publica en un paso.
+
+## 0.10.0 (2026-12-03)
+- **Límites de la sesión, elegidos por la persona desde la app** (Sesiones › «Esta sesión»): cuántos agentes
+  trabaja orq a la vez por laboratorio y hasta qué parte de la cuota de cada motor instalado (Claude, Gemini…)
+  puede gastar antes de pausar tickets, hasta el 100 %. Valen solo para esta sesión y orq los obedece al momento.
+  No los cambies tú: si la cuota o el paralelismo frenan el trabajo,
+  díselo a la persona y que decida.
+- **Copia pública.** `tools/publico/exportar.py` exporta el código desde un commit con lista blanca, gitleaks,
+  términos prohibidos (lista fuera del repositorio) y pruebas; `tools/publico/sanear_fixtures.py` deja las
+  capturas de sesiones sin datos de nadie. Un ticket que toque fixtures, capturas o textos que salen en la copia
+  debe mantenerlos genéricos: sin rutas, nombres, hardware ni cifras de una cuenta.
+- **ComfyUI** se busca por defecto en `~/ComfyUI`; si está en otra carpeta, `[comfy] path` en
+  `config.toml`. `docs/generadores.md` cuenta cómo usar otro generador de imágenes en su lugar.
+- **App:** la vista espacial ya no une la Nova con cada ticket en marcha con una línea; queda el efecto de lo que
+  cae.
+
 ## 0.9.0 (2026-12-02)
 - **Revisor sombra.** En la mitad de los tickets con revisión de código, elegidos por un hash, un revisor más
   barato (el escalón siguiente del que pediste: Neon alto → Neon medio, Opus alto → Opus medio...) revisa la

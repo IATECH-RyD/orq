@@ -54,6 +54,18 @@ def _profile(args: argparse.Namespace) -> Profile:
     return load_profile(Path(chosen) if chosen else None)
 
 
+def _unintegrated(profile: Profile, ticket: M.Ticket) -> bool:
+    """Whether a ticket's branch exists and holds work its target branch does not have yet. A ticket that
+    escalated before a reviewer approved it has no delivered commit, but its branch does (T-020)."""
+    from .core import integrate, worktrees
+
+    branch = integrate.branch_of(ticket)
+    if worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")[0] != 0:
+        return False
+    target = profile.integrate.branch or worktrees.current_branch(profile.root) or "HEAD"
+    return not worktrees.is_merged(profile.root, branch, target)
+
+
 def _caller(args: argparse.Namespace) -> str:
     """Who runs this command: ``humano``, ``maestro`` or ``agente:<rol>`` (core.caller)."""
     from .core import caller
@@ -81,7 +93,12 @@ def _person_only(args: argparse.Namespace) -> str | None:
         return None                 # only reading it
     if name not in caller.PERSON_ONLY:
         return None
-    return caller.refusal(name, _caller(args))
+    from .adapters.base import MAESTRO_ONLY
+
+    who = _caller(args)
+    if name in MAESTRO_ONLY and who == caller.MAESTRO:
+        return None                 # the Maestro's, with its own conditions (core/autopilot.may_accept)
+    return caller.refusal(name, who)
 
 
 def _agent_for_role(role) -> str:
@@ -92,6 +109,55 @@ def _agent_for_role(role) -> str:
     if ":" not in model:
         model = f"claude:{model}"
     return model + (f"@{role.effort}" if role.effort and "@" not in model else "")
+
+
+#: kinds that write code and get a reviewer of another laboratory unless they are created with --sin-revision
+REVIEWED_KINDS = ("implement", "spike")
+#: what a ticket created without a reviewer says in its first history line (``orq ticket show`` and the app read it)
+NO_REVIEW_NOTE = "creado sin revisión (--sin-revision)"
+
+
+def _no_review_why(ticket: Ticket) -> str:
+    """Why a ticket that writes code has no reviewer, from its first history line; "" when it does not say."""
+    first = ticket.history[0].note if ticket.history else ""
+    if first == NO_REVIEW_NOTE:
+        return "pedido con --sin-revision"
+    return first.split(":", 1)[1].strip() if first.startswith("creado sin revisión:") else ""
+
+
+def _engine_installed(engine: str) -> bool:
+    from .adapters import get_adapter
+
+    try:
+        return bool(get_adapter(engine).executable())
+    except Exception:
+        return False
+
+
+#: engines with a quota that no default ladder lists, tried after the ladders (Codex: OpenAI, the account's model)
+FALLBACK_REVIEWERS = ("codex:codex@high",)
+
+
+def _default_reviewer(profile: Profile, author_model: str) -> str | None:
+    """The reviewer a ticket that writes code gets when nobody named one: walking each ladder
+    (``[evaluacion] escalones``) from the dearest rung down, the first whose laboratory is not the author's (the
+    same rule ``--review`` is checked with, core/review.lab_rule_violation), whose engine this computer has and
+    whose model its catalogue knows; then the engines no ladder lists (FALLBACK_REVIEWERS). None when there is none."""
+    from .core.review import lab_rule_violation
+
+    for ladder in [*profile.evaluacion.escalones, list(FALLBACK_REVIEWERS)]:
+        for label in ladder:
+            try:
+                spec = MaestroSpec.parse(label)
+            except ValueError:
+                continue                    # a wrong entry in the profile: orq perfil says so elsewhere
+            if spec is None or lab_rule_violation(author_model, spec.model):
+                continue
+            from .core.catalog import model_problem
+
+            if _engine_installed(spec.engine) and model_problem(spec.engine, spec.model) is None:
+                return label
+    return None
 
 
 def _agent(text: str, role: str) -> AgentReq:
@@ -1272,6 +1338,9 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(f"  autor:   {badge(t.author.lab)} {t.author.label()} ({t.author.role})")
             for r in t.reviews:
                 print(f"  revisor: {badge(r.lab)} {r.label()} ({r.mode})")
+            if not t.reviews and t.kind in REVIEWED_KINDS:
+                why = _no_review_why(t)
+                print("  revisor: sin revisión" + (f" ({why})" if why else ""))
             if t.explored:
                 from .core.exploracion import why_line
                 print(f"  {why_line(t.explored)}")
@@ -1289,6 +1358,12 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(f"  carpeta de trabajo: {t.worktree}   rama: {t.scope.branch}")
             if t.delivery:
                 print(f"  entrega: {t.delivery}")
+                if t.kind in M.READ_ONLY_KINDS:
+                    from .core.context import delivered_report, unverified
+
+                    left = unverified(delivered_report(t.delivery))
+                    if left:
+                        print(f"  quedó sin verificar: {left if len(left) <= 400 else left[:399] + '…'}")
             if t.merged_commit:
                 print(f"  integrado como: {t.merged_commit[:12]}")
             elif t.merge_requested:
@@ -1316,6 +1391,9 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     where = f"{item.get('file')}:{item.get('line')}" if item.get("line") else item.get("file") or ""
                     print(f"    {item.get('n'):>2}. [{item.get('severity')}] {where} {item.get('problem')}"
                           + (f"\n        resuelto por {done.get('by')}: {done.get('why')}" if done else ""))
+            from .core import presupuesto
+
+            print(f"  presupuesto: {presupuesto.of(t, profile.limits).line()}")
             if t.runs:
                 print("  ejecuciones (tokens leídos/escritos; encargo = lo que orq le dio a leer; la sesión sirve para retomarla a mano):")
                 for r in t.runs:
@@ -1375,6 +1453,22 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             box.save(t)
             print(f"{t.id}: lo hace {explored['from']}, como pediste. Queda contado como sacado de la exploración.")
             return 0
+        if args.action == "reasignar":
+            from .core import caller as callers, reassign as R
+
+            who = _caller(args)
+            if who not in (callers.PERSON, callers.MAESTRO):
+                print("Error: un agente de un ticket no reasigna tickets: lo hacen el Maestro o la persona.", file=sys.stderr)
+                return 2
+            try:
+                done = R.reassign(profile, box, args.id, args.agent, reviews=args.review, motivo=args.motivo or "", by=who)
+            except R.ReassignError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if done.warning:
+                print(done.warning, file=sys.stderr)
+            print(done.summary)
+            return 0
         if args.action == "note":
             from .core.scheduler import leave_note
             pieces = list(args.text or [])
@@ -1421,24 +1515,14 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             print(f"{args.id} en cola")
             return 0
         if args.action == "budget":
-            ticket = box.get(args.id)
+            # by difficulty; the Maestro raises it within its ceiling, with --motivo (core/presupuesto.py)
+            from .core import presupuesto
+
             if args.usd is None and args.tokens is None:
-                limits = profile.limits
-                spent = sum(r.cost_usd or 0 for r in ticket.runs)
-                used = sum((r.tokens_in or 0) + (r.tokens_out or 0) for r in ticket.runs)
-                print(f"{ticket.id}: lleva {spent:.2f} $ y {used:,} tokens. Presupuesto: "
-                      f"{ticket.budget_usd or limits.ticket_budget_usd or 'sin límite'} $ y "
-                      f"{ticket.budget_tokens or limits.ticket_budget_tokens or 'sin límite'} tokens".replace(",", "."))
+                print(presupuesto.show(box.get(args.id), profile.limits, _caller(args)))
                 return 0
-            if args.usd is not None:
-                ticket.budget_usd = args.usd
-            if args.tokens is not None:
-                ticket.budget_tokens = args.tokens
-            ticket.history.append(M.HistoryItem(state=ticket.state, by=_caller(args),
-                                                note=f"presupuesto: {ticket.budget_usd:g} $, {ticket.budget_tokens} tokens"))
-            box.save(ticket)
-            print(f"{ticket.id}: presupuesto {ticket.budget_usd:g} $ y {ticket.budget_tokens} tokens (0: el del perfil)."
-                  + (" Para que siga: orq ticket requeue " + ticket.id if ticket.state == M.ESCALATED else ""))
+            print(presupuesto.change(box, profile, args.id, usd=args.usd, tokens=args.tokens, by=_caller(args),
+                                     reason=args.motivo or ""))
             return 0
         if args.action == "resolve":
             from .core import caller as callers, review
@@ -1461,8 +1545,36 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                      else "Ya no queda ninguno que bloquee la integración."))
             return 0
         if args.action == "approve":
-            box.transition(args.id, M.DONE, args.note or "aprobado", by=_caller(args))
+            ticket = box.get(args.id.upper())
+            if ticket.state == M.ESCALATED and ticket.kind in ("implement", "spike") and _unintegrated(profile, ticket):
+                # approving would close it with its branch left out: what the person means is integrating it as it is
+                print(f"Error: {ticket.id} tiene una rama sin integrar; aprobarlo lo cerraría sin ella. Para aceptarlo "
+                      f"como está: `orq ticket integrate {ticket.id}`; para cerrarlo sin integrar: "
+                      f"`orq ticket close {ticket.id}`.", file=sys.stderr)
+                return 2
+            box.transition(ticket.id, M.DONE, args.note or "aprobado", by=_caller(args))
             print(f"{args.id} cerrado")
+            return 0
+        if args.action == "aceptar":
+            from .core import autopilot, notify
+            from .core.events import shorten
+
+            who = _caller(args)
+            ticket = box.get(args.id.upper())
+            motivo = " ".join((args.motivo or "").split())
+            if not motivo:
+                raise SystemExit("di con --motivo por qué basta el informe")
+            refused = autopilot.may_accept(profile, ticket, who)
+            if refused:
+                print(f"Error: {refused}", file=sys.stderr)
+                return 2
+            whom = "el Maestro" if who == "maestro" else "la persona"
+            ticket = box.transition(ticket.id, M.DONE, f"cerrado por {whom}: {shorten(motivo, 400)}", by=who)
+            if who == "maestro":
+                # the phone hears of it as of any change of state (rc/bridge.py); [notify] too, in the Maestro's words
+                notify.send(profile, "done", f"Cerrado por el Maestro: {shorten(ticket.title, 60)}",
+                            f"{shorten(motivo, 200)} · {ticket.id}", ticket=ticket.id, wait=True)
+            print(f"{ticket.id} cerrado como hecho. Motivo en su historial; su informe sigue en {ticket.delivery}.")
             return 0
         if args.action == "integrate":
             from .core import integrate
@@ -1619,6 +1731,25 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     if problem:
                         raise SystemExit("Ticket rechazado: " + problem)
                     ticket.reviews.append(ReviewReq(**review.model_dump()))
+            no_review = default_review = ""
+            if args.sin_revision and (args.review or kind not in REVIEWED_KINDS):
+                raise SystemExit("--sin-revision es para un implement o un spike sin --review"
+                                 if args.review else f"--sin-revision no aplica a un ticket {kind}")
+            if kind in REVIEWED_KINDS and ticket.author is not None and not ticket.reviews:
+                # code nobody from another laboratory reads goes in unseen (T-012, T-013): a reviewer by default
+                if args.sin_revision:
+                    no_review = NO_REVIEW_NOTE
+                else:
+                    chosen = _default_reviewer(profile, ticket.author.model)
+                    if chosen:
+                        ticket.reviews.append(ReviewReq(**_agent(chosen, "auditor").model_dump()))
+                        default_review = chosen
+                    else:
+                        no_review = "creado sin revisión: no hay ningún motor de otro laboratorio instalado"
+                        print(f"Aviso: no hay ningún motor de otro laboratorio instalado que revise lo que escriba "
+                              f"{ticket.author.label()}: el ticket se crea sin revisión.", file=sys.stderr)
+                if no_review:
+                    ticket.history.append(M.HistoryItem(state=ticket.state, by=args.by, note=no_review))
             if role_def is not None:
                 # the role names who does the work: the author, or the single reviewer of an audit
                 target = ticket.author or (ticket.reviews[0] if ticket.reviews else None)
@@ -1662,6 +1793,11 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(why_line(ticket.explored)[0].upper() + why_line(ticket.explored)[1:] + ".")
                 if ticket.explored.get("to"):
                     print(f"Si este ticket no debe explorarse: orq ticket no-explorar {ticket.id} (o --no-explorar al crearlo)")
+            if default_review:
+                print(f"Revisor por defecto: {default_review}, de otro laboratorio. Si este ticket no necesita "
+                      f"revisión, créalo con --sin-revision.")
+            elif no_review == NO_REVIEW_NOTE:
+                print("Sin revisión, como pediste: lo que escriba no lo lee nadie de otro laboratorio.")
             if ticket.shadow:
                 print(f"Revisor sombra: {ticket.shadow['reviewer']} revisa también, a ciegas y sin bloquear nada; solo "
                       f"sirve para medir revisores más baratos (orq ranking).")
@@ -2707,7 +2843,11 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--no-rebake", action="store_true",
                     help="asset (prop): deja la malla y las UV tal como salen del generador (sin rehornear en Blender)")
     tn.add_argument("--retries", type=int, help="asset: cuántas veces regenerar con otra semilla si el revisor lo rechaza (1)")
-    tn.add_argument("--review", action="append", help="revisor de otro laboratorio (implement); repetible")
+    tn.add_argument("--review", action="append",
+                    help="revisor de otro laboratorio; repetible. Un implement o spike sin --review lleva uno por "
+                         "defecto: el primer escalón de otro laboratorio instalado ([evaluacion] escalones)")
+    tn.add_argument("--sin-revision", action="store_true",
+                    help="implement o spike sin revisor (queda escrito en el ticket y se ve como «sin revisión»)")
     tn.add_argument("--difficulty", choices=["S", "M", "L"], type=str.upper,
                     help="lo difícil que crees que es, antes de que nadie trabaje: S, M o L. orq lo guarda aparte de lo "
                          "que mide y compara las dos cosas (orq ranking)")
@@ -2764,8 +2904,9 @@ def build_parser() -> argparse.ArgumentParser:
     tno.add_argument("--by", help="quién la deja (otra sesión, una persona)")
     tb = tsub.add_parser("budget", parents=[common], help="ve o cambia lo que puede gastar un ticket")
     tb.add_argument("id")
-    tb.add_argument("--usd", type=float, help="dólares en total (0: el del perfil)")
-    tb.add_argument("--tokens", type=int, help="tokens en total (0: el del perfil)")
+    tb.add_argument("--usd", type=float, help="dólares en total (0: el del perfil por su dificultad)")
+    tb.add_argument("--tokens", type=int, help="tokens en total (0: el del perfil por su dificultad)")
+    tb.add_argument("--motivo", help="por qué se sube (obligatorio para el Maestro; queda en el historial)")
     tr = tsub.add_parser("resolve", parents=[common],
                          help="da por resuelto un hallazgo de la revisión, con su motivo (un minor, el Maestro; el resto, la persona)")
     tr.add_argument("id")
@@ -2775,6 +2916,11 @@ def build_parser() -> argparse.ArgumentParser:
     ta = tsub.add_parser("approve", parents=[common])
     ta.add_argument("id")
     ta.add_argument("--note")
+    tac = tsub.add_parser("aceptar", parents=[common],
+                          help="el Maestro, con el piloto automático encendido: cierra un ticket de solo lectura "
+                               "escalado por un permiso cuyo informe ya responde lo pedido")
+    tac.add_argument("id")
+    tac.add_argument("--motivo", required=True, help="por qué basta el informe: qué responde y por qué lo bloqueado era secundario")
     ti = tsub.add_parser("integrate", parents=[common],
                          help="lleva un ticket aprobado a la rama del proyecto: un commit, compuertas, sin push")
     ti.add_argument("id")
@@ -2788,6 +2934,12 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--state", action="append", help="solo los que estén en este estado (TE ESPERA, FALLO...); repetible")
     tc.add_argument("--note")
     tc.add_argument("--dry-run", action="store_true", help="dice qué cerraría, sin hacerlo")
+    trea = tsub.add_parser("reasignar", parents=[common],
+                           help="reasigna el autor y/o el revisor de un ticket a otro motor o modelo (respeta el revisor de otro laboratorio)")
+    trea.add_argument("id")
+    trea.add_argument("--agent", help="nuevo autor: motor:modelo[@esfuerzo] (opcional si indicas --review)")
+    trea.add_argument("--review", action="append", help="nuevo revisor de otro laboratorio (repetible; opcional si indicas --agent)")
+    trea.add_argument("--motivo", default="", help="por qué se reasigna (queda en el historial)")
     t.set_defaults(func=cmd_ticket)
 
     w = sub.add_parser("wait", parents=[common], help="espera a que uno o varios tickets terminen")

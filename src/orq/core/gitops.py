@@ -133,7 +133,10 @@ async def common_dir(path: Path) -> Path | None:
 
 async def add_worktree(root: Path, dest: Path, branch: str, base: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    code, _, err = await git(root, "worktree", "add", os.fspath(dest), "-b", branch, base, timeout=600)
+    if await rev_parse(root, f"refs/heads/{branch}"):
+        code, _, err = await git(root, "worktree", "add", os.fspath(dest), branch, timeout=600)
+    else:
+        code, _, err = await git(root, "worktree", "add", os.fspath(dest), "-b", branch, base, timeout=600)
     if code != 0:
         raise GitError(f"git worktree add: {err.strip() or code}")
 

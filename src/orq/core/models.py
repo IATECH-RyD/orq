@@ -299,6 +299,8 @@ class Ticket(BaseModel):
     merge_steps: list[dict] = Field(default_factory=list)
     #: tip of the ticket's branch when it was handed to the person: what was reviewed, and what is integrated
     delivered_commit: str | None = None
+    #: last reassignment to another engine or model (core/reassign.py): ``{"at", "from", "to", "motivo", "by"}``
+    reassigned: dict | None = None
     history: list[HistoryItem] = Field(default_factory=list)
     created_by: str = "humano"
     created: float = Field(default_factory=time.time)

@@ -37,6 +37,8 @@ SENSITIVE = (
     "agents.author_allowed_tools", "agents.all_tools", "agents.extra_tools", "agents.mcp", "project.root",
     # the Maestro is the one measured: whether and how orq explores is the person's call (method v3)
     "evaluacion",
+    # how far the Maestro may raise a ticket's budget by itself: its own ceiling is the person's (core/presupuesto.py)
+    "limits.maestro_budget_max",
 )
 #: keys whose removal (not addition) is the sensitive part
 SENSITIVE_TO_REMOVE = ("project.never_read",)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -143,11 +144,232 @@ def decide_author(payload: dict, conf: dict) -> dict | None:
 
 READER_HOOK = "orq-lectura"
 #: commands that only read: a reviewer of Claude has Read, Grep and Glob; one of agy, these
-_READ_HEADS = {"dir", "ls", "get-childitem", "gci", "tree", "rg", "grep", "findstr", "select-string", "sls",
+_READ_HEADS = {"dir", "ls", "get-childitem", "gci", "tree", "rg", "grep", "select-string", "sls",
                "get-content", "gc", "cat", "type", "head", "tail", "wc", "test-path", "measure-object",
                "resolve-path", "get-item", "sort-object", "select-object", "where-object", "format-table",
-               "format-list", "out-string"}
-_READ_GIT = {"log", "show", "diff", "grep", "status", "blame", "ls-files", "rev-parse", "branch"}
+               "format-list", "out-string", "out-host", "select", "measure", "where", "ft", "fl",
+               # the filters people put after a `|`; sort and uniq are checked for what writes or runs (below)
+               "sort", "uniq", "cut", "tr"}
+#: git that only reads. Today an agy reader works on a copy made with `git archive` (no .git: these fail there with
+#: "not a git repository", and its brief says which commit the copy is, so it does not need them); they are allowed
+#: so that a reader on a folder with git, or `git -C` to its own copy if it ever has one, is not refused for nothing
+_READ_GIT = {
+    "log", "show", "diff", "grep", "status", "blame", "ls-files", "ls-tree",
+    "cat-file", "rev-parse", "merge-base", "describe", "branch",
+}
+#: bash `&>` / `&>>` redirection (also writes a file; permissions._REDIRECT leaves `&` before `>` alone)
+_AMP_REDIRECT = re.compile(r"&>{1,2}(?!\s*(?:/dev/null|\$null)(?![^\s;&|)]))", re.IGNORECASE)
+#: lowercase `git -c <key>=<val>` and `--config-env` set git config (e.g. core.pager / core.fsmonitor);
+#: permissions._GIT_C is case-insensitive and would otherwise mistake `-c` for `-C <folder>`, even after an assignment.
+#: Also refuse PowerShell splatting (`@var`) as the argument to `git -C`, before plain_commands strips `-C`.
+_GIT_CONFIG = re.compile(
+    r"""\b(?i:git(?:\.exe)?)\s+(?:(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:-c(?:\s|=|$)|(?i:--config-env)(?:\s|=|$))|-C\s+["']?@)"""
+)
+#: read-only flags for `git branch`; anything else (mutating flags like `-D`/`-m`/`-f`, or a bare name that
+#: creates a branch) is refused
+_BRANCH_FLAGS = {
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+    "-av", "-va", "-avv", "-rv", "-vr", "-rvv",
+    "--show-current", "--list", "--no-color", "--color", "--no-abbrev", "--abbrev",
+    "--no-column", "--column", "-i", "--ignore-case",
+}
+#: options that take a separate value argument (or `=value`)
+_BRANCH_OPT_VALUE = {
+    "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--format", "--sort",
+}
+#: options whose optional value in git is only accepted attached with `=` (PARSE_OPT_OPTARG);
+#: a following bare word would be parsed by git as a branch name to create
+_BRANCH_EQ_ONLY = {"--abbrev", "--color", "--column"}
+
+
+def _safe_git_branch(args: list[str]) -> bool:
+    """Whether a ``git branch`` call only lists or inspects branches (never creates, deletes, renames or edits)."""
+    listing = False
+    take_value = False
+    for arg in args:
+        low = arg.lower()
+        if take_value:
+            take_value = False
+            continue                        # git takes the next word as the value, even `--list` (T-021)
+        if arg.startswith("-"):
+            if "=" in arg:
+                opt, _ = low.split("=", 1)
+                if opt in _BRANCH_OPT_VALUE or opt in _BRANCH_EQ_ONLY:
+                    continue
+                return False
+            if low in _BRANCH_OPT_VALUE:
+                take_value = True
+                continue
+            if low in _BRANCH_FLAGS:
+                if low == "--list":
+                    listing = True
+                continue
+            return False
+        if not listing:
+            return False                    # positional arg without --list creates a branch
+    return True
+
+
+#: what a reader may write outside quotes: letters, digits and a few signs that neither bash nor PowerShell turn
+#: into anything else. Left out on purpose: $ % ` (variables, escapes), { } ( ) [ ] , (brace expansion,
+#: subexpressions, arrays that split into several arguments), * ? (globs that bash expands to file names, which
+#: may start with -), ; & | < > (split earlier or refused), \ (bash drops it, PowerShell keeps it: paths go with /
+#: or whole in quotes) and a leading @ (splatting).
+_PLAIN_CHARS = re.compile(r"[A-Za-z0-9_\-./:=@^~+À-ɏ]+")
+#: the same with the globs * and ?, only for listing a folder (_GLOB_HEADS)
+_GLOB_CHARS = re.compile(r"[A-Za-z0-9_\-./:=@^~+À-ɏ*?]+")
+#: the only commands a reader may give an unquoted glob: listing a folder. Anywhere else bash would turn it into
+#: file names, and a file in the copy named `--pre=calc` or `-o x` would become an option (T-025)
+_GLOB_HEADS = {"get-childitem", "gci", "dir", "ls"}
+
+
+
+
+#: redirections that write nothing (to the null device, or one stream into another): taken out before reading
+#: the words; any other redirection is refused by permissions._REDIRECT and _AMP_REDIRECT
+#: on Windows agy runs PowerShell, where `/dev/null` is a file (`C:\dev\null`); elsewhere `$null` is a file (T-026)
+_NULL_DEVICE = r"\$null" if os.name == "nt" else r"/dev/null"
+_NULL_REDIRECT = re.compile(r"(?:^|(?<=\s))\d?>\s*(?:&\d|" + _NULL_DEVICE + r")(?=\s|$)", re.IGNORECASE)
+#: what a shell reads differently from split_chain and _words, so that the two would not agree on where a quoted
+#: text ends: doubled quotes (PowerShell's escape inside quotes), a backslash or caret before a quote (bash, cmd),
+#: the backtick (PowerShell's escape) and typographic quotes, which PowerShell takes as quotes (T-020)
+_QUOTE_TRAPS = re.compile(r"""''|""|[\\^]["']|`|[‘-‟′″´]""")
+#: commands that read the path they are given: after a `|`, the path would come from the command before
+_PATH_TAKERS = {"get-childitem", "gci", "dir", "ls", "get-content", "gc", "cat", "type", "get-item", "resolve-path",
+                "test-path", "tree"}
+#: PowerShell drives that are not folders, and `~`: where a word points outside the reader's copy
+_PS_DRIVE = re.compile(r"^(?:env|hkcu|hklm|hkcr|hku|cert|variable|function|alias|wsman|temp):", re.IGNORECASE)
+
+
+
+def _words(part: str, globs: bool = False) -> list[str] | None:
+    """The arguments a shell hands to the program, read from ``part`` without running anything, or None when
+    a word holds something the shell would expand or compute, or something bash and PowerShell would read apart.
+
+    A quote wraps a whole word (`'a b'`, `'--format=%an %s'`), which both shells read alike; inside a word
+    PowerShell keeps it as a letter while bash opens a quoted text, so it is refused (T-021, T-025). Outside quotes
+    there is no backslash either: bash drops it and PowerShell keeps it (`.\\./.\\./etc`, `C\\:/x`)."""
+    words: list[str] = []
+    i, n = 0, len(part)
+    while i < n:
+        while i < n and part[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        word, start = [], i
+        while i < n and part[i] not in " \t":
+            ch = part[i]
+            if ch in "'\"":
+                end = part.find(ch, i + 1)
+                if end < 0:
+                    return None
+                inner = part[i + 1:end]
+                if ch == '"' and any(c in inner for c in "$`'"):
+                    return None
+                if ch == "'" and '"' in inner:
+                    return None             # Windows PowerShell 5.1 hands `'a "b c'` to a program split (T-026)
+                if i != start or (end + 1 < n and part[end + 1] not in " \t"):
+                    return None             # a quote inside a word: PowerShell keeps it as a letter (T-025)
+                word.append(inner)
+                i = end + 1
+                continue
+            plain = (_GLOB_CHARS if globs else _PLAIN_CHARS).match(part, i)
+            if not plain:
+                return None
+            word.append(plain.group(0))
+            i = plain.end()
+        if part[start] == "@":
+            return None                     # PowerShell splatting
+        words.append("".join(word))
+    return words
+
+
+def _points_outside(word: str, cwd: Path, head: str = "") -> bool:
+    """Whether a word names something outside the reader's copy: `..`, `~`, a PowerShell drive, a drive-relative
+    path (`C:foo`), a provider path (`::`) or a path from a root that is not inside ``cwd``. The value of an option
+    counts too (`--x=../y`, PowerShell's `-Path:../y`, `-f/etc/passwd`), and so does what bash leaves once it
+    drops the backslashes (`.\\./.\\./etc`)."""
+    from .permissions import inside
+
+    pieces = [word, *word.split("=")[1:]]
+    if word.startswith("-") and ":" in word:
+        pieces.append(word.split(":", 1)[1])
+    if word.startswith("-") and not word.startswith("--"):
+        # every place a path could start, not only the first: `rg -.f../x` is --hidden then --file ../x (T-026)
+        pieces += [word[1 + glued.start():] for glued in re.finditer(r"[~./\\]|[A-Za-z]:", word[1:])]
+    pieces = [bit for piece in pieces for bit in re.split(r"[;,]", piece)]   # lists: `-D:.;..`
+    for piece in pieces:
+        if not piece:
+            continue
+        if any(re.match(r"\.[^\\/]*[*?\[]", seg) for seg in re.split(r"[\\/]", piece)):
+            return True                     # `.?` and `.*` match `..` in bash
+        if "::" in piece or piece.startswith("~") or _PS_DRIVE.match(piece) or re.match(r"^[A-Za-z]:(?![\\/])", piece):
+            return True
+        if ".." in re.split(r"[\\/]", piece):
+            return True
+        if re.match(r"^(?:[A-Za-z]:[\\/]|[\\/])", piece) and not inside(piece, cwd, [cwd]):
+            return True
+    return False
+
+
+def _short_flags(args: list[str]) -> str:
+    """The letters of the single-dash options (`-nz` -> "nz"), up to `--`."""
+    out = []
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("-") and not arg.startswith("--"):
+            out.append(arg[1:])
+    return "".join(out)
+
+
+def _safe_sort(args: list[str]) -> bool:
+    """Unix sort reads; `-o <file>` writes and `--compress-program=<prog>` runs a program (long options may be
+    shortened to any unambiguous prefix, short ones grouped: `-uo f`)."""
+    for arg in args:
+        if arg.startswith("--"):
+            name = arg.split("=", 1)[0]
+            if len(name) >= 3 and any(full.startswith(name) for full in ("--output", "--compress-program", "--files0-from")):
+                return False
+        elif arg.startswith("-") and "o" in arg[1:]:
+            return False
+        elif arg.startswith("/") and arg[1:2].lower() == "o":
+            return False                    # Windows sort /O <file>
+    return True
+
+
+#: long options that run a program, write a file or read outside the copy, in any git subcommand a reader has
+_GIT_RUNS = ("--output", "--ext-diff", "--textconv", "--filters", "--no-index", "--open-files-in-pager",
+             "--config-env", "--exec-path", "--git-dir", "--work-tree")
+
+
+def _safe_git_read(sub: str, args: list[str]) -> bool:
+    """Whether a read-only git subcommand has no flag that writes files, runs commands, or mutates refs."""
+    if sub not in _READ_GIT:
+        return False
+    for arg in args:
+        low = arg.lower()
+        # --output / -o write files (diff, log, show); for `git grep`, any single-dash option containing
+        # uppercase O (-O, -1O, -1Osh, -nO...) or any long-option prefix of --open-files-in-pager of >= 3 chars
+        # (--o, --op, --open, --open-files=...) is refused (strict on purpose: use `-e PATTERN` separated).
+        # (`git ls-files --others` still works because `--others` starts with `--`, not `-o`.)
+        if low == "--output" or low.startswith("--output="):
+            return False
+        name = low.split("=", 1)[0]
+        if len(name) >= 3 and any(full.startswith(name) for full in _GIT_RUNS):
+            return False                    # git accepts any unambiguous prefix of a long option (T-021)
+        if low.startswith("-o") and not low.startswith("--"):
+            return False
+        if sub == "grep":
+            if arg.startswith("-") and not arg.startswith("--") and "O" in arg:
+                return False
+            opt = low.split("=", 1)[0]
+            if len(opt) >= 3 and "--open-files-in-pager".startswith(opt):
+                return False
+    if sub == "branch":
+        return _safe_git_branch(args)
+    return True
 
 
 def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
@@ -165,24 +387,72 @@ def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
 def reads_only(command: str, cwd: Path) -> bool:
     """Whether every command of a chain only reads, inside the reader's folder."""
     from .maestro_permits import _ABS, _inside
-    from .permissions import _REDIRECT, plain_commands
+    from .permissions import _REDIRECT, inside, split_chain_seps
 
-    plain = plain_commands(command, cwd, [cwd])
-    if not plain:
+    if "\n" in command or "\r" in command or _QUOTE_TRAPS.search(command):
+        return False                        # a second line, or quotes a shell would read differently from us
+    raw = split_chain_seps(command.strip())
+    if not raw or any(_GIT_CONFIG.search(part) for _, part in raw):
         return False
-    for part in plain:
-        words = part.split()
-        head = re.sub(r"\.exe$", "", words[0].lower())
-        if _REDIRECT.search(part):
+    for sep, part in raw:
+        text = _NULL_REDIRECT.sub(" ", part)
+        words = _words(text, globs=True)
+        if not words:
             return False
+        head = re.sub(r"\.exe$", "", words[0].lower())
+        if head not in _GLOB_HEADS:
+            words = _words(text)
+            if not words:
+                return False
+        if _REDIRECT.search(text) or _AMP_REDIRECT.search(text):
+            return False
+        args = words[1:]
         if head == "git":
-            if len(words) < 2 or words[1].lower() not in _READ_GIT:
+            while len(args) >= 2 and args[0] == "-C":
+                if not inside(args[1], cwd, [cwd]) or _points_outside(args[1], cwd, head):
+                    return False
+                args = args[2:]
+            if not args or args[0].startswith("-"):
+                return False                # only `-C <own copy>` before the subcommand: no -c, -p, --git-dir
+        if any(_points_outside(word, cwd, head) for word in args):
+            return False
+        if sep == "|" and head in _PATH_TAKERS:
+            return False                    # `Get-Item . | Select-Object Root | Get-ChildItem`: a path from before
+        if head == "git":
+            if not _safe_git_read(args[0].lower(), args[1:]):
                 return False
         elif head not in _READ_HEADS:
+            return False                    # also an assignment (`$x=...`, `x=...`), `$x` or `cd`
+        elif head == "rg" and (any(w.lower().split("=")[0] in ("--search-zip", "--hostname-bin")
+                                   or w.lower().startswith("--pre") for w in args)
+                               or "z" in _short_flags(args)):
+            return False                    # rg --pre <program> / -z run a program on every file
+        elif head == "sort" and not _safe_sort(args):
             return False
+        elif head == "wc" and any(len(w.split("=")[0]) >= 3 and "--files0-from".startswith(w.split("=")[0])
+                                  for w in args):
+            return False                    # wc --files0-from=- reads the files named on its input
+        elif head == "uniq" and _positionals(args) > 1:
+            return False                    # uniq <in> <out> writes <out>
+        elif head == "tree" and (any(c in _short_flags(args) for c in "oR")
+                                 or any(w.lower().startswith("--o") for w in args)):
+            return False                    # tree -o <file> writes it; -R with -H writes 00Tree.html files
+        elif head in ("select-object", "select") and any(w.lower().startswith("-exp") for w in args):
+            return False                    # -ExpandProperty Root / Parent hands on a folder outside the copy
         if any(not _inside(path, cwd) for path in _ABS.findall(part)):
             return False
     return True
+
+
+def _positionals(args: list[str]) -> int:
+    """Arguments that are not options; after `--`, all of them."""
+    count, ended = 0, False
+    for arg in args:
+        if not ended and arg == "--":
+            ended = True
+        elif ended or not arg.startswith("-") or arg == "-":
+            count += 1
+    return count
 
 
 def decide_reader(payload: dict, conf: dict) -> dict | None:
@@ -200,7 +470,10 @@ def decide_reader(payload: dict, conf: dict) -> dict | None:
     if reads_only(command, Path(payload.get("cwd") or ".")):
         return {"decision": "allow"}
     reason = ("Solo puedes leer: órdenes como dir, Get-ChildItem, rg, Select-String, Get-Content o git log, de una en "
-              "una y dentro de tu carpeta. Esta no se ejecuta; sigue sin ella y, si te falta, dilo en tu entrega.")
+              "una, en una sola línea y dentro de tu carpeta; cada argumento, palabra simple con / como separador, o "
+              "entero entre comillas simples (sin variables, llaves, paréntesis, comas, barras invertidas ni comodines "
+              "sueltos; un comodín solo para listar con dir o Get-ChildItem). Esta no se ejecuta; sigue sin ella y, "
+              "si te falta, dilo en tu entrega.")
     denials.record(Path(conf["state"]), str(conf.get("agent") or "lector"), "run_command", command, reason)
     return {"decision": "deny", "reason": reason}
 
