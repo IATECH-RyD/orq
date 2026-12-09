@@ -63,6 +63,9 @@ class Reading:
     tokens: int = 0
     #: short text that goes with the list: the role the agent plays, the project's skills index
     notes: str = ""
+    #: files only the ticket names, which a reviewer opens when it needs them instead of reading them first: its
+    #: copy has them, and reading a ticket's context whole made a review brief weigh some 42k tokens (T-027)
+    consult: list[str] = field(default_factory=list)
 
 
 def _static_prefix(pattern: str) -> str:
@@ -105,6 +108,8 @@ def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engi
         if any(_touches(item, pattern) for item in touched or []):
             add(files)
     given = [_inside_project(str(item).strip(), profile.root).replace("\\", "/") for item in ticket.context_files]
+    # the profile chose what every reviewer reads first; what only the ticket names, a reviewer opens if it needs it
+    only_given = {name for name in given if name not in wanted} if kind == "reviewer" else set()
     add(given)
 
     # What the project already had for its agents, once adopted (core/kit.py): each engine gets only
@@ -148,6 +153,9 @@ def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engi
             size = path.stat().st_size if path.is_file() else None
         except OSError:
             size = None
+        if name in only_given:
+            reading.consult.append(name)
+            continue
         if size is None:
             # A ticket may name a file its author is about to create, or a URL: pass it on as written.
             if name in given:
@@ -203,9 +211,15 @@ def _criteria(ticket: Ticket) -> str:
 def _context(ticket: Ticket, reading: Reading | None) -> str:
     files = reading.files if reading is not None else ticket.context_files
     notes = reading.notes if reading is not None else ""
-    if not files:
-        return notes
-    return "\n## Lee antes de empezar\n" + "\n".join(f"- {p}" for p in files) + "\n" + notes
+    consult = reading.consult if reading is not None else []
+    out = ""
+    if files:
+        out += "\n## Lee antes de empezar\n" + "\n".join(f"- {p}" for p in files) + "\n"
+    if consult:
+        out += ("\n## Para consultar si lo necesitas\nEl ticket nombra estos archivos y están en tu copia. No los leas "
+                "enteros de entrada: abre la parte que necesites para juzgar el cambio.\n"
+                + "\n".join(f"- {p}" for p in consult) + "\n")
+    return out + notes
 
 
 #: how an agent says it cannot go on without a permission it does not have (read by core/scheduler.py)
@@ -457,8 +471,115 @@ def research_brief(ticket: Ticket, profile: Profile, reading: Reading | None = N
     )
 
 
+def review_followup_section(
+    prev_verdict: dict,
+    *,
+    has_changes: bool,
+    changes_stat: str = "",
+) -> str:
+    """Round 1+ section for a reviewer that already left a verdict in an earlier round of this ticket."""
+    prev_round = prev_verdict.get("round")
+    prev_commit = str(prev_verdict.get("commit") or "").strip()
+    when = (
+        f" (ronda {prev_round}" + (f", commit `{prev_commit[:10]}`" if prev_commit else "") + ")"
+        if prev_round is not None else ""
+    )
+    items = prev_verdict.get("items")
+    lines: list[str] = [f"## Tus hallazgos anteriores{when}"]
+    if isinstance(items, list) and items:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            n = item.get("n")
+            sev = item.get("severity") or "?"
+            file_ = str(item.get("file") or "").strip()
+            line_ = item.get("line")
+            where = f"{file_}:{line_}" if line_ else file_
+            problem = str(item.get("problem") or "").strip()
+            prefix = f"{n}. " if n is not None else "- "
+            entry = f"{prefix}[{sev}] {where}: {problem}" if where else f"{prefix}[{sev}] {problem}"
+            done = item.get("resolved")
+            if done:
+                if isinstance(done, dict):
+                    by = str(done.get("by") or "").strip()
+                    why = str(done.get("why") or "").strip()
+                    who = f" por {by}" if by else ""
+                    reason = f": {why}" if why else ""
+                    entry += f"\n   - Estado: resuelto/descartado{who}{reason}"
+                else:
+                    entry += "\n   - Estado: resuelto/descartado"
+            lines.append(entry)
+    elif isinstance(items, list):
+        lines.append("En tu revisión anterior no dejaste hallazgos.")
+    elif prev_verdict.get("findings"):
+        lines.append(f"En tu revisión anterior dejaste {prev_verdict['findings']} hallazgo(s) sin desglose guardado.")
+    else:
+        lines.append("En tu revisión anterior no dejaste hallazgos.")
+
+    lines.append("")
+    lines.append("## Qué cambió desde tu revisión")
+    if has_changes:
+        lines.append(
+            "Los cambios desde tu última revisión están en `.orq/CAMBIOS.patch` "
+            "(el parche completo contra la base sigue en `.orq/DIFF.patch`)."
+        )
+        if changes_stat:
+            lines.append(f"Resumen de cambios desde tu revisión:\n```\n{changes_stat}\n```")
+    else:
+        missing = f" (`{prev_commit[:10]}`)" if prev_commit else ""
+        lines.append(
+            f"El commit de tu revisión anterior{missing} ya no existe en el repositorio "
+            "(por ejemplo, tras un rebase), así que se omitió `.orq/CAMBIOS.patch`. "
+            "Consulta `.orq/DIFF.patch` para el parche completo contra la base."
+        )
+
+    lines.append("")
+    lines.append("## Instrucciones para esta ronda")
+    lines.append(
+        "1. Verifica cada hallazgo anterior: ¿quedó corregido? Si no (salvo los ya dados por resueltos/descartados "
+        "arriba), repórtalo otra vez con su severidad."
+    )
+    if has_changes:
+        lines.append("2. Revisa `.orq/CAMBIOS.patch`: lo que cambió desde tu revisión.")
+    else:
+        lines.append("2. Como se omitió `.orq/CAMBIOS.patch`, revisa `.orq/DIFF.patch`: lo que cambió desde tu revisión.")
+    lines.append(
+        "3. Fuera de esos cambios, informa solo de lo `blocker` o `major`. "
+        "Lo menor que no viste antes no justifica otra ronda."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def review_followup_brief(
+    ticket: Ticket,
+    review: ReviewReq,
+    *,
+    prev_verdict: dict,
+    has_changes: bool,
+    commit: str | None = None,
+    changes_stat: str = "",
+    has_evidence: bool = False,
+) -> str:
+    """Short message for a resumed reviewer session in round 1+: only this round's section, without repeating
+    the initial brief."""
+    evidence = (
+        "Los resultados de las compuertas sobre este commit están en `.orq/PRUEBAS.md`: "
+        "léelo antes de dar un criterio por NOT_CHECKED.\n"
+        if has_evidence else ""
+    )
+    section = review_followup_section(prev_verdict, has_changes=has_changes, changes_stat=changes_stat)
+    return (
+        f"# Seguimiento de revisión {ticket.id} (ronda {ticket.round}): {ticket.title}\n\n"
+        f"{copy_line(commit)}{evidence}\n"
+        f"{section}\n"
+        "Responde solo con el objeto JSON del esquema pedido, comprobando `file`, `line` y `quote` literal "
+        "en los archivos de esta copia.\n"
+    )
+
+
 def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: str, has_diff: bool,
-                 reading: Reading | None = None, has_evidence: bool = False, commit: str | None = None) -> str:
+                 reading: Reading | None = None, has_evidence: bool = False, commit: str | None = None,
+                 followup: str = "") -> str:
     if review.mode == "spec_review":
         task = (
             "Revisa la especificación indicada antes de que se implemente. Busca: reglas que se contradicen, "
@@ -475,6 +596,7 @@ def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: s
         ) + (f"Resumen del cambio:\n```\n{stat}\n```\n" if stat else "") + (
             "Lo que comprobaron las compuertas sobre este mismo commit (resultados y totales de pruebas, no el informe "
             "del autor) está en `.orq/PRUEBAS.md`: léelo antes de dar un criterio por NOT_CHECKED.\n" if has_evidence else "")
+    extra = f"\n{followup.strip()}\n" if followup and followup.strip() else ""
     return (
         f"# Revisión independiente {ticket.id}: {ticket.title}\n\n"
         f"Estás en una copia exportada del commit a revisar, de solo lectura. No conoces la justificación del autor "
@@ -484,6 +606,7 @@ def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: s
         f"{('## Indicaciones del encargo' + chr(10) + ticket.brief.strip() + chr(10)) if ticket.brief.strip() else ''}"
         f"{_context(ticket, reading)}{_criteria(ticket)}"
         + readonly_tools(review.engine, ask=False)
+        + extra
         + "\n## Cómo entregar\n"
         "Responde solo con el objeto JSON del esquema pedido.\n"
         "- Cada hallazgo lleva `file` (ruta relativa a esta carpeta), `line` (número de línea en ese archivo, "

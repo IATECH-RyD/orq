@@ -182,8 +182,17 @@ def test_reading_list_gives_each_agent_only_what_it_needs(layered):
     assert ".env.local" not in author.files                                  # never_read wins over everything
     assert author.tokens == (len("reglas " * 40) + 400 * 3) // 4 and author.missing == []
     reviewer = context.reading_list(ticket, profile, kind="reviewer", role="auditor", touched=["src/core/hub.py"])
-    assert reviewer.files == ["AGENTS.md", "docs/revision.md", "docs/seguridad.md", "docs/nucleo.md",
-                              "docs/extra.md", "docs/por-crear.md"]
+    assert reviewer.files == ["AGENTS.md", "docs/revision.md", "docs/seguridad.md", "docs/nucleo.md"]
+    # what only the ticket names, a reviewer consults in its copy when it needs it: it does not weigh on its brief
+    assert reviewer.consult == ["docs/extra.md", "docs/por-crear.md"]
+    plain = context.reading_list(Ticket(id="T-1", title="x"), profile, kind="reviewer", role="auditor",
+                                 touched=["src/core/hub.py"])
+    assert reviewer.tokens == plain.tokens                                   # the ticket's files add nothing to read
+    review = context.review_brief(ticket, M.ReviewReq(model="opus", role="auditor"), profile, stat="", has_diff=True,
+                                  reading=reviewer)
+    assert "## Lee antes de empezar\n- AGENTS.md\n- docs/revision.md" in review
+    assert "## Para consultar si lo necesitas\n" in review and "- docs/extra.md\n- docs/por-crear.md\n" in review
+    assert author.consult == []                                              # an author still reads them first
     assert reviewer.missing == ["docs/no-existe.md"]                         # named by the profile and not there
     research = context.reading_list(Ticket(id="T-2", title="x"), profile, kind="research", role="investigador")
     assert research.files == ["AGENTS.md"]

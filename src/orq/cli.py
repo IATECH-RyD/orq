@@ -474,6 +474,19 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_agy_update(args: argparse.Namespace) -> int:
+    """agy's own updater is off in every agy orq starts (it flashed a terminal window on Windows): this updates
+    agy in the open. `orq rc home` also does it once a day."""
+    from .core.catalog import update_agy
+
+    print("Actualizando agy...")
+    ok, newer, said = asyncio.run(update_agy())
+    print(said if ok else f"No se pudo actualizar agy: {said}")
+    if ok and newer:
+        print("Los agentes de agy que ya estuvieran trabajando siguen con la versión anterior hasta que terminen.")
+    return 0 if ok else 1
+
+
 def cmd_piloto(args: argparse.Namespace) -> int:
     """``orq piloto [on|off]``: whether this project's agents decide the routine by themselves."""
     from .core.autopilot import KEY
@@ -2728,6 +2741,9 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("models", parents=[common], help="modelos disponibles por motor")
     m.add_argument("--refresh", action="store_true", help="vuelve a consultar a agy")
     m.set_defaults(func=cmd_models)
+    au = sub.add_parser("agy-update", parents=[common],
+                        help="actualiza agy (orq le apaga su actualización automática: abría una ventana)")
+    au.set_defaults(func=cmd_agy_update)
     q = sub.add_parser("quota", parents=[common], help="cuotas de cada cuenta, y si lo que corten se reanuda solo")
     q.add_argument("--resume", choices=["on", "off"], help="enciende o apaga la reanudación automática en este proyecto")
     q.set_defaults(func=cmd_quota)

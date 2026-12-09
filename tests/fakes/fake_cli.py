@@ -1,6 +1,6 @@
-"""A scripted stand-in for ``claude`` and ``agy`` in stream-json mode.
+"""A scripted stand-in for ``claude``, ``agy`` and ``codex`` in stream-json mode.
 
-Usage: fake_cli.py <claude|agy> <scenario>
+Usage: fake_cli.py <claude|agy|codex> <scenario>
 
 For every user message read from stdin it prints the events of one turn in the
 real CLI's format. Scenarios:
@@ -36,6 +36,9 @@ engine, scenario = sys.argv[1], sys.argv[2]
 session = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
 turn = 0
 READ = int(os.environ.get("FAKE_INPUT_TOKENS") or 120)
+WRITTEN = int(os.environ.get("FAKE_OUTPUT_TOKENS") or 20)
+CACHED = int(os.environ.get("FAKE_CACHE_TOKENS") or 0)
+THOUGHT = int(os.environ.get("FAKE_THINKING_TOKENS") or 0)
 
 die = os.environ.get("FAKE_DIE_FILE")
 if die and os.path.exists(die):
@@ -76,6 +79,11 @@ def remember(text: str) -> None:
                 entry["patch"] = fh.read()
         except OSError:
             entry["patch"] = None
+        try:
+            with open(os.path.join(".orq", "CAMBIOS.patch"), encoding="utf-8") as fh:
+                entry["changes_patch"] = fh.read()
+        except OSError:
+            entry["changes_patch"] = None
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
 
@@ -93,9 +101,10 @@ def claude_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
     if ok:
         out({"type": "assistant", "parent_tool_use_id": None,
              "message": {"content": [{"type": "text", "text": text}], "usage": {"input_tokens": READ, "output_tokens": 20}}})
+    cost = float(os.environ["FAKE_COST_USD"]) if os.environ.get("FAKE_COST_USD") else 0.01 * turn
     result = {"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok,
-              "result": text if ok else "", "session_id": session, "num_turns": turn, "total_cost_usd": 0.01 * turn,
-              "usage": {"input_tokens": READ, "output_tokens": 20}, "terminal_reason": "completed" if ok else "error",
+              "result": text if ok else "", "session_id": session, "num_turns": turn, "total_cost_usd": cost,
+              "usage": {"input_tokens": READ, "output_tokens": WRITTEN}, "terminal_reason": "completed" if ok else "error",
               "modelUsage": {"claude-fake": {"contextWindow": 200000}}, "permission_denials": []}
     if structured is not None:
         result["structured_output"] = structured
@@ -116,26 +125,56 @@ def agy_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
         out({"event": "step_update", "step_update": {"step_index": step, "state": "ACTIVE", "step_type": "agent_response", "text_delta": text}})
         out({"event": "step_update", "step_update": {"step_index": step, "state": "DONE", "step_type": "agent_response",
                                                     "usage": {"input_tokens": READ, "output_tokens": 20}}})
+    usage = {"input_tokens": READ, "output_tokens": WRITTEN}
+    if CACHED:
+        usage["cache_read_tokens"] = CACHED
+    if THOUGHT:
+        usage["thinking_tokens"] = THOUGHT
     result = {"conversation_id": session, "status": "SUCCESS" if ok else "ERROR", "response": text if ok else "",
-              "num_turns": turn, "usage": {"input_tokens": READ, "output_tokens": 20}}
+              "num_turns": turn, "usage": usage}
     if structured is not None:
         result["structured_output"] = structured
     out({"event": "result", "result": result})
 
 
+def codex_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
+    out({"type": "thread.started", "thread_id": session})
+    out({"type": "turn.started"})
+    if ok:
+        out({"type": "item.completed", "item": {"id": f"item_{turn}", "type": "agent_message", "text": text}})
+        out({"type": "turn.completed", "usage": {"input_tokens": READ, "cached_input_tokens": CACHED,
+                                                 "output_tokens": WRITTEN, "reasoning_output_tokens": THOUGHT}})
+    else:
+        out({"type": "turn.failed", "error": {"message": text or "error"}})
+
+
 def emit(text: str, **kw) -> None:
-    (claude_turn if engine == "claude" else agy_turn)(text, **kw)
+    if engine == "claude":
+        claude_turn(text, **kw)
+    elif engine == "codex":
+        codex_turn(text, **kw)
+    else:
+        agy_turn(text, **kw)
 
 
 def git(*args: str) -> None:
     subprocess.run(["git", *args], check=True, capture_output=True)
 
 
-for line in sys.stdin:
-    if not line.strip():
-        continue
+def _messages():
+    if engine == "codex":
+        body = sys.stdin.read()
+        if body.strip():
+            yield body
+        return
+    for line in sys.stdin:
+        if line.strip():
+            yield line
+
+
+for line in _messages():
     turn += 1
-    said = received(line)
+    said = line if engine == "codex" else received(line)
     remember(said)
     if "[orq: relevo]" in said and os.environ.get("FAKE_SUMMARY"):
         emit(os.environ["FAKE_SUMMARY"])

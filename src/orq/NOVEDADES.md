@@ -4,6 +4,26 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.11.3 (2026-12-05)
+- **Ya no se abre una ventana de terminal cada cierto tiempo en Windows.** La abría la actualización automática
+  de agy: cada ~15 minutos, al consultar `/quota`, agy lanzaba su actualizador aparte y este abría una consola
+  propia. orq la apaga en todo agy que lanza (cuota, `agy models` y agentes) y actualiza agy él mismo:
+  `orq rc home` corre `agy update` una vez al día cuando no hay ningún agy trabajando, y `orq agy-update` lo hace
+  en el momento. Solo te avisa si agy cambió de versión o si la actualización falló.
+
+## 0.11.2 (2026-12-04)
+- **Los archivos que nombras con `--context` ya no se le dan a leer enteros al revisor**: los tiene en su copia y
+  el encargo se los muestra como «para consultar si lo necesitas». El autor sigue leyéndolos primero, y lo que
+  el perfil manda leer a los revisores (`[context] reviewer`, `always`, `paths`) no cambia. Si quieres que un
+  revisor lea algo siempre, ponlo en el perfil.
+
+## 0.11.1 (2026-12-04)
+- **Revisiones más baratas desde la ronda 1.** Un revisor que ya revisó el ticket retoma su propia conversación
+  (claude, agy y codex) y recibe sus hallazgos anteriores, con lo que se dio por resuelto, y en
+  `.orq/CAMBIOS.patch` solo lo que cambió desde su revisión. Verifica primero lo que pidió, después lo nuevo, y
+  fuera de eso solo avisa de lo `blocker` o `major`. Si no puede retomar, revisa desde cero como antes.
+- **El revisor sombra sigue solo la ronda 0** (`[evaluacion] sombra_rondas = 1`; 0 vuelve a seguirlas todas).
+
 ## 0.11.0 (2026-12-03)
 - **Presupuesto por dificultad.** Un ticket puede gastar el presupuesto del perfil por un factor según su
   dificultad (declarada o la previa de orq): S × 1, M × 2, L × 3 (`[limits] budget_factor`). **Tú puedes subirlo**

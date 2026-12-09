@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
 from .. import paths
+from .catalog import NO_WINDOW, agy_env
 
 POOL_ANTHROPIC = "anthropic"
 POOL_GEMINI = "gemini"
@@ -272,6 +273,7 @@ async def fetch_agy_quota(timeout: float = 45) -> dict | None:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=agy_env(), creationflags=NO_WINDOW,     # agy's own updater would flash a window: see catalog
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except (OSError, asyncio.TimeoutError):

@@ -389,6 +389,9 @@ class EvaluacionSpec(BaseModel):
     #: share of the reviewed tickets that also get a shadow reviewer: the next rung down of the real reviewer's
     #: ladder, blind, in parallel and never blocking (0 turns it off). Costs some 10-20 % more per reviewed ticket
     sombra: float = 0.5
+    #: rounds a shadow reviewer follows, from round 0 (0: every round). Most findings come in round 0; the
+    #: later ones cost as much and add little to the measurement (in T-024, two thirds of the shadow's cost)
+    sombra_rondas: int = 1
 
 
 class NotifySpec(BaseModel):
@@ -809,6 +812,7 @@ stall_minutes = 10
 # max_abiertos = 2                   # tickets explorados en marcha a la vez
 # sombra = 0.5                       # parte de los tickets revisados que tienen ademas un revisor sombra: el escalon
 #                                    # siguiente del revisor real, a ciegas, en paralelo y sin bloquear (0: apagado)
+# sombra_rondas = 1                  # rondas que sigue la sombra desde la 0 (0: todas)
 # escalones = [                      # de arriba abajo; se explora el escalon siguiente al que pidio el Maestro
 #   ["claude:opus@high", "claude:opus@medium", "claude:sonnet@high", "claude:sonnet@medium", "claude:haiku@medium"],
 #   ["agy:gemini-4-carbon@high", "agy:gemini-4-neon@high", "agy:gemini-4-neon@medium", "agy:gemini-4-hydrogen@high", "agy:gemini-4-hydrogen@medium"],

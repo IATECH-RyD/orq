@@ -3,6 +3,7 @@ rescue leaves behind."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -96,6 +97,20 @@ async def test_the_shadow_reviews_the_same_delivery_and_decides_nothing(repo, mo
     assert final.shadow_verdicts[0]["reviewer"] == "agy:gemini-4-neon@medium"
     assert sorted(r.role for r in final.runs) == ["auditor", "autor", "sombra"]
     assert Path(final.delivery).name.startswith("T-001-auditor")       # the delivery is the real reviewer's
+
+
+async def test_the_shadow_follows_only_round_0_unless_the_profile_says_otherwise(repo):
+    hub = Hub(load_profile(repo))
+    hub.mailbox.create(shadowed_ticket(round=1))
+    real = hub.mailbox.get("T-001").reviews[0]
+    scheduler = Scheduler(hub)
+    assert hub.profile.evaluacion.sombra_rondas == 1
+    assert scheduler._start_shadow("T-001", real, "HEAD", None) is None     # round 1: most findings came in round 0
+    hub.profile.evaluacion.sombra_rondas = 0                                # 0: every round, as before
+    task = scheduler._start_shadow("T-001", real, "HEAD", None)
+    assert task is not None
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_a_shadow_that_fails_leaves_the_ticket_as_if_it_had_never_been_there(repo, monkeypatch):

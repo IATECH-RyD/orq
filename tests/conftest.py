@@ -19,6 +19,22 @@ def orq_home(tmp_path, monkeypatch):
     return home
 
 
+from orq.core import catalog as _catalog  # noqa: E402
+
+#: the real one, for the tests that exercise it with a fake process
+REAL_UPDATE_AGY = _catalog.update_agy
+
+
+@pytest.fixture(autouse=True)
+def no_real_agy_update(monkeypatch):
+    """`orq rc home` updates agy once a day: never the real one from a test."""
+    from orq.core import catalog
+
+    async def skipped(timeout: float = 600):
+        return True, False, "Already on the latest version."
+    monkeypatch.setattr(catalog, "update_agy", skipped)
+
+
 class FakeCard:
     """The graphics card as the tests see it: free unless a test says otherwise."""
 
@@ -94,6 +110,6 @@ def fake_argv(scenario_by_role: dict[str, str]):
     def factory(spec):
         scenario = scenario_by_role.get(spec.role, scenario_by_role.get("*", "ok"))
         # A local model runs inside Claude Code, so it speaks Claude Code's stream.
-        dialect = "agy" if spec.engine == "agy" else "claude"
+        dialect = spec.engine if spec.engine in ("agy", "codex") else "claude"
         return [sys.executable, str(FAKE_CLI), dialect, scenario]
     return factory

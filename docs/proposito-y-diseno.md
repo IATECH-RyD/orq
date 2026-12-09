@@ -90,7 +90,8 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
   - `spec_review`: revisa una especificación antes de implementar;
   - `validator`: escribe pruebas contra la especificación, no contra la implementación.
 - **El revisor sombra.** Un revisor más barato que revisa la misma entrega en paralelo, en la mitad de los
-  tickets. No bloquea nada. Sirve para medir si un revisor barato habría visto lo mismo.
+  tickets y solo en la ronda 0 (`[evaluacion] sombra`, `sombra_rondas`). No bloquea nada. Sirve para medir si
+  un revisor barato habría visto lo mismo.
 - **orq.** Planifica, hace cumplir el orden, comprueba citas y compuertas, mide y avisa. orq no opina: todo lo
   que hace sin un modelo es determinista.
 
@@ -110,7 +111,10 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 4. **Compuertas.** Si la rama del proyecto avanzó, primero pone el trabajo al día encima de ella, para que se
    revise lo que de verdad se integrará. Después ejecuta las compuertas del perfil y del ticket.
 5. **Revisión ciega.** Si el revisor pide cambios con hallazgos bloqueantes de cita verificada, el ticket pasa
-   a corrección con esos hallazgos, hasta `max_rounds` (2 por defecto). Después, escala.
+   a corrección con esos hallazgos, hasta `max_rounds` (2 por defecto). Después, escala. Desde la ronda 1, el
+   mismo revisor retoma su conversación cuando su CLI lo permite. Recibe sus hallazgos anteriores (no lo que el
+   autor dijo de ellos) y, en `.orq/CAMBIOS.patch`, solo lo que cambió desde su revisión. Verifica primero lo
+   que pidió; fuera de eso solo informa de lo bloqueante o mayor.
 6. **Te espera.** La persona ve qué se hizo, cómo se revisó y cuánto costó.
 7. **Integración** en un solo commit, en una carpeta aparte. Pasa las compuertas de integración, avanza la
    rama solo si es *fast-forward* y luego ejecuta los pasos de cierre.
@@ -169,8 +173,11 @@ Se dicen aquí para que una revisión no las presente como un descubrimiento, y 
 resolverlas.
 
 1. **Coste por ticket.** Un ticket mediano leyó de 6 a 9 millones de tokens (sobre todo de caché) y costó entre
-   3 y 5 dólares de equivalente de API. Autor y revisor vuelven a leer el código desde cero.
+   3 y 5 dólares de equivalente de API. Desde la 0.11.1, el revisor de la ronda 1 en adelante retoma su sesión y
+   mira solo lo nuevo. Desde la 0.11.2, lo que el ticket nombra con `--context` el revisor lo consulta en su copia
+   en vez de leerlo entero. En la ronda 0, autor y revisor siguen leyendo el código cada uno por su cuenta.
    - ¿Qué contexto se podría compartir sin romper G3?
+   - ¿Retomar la sesión hace que el revisor se fije solo en sus hallazgos y deje pasar fallos nuevos?
 2. **Partir bien el trabajo depende del Maestro.** orq rinde con tickets bien cortados y verificables, y
    rinde menos con decisiones de arquitectura o con trabajo visual que necesita ir probando.
 3. **Depende del comportamiento interno de cada CLI** (formato de stream, hooks, modos de permisos), que
@@ -187,7 +194,7 @@ resolverlas.
    como la shell y solo admite una lista de caracteres y de órdenes. Es el punto más delicado: una opción que
    ejecuta programas o escribe (`--open-files-in-pager`, `-c core.fsmonitor=…`, `rg --pre`, `sort -o`), una
    regla de comillas de PowerShell que no se haya previsto o una ruta con rodeos podría saltárselo.
-8. **orq es grande:** unas 550 pruebas y una suite de unos 8 minutos. ¿Qué sobra?
+8. **orq es grande:** unas 610 pruebas y una suite de unos 9 minutos. ¿Qué sobra?
 9. **Windows primero.** Partes del manejo de procesos y de las rutas están probadas sobre todo en Windows.
 
 ## 10. Encargo para un revisor externo

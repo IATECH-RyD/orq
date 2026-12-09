@@ -15,7 +15,7 @@ import os
 import shutil
 
 from ..core import events as E
-from ..core.catalog import resolve_model
+from ..core.catalog import agy_env, resolve_model
 from ..core.events import Ev, shorten
 from .base import (
     MODE_AUTHOR,
@@ -74,7 +74,7 @@ class AgyAdapter:
         return shutil.which("agy")
 
     def environment(self, base: dict[str, str]) -> dict[str, str]:
-        return dict(base)
+        return agy_env(base)        # agy's own updater would flash a window: see core/catalog
 
     def build_argv(self, spec: RunSpec) -> list[str]:
         argv = [

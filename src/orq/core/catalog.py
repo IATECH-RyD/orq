@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 
 from .. import paths
 from ..config import EFFORTS
 from .labs import lab_of
+
+#: agy, when it checks for a newer version (every 15 minutes at most), starts a detached ``--bg-updater`` that
+#: runs ``agy --version`` in a console of its own: on Windows, with Windows Terminal as the default terminal, a
+#: window flashes on the screen even when there is nothing to update. Every agy orq starts runs with that check
+#: off ("1" is ignored: only "true" counts), and orq updates agy itself with ``agy update`` (update_agy).
+AGY_NO_AUTO_UPDATE = {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+AGY_UPDATE_EVERY_S = 24 * 3600
+
+
+def agy_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for an agy orq starts: ``base`` (by default this process's) with agy's own updater off."""
+    return {**(os.environ if base is None else base), **AGY_NO_AUTO_UPDATE}
 
 #: Claude Code has no command that lists models; these are its documented aliases.
 CLAUDE_MODELS: list[tuple[str, str]] = [
@@ -113,6 +129,7 @@ async def fetch_agy_models(timeout: float = 30) -> list[tuple[str, str]]:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=agy_env(), creationflags=NO_WINDOW,
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except (OSError, asyncio.TimeoutError):
@@ -123,6 +140,57 @@ async def fetch_agy_models(timeout: float = 30) -> list[tuple[str, str]]:
 
         atomic_write_text(_cache_file(), json.dumps({"ts": time.time(), "models": models}))
     return models
+
+
+def _agy_update_file():
+    return paths.data_dir() / "cache" / "agy-update.json"
+
+
+def agy_update_due(now: float | None = None) -> bool:
+    """Whether a day has gone by since orq last ran ``agy update`` (or it never did)."""
+    try:
+        last = float(json.loads(_agy_update_file().read_text(encoding="utf-8"))["ts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    return (time.time() if now is None else now) - last >= AGY_UPDATE_EVERY_S
+
+
+async def update_agy(timeout: float = 600) -> tuple[bool, bool, str]:
+    """Run ``agy update`` without a window: (it worked, it installed a newer version, what agy said).
+
+    The update runs in agy's foreground path, not the detached ``--bg-updater``: whatever it starts shares
+    this hidden console, so no window shows (checked on Windows 11 with agy 1.5.25)."""
+    exe = shutil.which("agy")
+    if not exe:
+        return False, False, "no encuentro agy en el PATH"
+    env = {k: v for k, v in os.environ.items() if k not in AGY_NO_AUTO_UPDATE}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe, "update",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env, creationflags=NO_WINDOW,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (OSError, asyncio.TimeoutError) as exc:
+        return False, False, f"agy update no terminó: {exc or 'tiempo agotado'}"
+    lines = [ln.strip() for ln in out.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    said = lines[-1] if lines else ""
+    ok = proc.returncode == 0
+    # agy 1.5.25 says "(You are) Already on the latest version.", or "Found new version X." and then
+    # "Update successful! Please restart agy."
+    newer = ok and "already on the latest" not in " ".join(lines).lower()
+    found = next((m.group(1) for ln in lines if (m := re.search(r"Found new version (\S+?)\.?$", ln))), None)
+    if newer and found:
+        said = f"versión {found}"
+    from .mailbox import atomic_write_text
+
+    try:
+        atomic_write_text(_agy_update_file(), json.dumps({"ts": time.time(), "ok": ok, "said": said}))
+    except OSError:
+        pass
+    return ok, newer, said or f"agy update terminó con código {proc.returncode}"
 
 
 def ollama_choices() -> list[ModelChoice]:

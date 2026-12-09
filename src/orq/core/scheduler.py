@@ -50,6 +50,9 @@ AUTHOR_GIT_TOOLS = [
 #: how long, after the real reviewer finished, the ticket waits for its shadow
 SHADOW_GRACE_S = 600
 
+#: engines whose adapter supports resuming a reviewer session across rounds (round 1+)
+RESUMABLE_REVIEW_ENGINES = frozenset({"claude", "agy", "codex"})
+
 
 class ShadowSkipped(Exception):
     """A shadow reviewer could not give its verdict: the ticket goes on as if it had never been there."""
@@ -809,6 +812,47 @@ class Scheduler:
                 return record.session_id
         return None
 
+    @staticmethod
+    def _prev_review_verdict(ticket: Ticket, review: ReviewReq) -> dict | None:
+        """Latest non-shadow verdict of this exact reviewer in an earlier round of the current attempt."""
+        if ticket.round <= 0:
+            return None
+        label = review.label()
+        for v in reversed(ticket.verdicts):
+            if not isinstance(v, dict):
+                continue
+            if v.get("mode") in ("shadow", "asset"):
+                continue
+            if str(v.get("attempt") or "") != "":
+                continue
+            if v.get("reviewer") != label:
+                continue
+            if int(v.get("round") or 0) < ticket.round:
+                return v
+        return None
+
+    def _last_review_session(self, ticket: Ticket, review: ReviewReq) -> str | None:
+        """Latest successful session of this exact reviewer (role, engine, model, effort) after any
+        reassignment or rescue, when its engine supports resuming."""
+        if review.engine not in RESUMABLE_REVIEW_ENGINES:
+            return None
+        rescued = ((ticket.explored or {}).get("rescued") or {}).get("at") or 0
+        reassigned = (ticket.reassigned or {}).get("at") or 0
+        cutoff = max(rescued, reassigned)
+        for record in reversed(ticket.runs):
+            if record.started < cutoff:
+                continue                    # runs before a reassignment or rescue cannot be resumed
+            if (
+                record.ok is True
+                and record.role == review.role
+                and record.engine == review.engine
+                and record.model == review.model
+                and (record.effort or None) == (review.effort or None)
+                and record.session_id
+            ):
+                return record.session_id
+        return None
+
     # -- research --------------------------------------------------------
 
     async def _research(self, ticket: Ticket) -> None:
@@ -968,6 +1012,9 @@ class Scheduler:
                     shutil.rmtree(target, ignore_errors=True)
             stat = ""
             touched: list[str] = []
+            prev_verdict: dict | None = None
+            has_changes = False
+            changes_stat = ""
             if diff:
                 patch = await gitops.diff_text(root, base, commit, exclude=patch_hidden)
                 (snapshot / ".orq").mkdir(exist_ok=True)
@@ -977,6 +1024,18 @@ class Scheduler:
                     from . import evidencia
                     (snapshot / ".orq" / "PRUEBAS.md").write_text(evidencia.render(now.evidence, now.evidence_skipped),
                                                                   encoding="utf-8", newline="\n")
+                if not shadow:
+                    prev_verdict = self._prev_review_verdict(now, review)
+                if prev_verdict is not None:
+                    prev_commit = str(prev_verdict.get("commit") or "").strip()
+                    if prev_commit and await gitops.rev_parse(root, prev_commit):
+                        try:
+                            changes_patch = await gitops.diff_text(root, prev_commit, commit, exclude=patch_hidden)
+                            (snapshot / ".orq" / "CAMBIOS.patch").write_text(changes_patch, encoding="utf-8", newline="\n")
+                            changes_stat = await gitops.diff_stat(root, prev_commit, commit, exclude=patch_hidden)
+                            has_changes = True
+                        except gitops.GitError:
+                            has_changes = False
                 stat = await gitops.diff_stat(root, base, commit, exclude=hidden)
                 touched = await gitops.changed_files(root, base or f"{commit}~1", commit)
             if review.engine == "agy":
@@ -985,15 +1044,51 @@ class Scheduler:
             ticket = self.hub.mailbox.get(ticket_id) if shadow else self._move(ticket_id, M.REVIEW)
             if not diff and ticket.target:
                 touched = [ticket.target]
-            reading = self._reading(ticket, review, "reviewer", touched)
-            brief = context.review_brief(ticket, review, self.hub.profile, stat=stat, has_diff=diff, reading=reading,
-                                         has_evidence=(snapshot / ".orq" / "PRUEBAS.md").is_file(), commit=commit)
-            outcome = await self._run_agent(ticket_id, review, brief, cwd=snapshot, mode=MODE_READONLY,
-                                            schema=VERDICT_SCHEMA, reading=reading, shadow=shadow)
+            has_evidence = (snapshot / ".orq" / "PRUEBAS.md").is_file()
+            followup = (
+                context.review_followup_section(prev_verdict, has_changes=has_changes, changes_stat=changes_stat)
+                if prev_verdict is not None else ""
+            )
+            resume_session = self._last_review_session(ticket, review) if prev_verdict is not None else None
+            if resume_session:
+                short_brief = context.review_followup_brief(
+                    ticket, review, prev_verdict=prev_verdict, has_changes=has_changes,
+                    commit=commit, changes_stat=changes_stat, has_evidence=has_evidence,
+                )
+                outcome = await self._run_agent(ticket_id, review, short_brief, cwd=snapshot, mode=MODE_READONLY,
+                                                schema=VERDICT_SCHEMA, reading=None, shadow=shadow,
+                                                resume=resume_session)
+                verdict = (
+                    (outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text))
+                    if outcome.ok else None
+                )
+                if not outcome.ok or not isinstance(verdict, dict) or "verdict" not in verdict:
+                    why = outcome.error if not outcome.ok else "no entregó un veredicto con el formato pedido"
+                    self.hub.note(f"{ticket_id}: no se pudo retomar la sesión de {review.role} "
+                                  f"({shorten(why, 120)}); se repite desde cero")
+                    reading = self._reading(ticket, review, "reviewer", touched)
+                    full_brief = context.review_brief(ticket, review, self.hub.profile, stat=stat, has_diff=diff,
+                                                      reading=reading, has_evidence=has_evidence, commit=commit,
+                                                      followup=followup)
+                    outcome = await self._run_agent(ticket_id, review, full_brief, cwd=snapshot, mode=MODE_READONLY,
+                                                    schema=VERDICT_SCHEMA, reading=reading, shadow=shadow)
+                    verdict = (
+                        (outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text))
+                        if outcome.ok else None
+                    )
+            else:
+                reading = self._reading(ticket, review, "reviewer", touched)
+                brief = context.review_brief(ticket, review, self.hub.profile, stat=stat, has_diff=diff, reading=reading,
+                                             has_evidence=has_evidence, commit=commit, followup=followup)
+                outcome = await self._run_agent(ticket_id, review, brief, cwd=snapshot, mode=MODE_READONLY,
+                                                schema=VERDICT_SCHEMA, reading=reading, shadow=shadow)
+                verdict = (
+                    (outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text))
+                    if outcome.ok else None
+                )
             if not outcome.ok:
                 fail(f"{review.role} no terminó: {outcome.error}")
                 return None, [], None
-            verdict = outcome.structured if isinstance(outcome.structured, dict) else _json_from_text(outcome.text)
             if not isinstance(verdict, dict) or "verdict" not in verdict:
                 fail(f"{review.role} no entregó un veredicto con el formato pedido")
                 return None, [], None
@@ -1032,6 +1127,9 @@ class Scheduler:
         """Launch the ticket's shadow reviewer next to the real one it follows, if it has one."""
         ticket = self.hub.mailbox.get(ticket_id)
         if not ticket.shadow or ticket.shadow.get("of") != review.label():
+            return None
+        follows = self.hub.profile.evaluacion.sombra_rondas
+        if follows > 0 and ticket.round >= follows:   # later rounds cost as much and measure little
             return None
         from .exploracion import shadow_req
 

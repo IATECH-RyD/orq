@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from ..config import MaestroSpec, Profile, RcSpec
-from ..core import events as E, models as M
+from ..core import catalog, events as E, models as M
 from ..core.events import Ev
 from ..core.hub import Hub, LaunchRefused
 from ..core.labs import badge
@@ -275,6 +275,22 @@ class Session:
         finally:
             self._gpu_reading = False
 
+    def _maybe_update_agy(self) -> None:
+        """Once a day, ``agy update`` in the open: every agy orq starts has its own updater off (core/catalog).
+
+        Not while an agy is working: the update replaces the executable it runs from."""
+        if not catalog.agy_update_due() or any(r.spec.engine == "agy" for r in list(self.hub.runs.values())):
+            return
+
+        async def go() -> None:
+            ok, newer, said = await catalog.update_agy()
+            if not ok:
+                self.hub.note(f"No se pudo actualizar agy: {said}")
+            elif newer:
+                self.hub.note(f"agy actualizado: {said}")
+
+        self._spawn(go())
+
     # -- running -----------------------------------------------------------------
 
     def stop(self) -> None:
@@ -287,7 +303,7 @@ class Session:
             self.hub.note("Tickets interrumpidos al cerrar la sesión anterior: " + ", ".join(interrupted)
                           + ". Devuélvelos a la cola si hacen falta.")
         self.remote.start()
-        last_quota = 0.0
+        last_quota = last_agy_update = 0.0
         ticks = 0
         try:
             while not self._stopping.is_set():
@@ -310,6 +326,9 @@ class Session:
                 if now - last_quota > 180:
                     last_quota = now
                     self._spawn(self.hub.refresh_agy_quota())
+                if now - last_agy_update > 3600:
+                    last_agy_update = now
+                    self._maybe_update_agy()
                 self.remote.tick()
                 try:
                     await asyncio.wait_for(self._stopping.wait(), timeout=1.0)
