@@ -4,6 +4,46 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.12.0 (2026-12-11)
+- **Poder pleno.** La persona te da, por unas horas y con un objetivo, todo lo que puede ella con orq
+  (`orq piloto pleno --horas 8 --objetivo "…"`; solo ella lo enciende y lo alarga, como mucho 24 h). Mientras
+  dura integras sea cual sea `by` (también lo reservado y lo que no tiene aprobación), puedes pedir el push
+  (`--publicar`), contestas decisiones y permisos y cambias claves sensibles del perfil. Cada condición que te
+  saltas lleva su `--motivo`, las compuertas siguen mandando y todo queda en `orq piloto pleno resumen`.
+  Apágalo con `orq piloto pleno off` cuando des el objetivo por cumplido. `orq status` dice si está activo.
+  La sesión de `orq remote` cuenta como el Maestro, no como la persona.
+- **Integrar todos.** `orq ticket integrate --todos` (`--plan` para verlo antes) calcula el orden de los tickets
+  que esperan, lo enseña y los integra de uno en uno; si una integración falla, el lote para ahí y lo dice.
+- **`orq pendientes`.** La lista de lo que le toca hacer a la persona vive en orq:
+  `orq pendientes poner "<paso 1>" "<paso 2>" …` la fija arriba en `orq status`, en la interfaz y en el teléfono,
+  y la persona marca cada paso. Ya no hace falta repetirla al final de cada respuesta.
+- **Artefactos.** `orq artefacto add <ruta> --titulo "…"` deja una copia de un documento (un plan, una preview)
+  para que la persona lo lea en la pestaña Artefactos de la app y la web, junto a lo que entregan los tickets,
+  con buscador. El mismo título otra vez es v02, v03… Quitar uno es solo de la persona.
+- **Auditoría del mismo laboratorio.** Cuando no queda otro laboratorio, `--mismo-laboratorio` en un
+  `audit_only` o un `spec_review` ejecuta la auditoría igualmente, marcada para siempre como NO independiente:
+  nunca cuenta como aprobación ni puntúa en `orq ranking`. Sin esa marca, la regla de otro laboratorio no cambia.
+- **Compuertas.** `orq ticket compuertas <id>` repite solo las compuertas de un ticket, sin turno del autor:
+  úsalo cuando falló por algo ajeno al cambio (una prueba inestable, la máquina cargada). Y con
+  `[integrate] reuse_gates = true` (apagado por defecto; se activa por proyecto) una compuerta que ya pasó sobre
+  ese mismo contenido no se repite al integrar.
+- **Reglas fijas para todo autor.** El encargo de cada autor ya trae, en cualquier proyecto: no dejar nada en
+  segundo plano, qué compuertas pasará orq al entregar (con su orden y lo que suelen tardar) y que corra solo las
+  pruebas de lo que tocó, que orq pone su rama al día, los archivos reservados a la persona, no copiar valores
+  privados y actualizar la documentación que su cambio altere. **Costumbre que sobra:** escribir eso en cada
+  encargo o en `author_rules`, y pedirle al autor la batería completa o poner su rama al día.
+- **El teléfono al día.** En la app y la web: una tarjeta del poder pleno (verlo, apagarlo y leer su resumen;
+  encenderlo desde el teléfono solo si la persona activó `pleno.phone_on`, y pide la huella), «Integrar todos»
+  y la lista «Te toca». Una auditoría del mismo laboratorio se ve aparte, nunca como aprobación.
+- **Dejó de pasar:**
+  - un autor que ponía su rama al día a mano escalaba por «archivos fuera del alcance» (orq no movía la base);
+  - al reanudar a un agente, el resultado vacío del aviso de una tarea en segundo plano se tomaba como su entrega;
+  - el aviso de un cerrojo liberado llegaba a proyectos a los que no les importaba;
+  - la interfaz lanzaba un error de temporizador al cerrarse;
+  - un motor sin sesión iniciada fallaba sin decir cuál era: ahora orq lo nombra.
+- `orq self-update` lanzado por un Maestro reabre las sesiones igual, pero la app nueva queda pendiente para que
+  la publique la persona (`orq rc app`); `orq self-update --estado` lo dice.
+
 ## 0.11.3 (2026-12-05)
 - **Ya no se abre una ventana de terminal cada cierto tiempo en Windows.** La abría la actualización automática
   de agy: cada ~15 minutos, al consultar `/quota`, agy lanzaba su actualizador aparte y este abría una consola

@@ -44,7 +44,7 @@ from .lock import pid_alive
 from .mailbox import Mailbox
 from .models import AgentReq, ReviewReq, Ticket
 from .quota import POOL_ANTHROPIC, POOL_GEMINI, POOL_LABEL, QuotaBoard, pool_for
-from .review import authorship, commit_text, lab_rule_violation
+from .review import NOT_INDEPENDENT, audit_independence, authorship, commit_text, lab_rule_violation
 
 #: states in which a ticket may be reassigned (everything except DONE, CANCELLED, MERGING and ACTIVE_STATES)
 ALLOWED_STATES = frozenset({
@@ -483,7 +483,9 @@ def reassign(
         spec_kind = ticket.kind == "spec_review"
         signed = {} if ticket.reviewed_model else labs_signing(commit_text(
             profile.root, None if spec_kind else ticket.target, ticket.base, ticket.target if spec_kind else None))
-        problem, _ = authorship(ticket.reviewed_model, new_req.model, signed)
+        # a same-lab audit stays one (its mark is never taken off): any lab may audit it; an independent audit is
+        # another ticket
+        problem, _ = audit_independence(ticket.same_lab_audit, ticket.reviewed_model, new_req.model, signed)
         if problem:
             raise ReassignError(problem)
         after = new_req.label()
@@ -575,6 +577,8 @@ def reassign(
     clean_motivo = " ".join((motivo or "").split())[:400]
     if ticket.kind in ("audit_only", "spec_review") or author_changed:
         note = f"reasignado de {before} a {after}: {clean_motivo}" if clean_motivo else f"reasignado de {before} a {after}"
+        if ticket.same_lab_audit:
+            note += f" (sigue siendo una auditoría {NOT_INDEPENDENT})"
         if ticket.kind not in ("audit_only", "spec_review") and reviews_changed and new_reviews:
             note += f" (revisor: {', '.join(r.label() for r in new_reviews)})"
         summary = f"{ticket.id} reasignado de {before} a {after}" + (
@@ -634,6 +638,7 @@ def reassign(
             fresh.merge_requested = False
             fresh.delivered_commit = None
         fresh.state = target_state
+        fresh.gates_again = False       # a ticket queued to repeat only its gates: the new agent gets its turn
         fresh.history.append(M.HistoryItem(state=target_state, by=by, note=note))
         saved = box.save(fresh)
 
@@ -870,7 +875,8 @@ def quota_suggestion(
             if spec.lab == UNKNOWN or spec.lab == current_lab:
                 continue
             if ticket.kind in ("audit_only", "spec_review"):
-                if ticket.reviewed_model and lab_rule_violation(ticket.reviewed_model, spec.model):
+                if (ticket.reviewed_model and not ticket.same_lab_audit
+                        and lab_rule_violation(ticket.reviewed_model, spec.model)):
                     continue
             elif target == "review":
                 if review_lab_conflict(author_model, spec.model, prior_models, signed):

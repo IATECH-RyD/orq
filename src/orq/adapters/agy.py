@@ -18,6 +18,7 @@ from ..core import events as E
 from ..core.catalog import agy_env, resolve_model
 from ..core.events import Ev, shorten
 from .base import (
+    AGENT_NEVER,
     MODE_AUTHOR,
     MODE_MAESTRO,
     MODE_READONLY,
@@ -59,7 +60,7 @@ READONLY_HOOK_SETTINGS = {"permissions": {"deny": ["write_file(*)", "edit_file(*
 
 AUTHOR_DENY = [agy_command_rule(c) for c in ("git push*", "git merge*", "git rebase*", "git reset --hard*",
                                               # what closes, approves, integrates or deletes is the person's
-                                              *(f"orq {command}*" for command in PERSON_ONLY))]
+                                              *(f"orq {command}*" for command in (*PERSON_ONLY, *AGENT_NEVER)))]
 #: the Maestro must be able to run `orq`, so its commands cannot be closed; only file writes are
 MAESTRO_SETTINGS = {"permissions": {"deny": ["write_file(*)"]}}
 #: a Maestro whose tools orq gates through its PreToolUse hook (core/agy_hook.py): writes and commands are

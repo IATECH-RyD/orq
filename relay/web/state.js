@@ -37,10 +37,17 @@ export const S = {
   auto: null,        // {resume, held: [{name, until, tickets, maestro}], pilot}: what orq does by itself (quota, autopilot)
   spend: null,
   notice: '',
+  // what an orq before these sends none of (null then, and the phone does not show them):
+  pleno: null,       // full power: {active, may_on, max_hours, trail, id, by, start, until, objective}
+  todo: null,        // «Te toca»: {rev, updated, note, steps: [{n, text, done, done_by, done_at}]}
+  batch: null,       // «Integrar todos»: {candidates, last: {batch, at, text, failed, stopped} | null}
   // -- derived from live events
   stream: '',        // the Maestro's text as it is being written
   agentLog: new Map(),   // agent id -> its recent live events
   full: new Map(),       // ticket id -> the whole ticket, as last answered by `ticket.get`
+  // -- artefacts (protocol §5 `artifact.list`)
+  artifactsMark: null,   // {count, last}: changes when the index on the PC changes
+  index: null,           // {rows, total, capped, mark, at, cached}: the index as last received (or kept on this phone)
 };
 
 const listeners = new Set();
@@ -146,9 +153,14 @@ function resetSession() {
   S.auto = null;
   S.spend = null;
   S.notice = '';
+  S.pleno = null;
+  S.todo = null;
+  S.batch = null;
   S.stream = '';
   S.agentLog = new Map();
   S.full = new Map();
+  S.artifactsMark = null;
+  S.index = null;
 }
 
 /** Start looking at another session: everything of the previous one goes. */
@@ -159,7 +171,10 @@ export function setSid(sid) {
   emit(['sid', 'snapshot', 'sessions']);
 }
 
-const STATE_KEYS = ['maestro', 'tickets', 'fleet', 'decisions', 'quota', 'spend', 'notice', 'auto'];
+const STATE_KEYS = ['maestro', 'tickets', 'fleet', 'decisions', 'quota', 'spend', 'notice', 'auto', 'pleno', 'todo', 'batch'];
+/** The keys that hold one object (or null), not a list. */
+const OBJECT_KEYS = new Set(['maestro', 'spend', 'auto', 'pleno', 'todo', 'batch']);
+const objectOr = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
 
 function list(value) {
   return Array.isArray(value) ? value : [];
@@ -180,8 +195,12 @@ function applySnapshot(m) {
   S.auto = m.auto || null;
   S.spend = m.spend || null;
   S.notice = m.notice || '';
+  S.pleno = objectOr(m.pleno);
+  S.todo = objectOr(m.todo);
+  S.batch = objectOr(m.batch);
   S.stream = '';
-  emit(['snapshot', ...STATE_KEYS, 'conversation']);
+  S.artifactsMark = m.artifacts || null;
+  emit(['snapshot', ...STATE_KEYS, 'conversation', 'artifacts']);
 }
 
 function applyState(m) {
@@ -189,11 +208,15 @@ function applyState(m) {
   for (const key of STATE_KEYS) {
     if (!(key in m)) continue;
     const value = m[key];
-    S[key] = key === 'maestro' || key === 'spend' || key === 'auto' ? (value || null)
+    S[key] = OBJECT_KEYS.has(key) ? objectOr(value)
       : key === 'notice' ? (value || '') : list(value);
     keys.push(key);
   }
   if (m.at) S.at = Number(m.at) || S.at;
+  if ('artifacts' in m) {
+    S.artifactsMark = m.artifacts || null;
+    keys.push('artifacts');
+  }
   if (keys.length) {
     S.cached = false;
     emit(keys);
@@ -315,6 +338,12 @@ export function apply(m) {
     default:
       break;
   }
+}
+
+/** Keep the index of artefacts an `artifact.list` answered (or this phone kept): `index` is told to the views. */
+export function keepIndex(index) {
+  S.index = index ? { ...index, at: index.at || Date.now() / 1000 } : null;
+  emit('index');
 }
 
 /** Keep the whole ticket a `ticket.get` answered, so the screen opens at once next time. */

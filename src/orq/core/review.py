@@ -121,6 +121,42 @@ def authorship(reviewed_model: str | None, reviewer_model: str, signed: dict[str
                   "de ningún modelo")
 
 
+#: an audit by a model of the author's own laboratory (``orq ticket new --mismo-laboratorio``), as it is shown
+NOT_INDEPENDENT = "NO independiente (mismo laboratorio)"
+#: the only kinds it may be asked for; the --review of an implement or a spike always needs another lab
+SAME_LAB_KINDS = ("audit_only", "spec_review")
+
+
+def same_lab_independence(written_by: str | None, reviewer_model: str, signed: dict[str, str]) -> str:
+    """The independence line of a same-lab audit: it is never independent, and it says why and who. It says «del
+    mismo laboratorio» only when orq knows they are; after a reassignment, or when nobody knows who wrote it, the
+    audit is still marked, but the line does not claim what it cannot tell."""
+    reviewer_lab = lab_of(reviewer_model)
+    if written_by:
+        who = f"escribió {written_by} ({lab_name(lab_of(written_by))})"
+        known = UNKNOWN not in (lab_of(written_by), reviewer_lab)
+        same = known and same_lab(written_by, reviewer_model)
+        apart = " de laboratorios distintos" if known and not same else ""
+    elif signed:
+        who = "los commits llevan la firma de " + ", ".join(lab_name(lab) for lab in signed)
+        same, apart = reviewer_lab != UNKNOWN and reviewer_lab in signed, ""
+    else:
+        who, same, apart = "no se sabe qué modelo lo escribió", False, ""
+    auditor = f"audita {reviewer_model} ({lab_name(reviewer_lab)})"
+    if same:
+        return f"{NOT_INDEPENDENT}: auditoría del mismo laboratorio pedida con --mismo-laboratorio; {who}, {auditor}"
+    return f"NO independiente: auditoría marcada con --mismo-laboratorio; {who}, {auditor}{apart}"
+
+
+def audit_independence(same_lab: bool, written_by: str | None, reviewer_model: str,
+                       signed: dict[str, str]) -> tuple[str | None, str]:
+    """``authorship`` for an audit_only or spec_review ticket: a same-lab audit is never refused, and is never
+    independent."""
+    if same_lab:
+        return None, same_lab_independence(written_by, reviewer_model, signed)
+    return authorship(written_by, reviewer_model, signed)
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
@@ -200,12 +236,14 @@ def _glob(path: str, pattern: str) -> bool:
     return False
 
 
-def render_verdict(ticket_title: str, reviewer: str, verdict: dict, checked: list[dict], independence: str = "") -> str:
-    """Markdown report of a verdict, with the citation check next to each finding."""
+def render_verdict(ticket_title: str, reviewer: str, verdict: dict, checked: list[dict], independence: str = "",
+                   marked: bool = False) -> str:
+    """Markdown report of a verdict, with the citation check next to each finding. ``marked``: a same-lab audit,
+    said next to the verdict so that an APPROVE never reads as an independent approval."""
     ok = [f for f in checked if f.get("citation") == "ok"]
     reviewer_model = reviewer.split(":", 1)[-1].split("@")[0]
     lines = [
-        f"# Veredicto: {verdict.get('verdict', '?')}",
+        f"# Veredicto: {verdict.get('verdict', '?')}" + (f" · auditoría {NOT_INDEPENDENT}" if marked else ""),
         "",
         f"- Ticket: {ticket_title}",
         f"- Revisor: {reviewer} ({lab_name(lab_of(reviewer_model))})",

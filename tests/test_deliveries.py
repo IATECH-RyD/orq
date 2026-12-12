@@ -114,6 +114,12 @@ def test_a_project_that_already_ignores_the_folder_is_left_alone_and_it_can_be_t
     assert deliveries.collect(repo, "", profile.state_dir, "T-1") == []
 
 
+def asked_to_integrate(hub: Hub, ticket_id: str) -> list[str]:
+    """Who asked to integrate the ticket, from its history. ``merge_requested`` is no good to wait for:
+    the scheduler takes the request on its next pass and sets it back to False."""
+    return [h.by for h in hub.mailbox.get(ticket_id).history if h.note == "integración pedida"]
+
+
 async def test_deliveries_open_from_the_ticket_and_it_can_be_integrated_from_there(repo, monkeypatch):
     opened: list[Path] = []
     shown: list[Path] = []
@@ -154,13 +160,13 @@ async def test_deliveries_open_from_the_ticket_and_it_can_be_integrated_from_the
         await until(pilot, lambda: isinstance(app.screen, ConfirmScreen))
         await pilot.press("enter")                      # a reflex Enter says no
         await until(pilot, lambda: not isinstance(app.screen, ConfirmScreen))
-        assert not app.hub.mailbox.get("T-001").merge_requested
+        assert asked_to_integrate(app.hub, "T-001") == []
         app.open_ticket("T-001")
         await until(pilot, lambda: isinstance(app.screen, TicketScreen))
         await pilot.press("down", "down", "enter")
         await until(pilot, lambda: isinstance(app.screen, ConfirmScreen))
         await pilot.press("down", "enter")              # yes
-        await until(pilot, lambda: app.hub.mailbox.get("T-001").merge_requested)
+        await until(pilot, lambda: asked_to_integrate(app.hub, "T-001") == ["humano"])      # once: only the yes asked
 
 
 def test_the_header_shows_the_week_and_a_ticket_its_cost(repo):

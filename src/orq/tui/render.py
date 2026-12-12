@@ -16,6 +16,7 @@ from ..core.fleet import AgentView, fmt_age, fmt_tokens
 from ..core.labs import LABS, UNKNOWN, lab_color, lab_name, lab_of
 from ..core.models import Decision, Ticket
 from ..core.quota import POOL_ANTHROPIC, POOL_LABEL, POOL_LOCAL, QuotaBoard, fmt_remaining
+from ..core.review import NOT_INDEPENDENT
 from . import brand
 
 STATE_STYLE = {
@@ -428,6 +429,9 @@ def ticket_card(ticket: Ticket) -> list[RenderableType]:
         t.append_text(lab_badge(review.lab))
         t.append(f" {review.label()} ({review.mode})")
         out.append(t)
+    if ticket.same_lab_audit:
+        out.append(Text(f"independencia: {NOT_INDEPENDENT}. Pedida con --mismo-laboratorio: no cuenta como revisión "
+                        f"de otro laboratorio ni como aprobación", style="bold yellow"))
     if ticket.target or ticket.base:
         out.append(Text(f"objetivo: {ticket.target or '-'}   base: {(ticket.base or '-')[:12]}", style="grey70"))
     if ticket.worktree:
@@ -436,9 +440,12 @@ def ticket_card(ticket: Ticket) -> list[RenderableType]:
         out.append(Text("criterios:", style="grey62"))
         out.extend(Text(f"  - {c}") for c in ticket.acceptance_criteria)
     for v in ticket.verdicts:
-        style = "green" if v.get("verdict") == "APPROVE" else "yellow"
+        # a same-lab audit's approval is no approval: never green, and said on the same line
+        style = "green" if v.get("verdict") == "APPROVE" and not ticket.same_lab_audit else "yellow"
         t = Text("veredicto ")
         t.append(str(v.get("verdict")), style=f"bold {style}")
+        if ticket.same_lab_audit:
+            t.append(f" ({NOT_INDEPENDENT})", style="bold yellow")
         t.append(f" de {v.get('reviewer')}: {v.get('findings')} hallazgos, {v.get('verified')} con cita verificada")
         out.append(t)
         if v.get("summary"):
@@ -471,6 +478,35 @@ def ticket_card(ticket: Ticket) -> list[RenderableType]:
         stamp = time.strftime("%H:%M:%S", time.localtime(item.ts))
         out.append(Text(f"  {stamp} {M.STATE_LABEL.get(item.state, item.state):<15} {item.note}"))
     return out
+
+
+def pendientes_panel(lista) -> Text:
+    """The panel «Te toca» (core/pendientes.py): what the person has to do, each step with its number in the list
+    (what ``orq pendientes hecho <n>`` takes). Built from ``Text``, never from markup: a step is plain text."""
+    pending = lista.pending()
+    done = lista.done_count()
+    head = Text()
+    head.append(" TE TOCA ", style="bold black on #d7a000")
+    head.append(f"  {len(pending)} por hacer", style="bold")
+    if done:
+        head.append(f" · {done} hecho{'s' if done > 1 else ''}", style="grey62")
+    head.append("   F7: marcar o abrir", style="grey62")
+    out = Text()
+    out.append_text(head)
+    for step in pending:
+        out.append("\n")
+        out.append(f" {step.n:>2}. ", style="bold #d7a000")
+        out.append(step.text)
+    return out
+
+
+def pendientes_option(step) -> Text:
+    """One line of the dialog that marks steps: done ones struck through."""
+    label = Text()
+    label.append("[x] " if step.done else "[ ] ", style="#5fd787" if step.done else "bold #d7a000")
+    label.append(f"{step.n}. ", style="grey62")
+    label.append(step.text, style="strike grey62" if step.done else "")
+    return label
 
 
 def decision_line(decision: Decision) -> str:

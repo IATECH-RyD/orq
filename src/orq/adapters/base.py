@@ -22,13 +22,20 @@ MODE_MAESTRO = "maestro"      # reads the project and drives orq; never edits
 #: report is enough, with the autopilot on (core/autopilot.py ``may_accept``). They go into PERSON_ONLY so that
 #: every engine's deny rules for agents (built from it) close them too; ``cli._person_only`` lets the Maestro by.
 #: Raising a ticket's budget too, within its ceiling and with a reason (core/presupuesto.py), and moving a ticket
-#: to another engine (core/reassign.py)
-MAESTRO_ONLY = ("ticket aceptar", "ticket budget", "ticket reasignar")
+#: to another engine (core/reassign.py), and repeating only a ticket's gates without its author (core/compuertas.py)
+#: Publishing an artefact for the person (core/artefactos.py): an agent's things go to its ticket's attachments
+MAESTRO_ONLY = ("ticket aceptar", "ticket budget", "ticket reasignar", "artefacto add", "ticket compuertas")
 
 PERSON_ONLY = ("ticket approve", "ticket close", "ticket cancel", "ticket integrate", "worktree remove",
                "worktree prune", "decision answer", "rc",
                # switching the autopilot on would widen an agent's own permissions (core/autopilot.py)
-               "piloto", *MAESTRO_ONLY)
+               "piloto",
+               # what was left for the person to read is the person's to take away (core/artefactos.py)
+               "artefacto quitar", *MAESTRO_ONLY)
+
+#: ``orq`` subcommands an agent of a ticket never runs, but that are not in PERSON_ONLY because the Maestro and the
+#: person run some of them (core/caller.py ``pendientes_refusal``): the list of what the person has to do
+AGENT_NEVER = ("pendientes",)
 
 #: built-in tools by what the agent is for (names as Claude Code spells them)
 READ_TOOLS = ("Read", "Grep", "Glob")

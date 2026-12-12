@@ -29,7 +29,15 @@ def autopilot(hub) -> bool:
 
 
 def autopilot_of(profile) -> bool:
-    """The same, from a process that has the profile but no hub (``orq ticket aceptar``)."""
+    """The same, from a process that has the profile but no hub (``orq ticket aceptar``). While full power is on
+    (core/pleno.py) it counts as on; when it ends, it is again what the person left it at."""
+    from . import pleno
+
+    return person_autopilot(profile) or pleno.active_of(profile) is not None
+
+
+def person_autopilot(profile) -> bool:
+    """The autopilot as the person left it, without counting full power."""
     return bool(profile.load_session().get(KEY))
 
 
@@ -38,13 +46,16 @@ def autopilot_of(profile) -> bool:
 ACCEPTABLE_KINDS = ("research", "audit_only", "spec_review")
 
 
-def may_accept(profile, ticket, caller: str) -> str | None:
+def may_accept(profile, ticket, caller: str, *, own_project: bool = True) -> str | None:
     """Why ``orq ticket aceptar`` may not close this ticket for this caller, or None when it may.
 
     With the autopilot on, the Maestro may close a read-only ticket that escalated because its agent lacked a
     permission, when the report it delivered is there: what was blocked was secondary. Nothing else: a ticket
     that writes code, one stopped for any other reason, or one without a report stays the person's, and so
-    does everything with the autopilot off. The person may always (they could approve it anyway)."""
+    does everything with the autopilot off. The person may always (they could approve it anyway).
+
+    ``own_project``: False for the Maestro of another project (``-C``). Full power counts as the autopilot only for
+    the Maestro of its own project (core/pleno.py); for that one, only the person's autopilot counts."""
     from . import caller as callers, context, models as M
 
     if caller not in (callers.PERSON, callers.MAESTRO):
@@ -60,22 +71,33 @@ def may_accept(profile, ticket, caller: str) -> str | None:
     report = context.delivered_report(ticket.delivery)
     if not context.substantial_report(report):
         return f"{ticket.id} no tiene un informe entregado que baste: lo decide la persona."
-    if caller == callers.MAESTRO and not autopilot_of(profile):
+    if caller == callers.MAESTRO and not (autopilot_of(profile) if own_project else person_autopilot(profile)):
         return (f"El piloto automático está apagado: cerrar {ticket.id} lo decide la persona. Cuéntale qué entregó el "
                 f"informe y qué quedó bloqueado; desde «Te esperan» puede cerrarlo (Aprobar) o concederle el permiso.")
     return None
 
 
 def set_autopilot(hub, on: bool) -> None:
+    """Switching the autopilot off switches full power off too (core/pleno.py), as ``orq piloto off`` does."""
     hub.profile.save_session(**{KEY: bool(on)})
+    if not on:
+        from . import pleno
+
+        ended = pleno.turn_off(hub.profile.state_dir, by="humano", why="se apagó el piloto automático")
+        if ended is not None:
+            pleno.announce_end(hub.profile, ended, wait=False)
 
 
 def autopilot_in(state_dir: Path) -> bool:
     """The same, read from a process that only has the state folder (the agy hook)."""
+    from . import pleno
+
     try:
-        return bool(json.loads((Path(state_dir) / "session.json").read_text(encoding="utf-8")).get(KEY))
+        if json.loads((Path(state_dir) / "session.json").read_text(encoding="utf-8")).get(KEY):
+            return True
     except (OSError, ValueError, AttributeError):
         return False
+    return pleno.active_in(state_dir) is not None
 
 
 async def apply_to_running(hub, on: bool) -> int:

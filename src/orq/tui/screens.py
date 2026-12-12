@@ -8,13 +8,13 @@ from rich.markdown import Markdown
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from ..config import MaestroSpec
-from ..core import deliveries, models as M
+from ..core import deliveries, models as M, pendientes
 from ..core.catalog import ModelChoice, model_tag
 from ..core.conversations import Conversation
 from ..core.events import shorten
@@ -262,7 +262,12 @@ class AdoptScreen(_Dialog):
 
 
 class ConfirmScreen(_Dialog):
-    """A yes/no question. Returns ``True`` only on an explicit yes."""
+    """A yes/no question. Returns ``True`` only on an explicit yes. A long question (the plan of «Integrar todos»)
+    scrolls, and the answers always stay on screen."""
+
+    DEFAULT_CSS = """
+    ConfirmScreen VerticalScroll { height: auto; max-height: 60vh; }
+    """
 
     def __init__(self, question: str, yes: str = "Sí", no: str = "No") -> None:
         super().__init__()
@@ -270,7 +275,8 @@ class ConfirmScreen(_Dialog):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(self.question, classes="title")
+            with VerticalScroll():
+                yield Static(self.question, classes="title", markup=False)
             yield OptionList(Option(self.no, id="no"), Option(self.yes, id="yes"))
 
     def on_mount(self) -> None:
@@ -305,6 +311,74 @@ class InboxScreen(_Dialog):
     def _selected(self, event: OptionList.OptionSelected) -> None:
         kind, _, item_id = str(event.option.id).partition(":")
         self.dismiss((kind, item_id))
+
+
+class PendientesScreen(_Dialog):
+    """«Te toca» (core/pendientes.py): every step of the list, to mark as done (Enter) or take back, and to open the
+    ticket or the decision it names (O). It stays open while the person marks steps; it returns
+    ``("abrir", "T-001")`` / ``("abrir", "D-001")`` or ``None``."""
+
+    BINDINGS = [("escape", "cancel", "Cerrar"), ("o", "open_named", "Abrir")]
+
+    def __init__(self, state_dir: Path) -> None:
+        super().__init__()
+        self.state_dir = state_dir
+        self._list = pendientes.Lista()
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Te toca", classes="title")
+            yield Static("", id="pend-note", classes="hint")
+            yield OptionList(id="pend-steps")
+            yield Static("Enter marca el paso como hecho (otra vez, lo deshace) · O abre el ticket o la decisión que "
+                         "nombra · Esc cierra", classes="hint")
+
+    def on_mount(self) -> None:
+        self._fill()
+        self.query_one(OptionList).focus()
+
+    def _fill(self, keep: int | None = None) -> None:
+        self._list = pendientes.load(self.state_dir)
+        steps = self.query_one(OptionList)
+        steps.clear_options()
+        for step in self._list.steps:
+            steps.add_option(Option(render.pendientes_option(step), id=str(step.n)))
+        note = self.query_one("#pend-note", Static)
+        note.update(Text(self._list.note or ("" if self._list.steps else "Nada pendiente."), style="italic"))
+        if self._list.steps:
+            if keep is None:
+                keep = next((s.n - 1 for s in self._list.steps if not s.done), 0)
+            steps.highlighted = min(keep, len(self._list.steps) - 1)
+
+    def _current(self) -> pendientes.Step | None:
+        index = self.query_one(OptionList).highlighted
+        if index is None or not 0 <= index < len(self._list.steps):
+            return None
+        return self._list.steps[index]
+
+    @on(OptionList.OptionSelected)
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        step = self._list.steps[event.option_index] if event.option_index < len(self._list.steps) else None
+        if step is None:
+            return
+        try:
+            # by the list that was on screen: if the Maestro put a new one meanwhile nothing is marked (the person
+            # would be marking a step she did not read)
+            pendientes.mark(self.state_dir, [step.n], by="humano", done=not step.done, rev=self._list.rev)
+        except pendientes.PendientesError as exc:
+            self.app.notify(str(exc), severity="warning", markup=False, timeout=8)
+        self._fill(keep=step.n - 1)
+        changed = getattr(self.app, "pendientes_changed", None)
+        if changed is not None:
+            changed()
+
+    def action_open_named(self) -> None:
+        step = self._current()
+        named = pendientes.named_in(step.text) if step is not None else []
+        if not named:
+            self.app.notify("Este paso no nombra ningún ticket (T-NNN) ni decisión (D-NNN).", markup=False, timeout=5)
+            return
+        self.dismiss(("abrir", named[0]))
 
 
 class DecisionScreen(_Dialog):
@@ -349,17 +423,20 @@ class TicketScreen(_Dialog):
     ACTIONS = {
         "deliveries": "Ver entregas y adjuntos",
         "integrate": "Integrar en la rama del proyecto (un commit, compuertas, sin push)",
+        "integrate_all": "Integrar todos",
         "approve": "Aprobar y cerrar el ticket (sin integrar)",
         "requeue": "Devolver a la cola (se reanuda donde quedó)",
         "cancel": "Cancelar el ticket",
         "close": "Cerrar esta ventana",
     }
 
-    def __init__(self, ticket: Ticket, delivered: int = 0) -> None:
+    def __init__(self, ticket: Ticket, delivered: int = 0, waiting: int = 0) -> None:
         super().__init__()
         self.ticket = ticket
         #: how many reports and attachments it has: they open from here
         self.delivered = delivered
+        #: how many tickets «Integrar todos» would look at (core/lote.py ``count``): offered from two on
+        self.waiting = waiting
 
     def compose(self) -> ComposeResult:
         t = self.ticket
@@ -373,12 +450,15 @@ class TicketScreen(_Dialog):
                 allowed.append("approve")
             if t.kind in ("implement", "spike") and t.state in (M.AWAITING_HUMAN, M.ESCALATED) and not t.merge_requested:
                 allowed.append("integrate")
+                if self.waiting >= 2:
+                    allowed.append("integrate_all")
             if t.state in (M.AWAITING_HUMAN, M.ESCALATED, M.INTERRUPTED, M.FAILED, M.PAUSED_QUOTA, M.DRAFT):
                 allowed.append("requeue")
             if t.state not in M.TERMINAL_STATES:
                 allowed.append("cancel")
             allowed.append("close")
-            yield OptionList(*[Option(self.ACTIONS[a] + (f" ({self.delivered})" if a == "deliveries" else ""), id=a)
+            counts = {"deliveries": self.delivered, "integrate_all": self.waiting}
+            yield OptionList(*[Option(self.ACTIONS[a] + (f" ({counts[a]})" if a in counts else ""), id=a)
                                for a in allowed])
 
     def on_mount(self) -> None:
@@ -467,6 +547,7 @@ datos en filas, más densa. **F6** cambia entre las dos.
 | **F4** | Ampliar o reducir la conversación con el Maestro (en la tabla, el registro) |
 | **F5** | Volver a medir las cuotas |
 | **F6** | Cambiar entre esquema y tabla |
+| **F7** | «Te toca»: lo que el Maestro dice que tienes que hacer. Enter marca un paso como hecho; O abre el ticket o la decisión que nombra |
 | **Tab** | Recorrer el Maestro, los tickets y sus agentes |
 | **Flechas** | Izquierda y derecha cambian de columna; arriba y abajo, de tarjeta |
 | **Enter** | Sobre un agente: su detalle (actividad, archivos, cómo retomarlo). Sobre un ticket: ver sus entregas y adjuntos (informes, capturas, GIF), integrarlo en la rama del proyecto, aprobarlo, devolverlo a la cola o cancelarlo |

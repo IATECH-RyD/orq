@@ -19,7 +19,10 @@ from ..config import NotifySpec, Profile
 
 #: moment -> the tag ntfy shows as an emoji
 TAGS = {"awaiting": "white_check_mark", "escalated": "warning", "failed": "x", "decision": "question", "test": "bell",
-        "quota": "hourglass_flowing_sand", "resumed": "arrow_forward", "done": "checkered_flag"}
+        "quota": "hourglass_flowing_sand", "resumed": "arrow_forward", "done": "checkered_flag", "pleno": "zap"}
+#: moments told whatever ``[notify] events`` lists: a test, and the end of full power (core/pleno.py), whose summary
+#: is the only control the person keeps over what the Maestro did with it
+ALWAYS_TOLD = ("test", "pleno")
 
 _TOAST = r"""
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
@@ -91,7 +94,7 @@ def send(profile: Profile, event: str, title: str, body: str, ticket: str = "", 
     """Tell the person, if the profile asks for this kind of moment. Never raises and, unless ``wait``,
     never makes the caller wait for a network."""
     spec = profile.notify
-    if not spec.active or (event != "test" and event not in spec.events):
+    if not spec.active or (event not in ALWAYS_TOLD and event not in spec.events):
         return
     from .events import redact
     full, body = f"orq · {profile.name}: {title}", redact(body)

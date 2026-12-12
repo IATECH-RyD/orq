@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from .models import Decision, Ticket
 from .permissions import ALLOW, DENY
+from .review import NOT_INDEPENDENT
 
 URGENT = "urgente"      # someone is stopped, or something broke: it sounds
 NORMAL = "normal"       # it can wait: it arrives quietly
@@ -44,6 +45,9 @@ class Notice:
     decision: str = ""
     answers: tuple[str, ...] = ()
     free: bool = False
+    #: an artefact the notice opens (core/artefactos.py): its id and its main file, as the index names it
+    artifact: str = ""
+    artifact_name: str = ""
 
 
 def cut(text: str, limit: int) -> str:
@@ -79,6 +83,10 @@ def model_name(model: str) -> str:
     return name.split("@", 1)[0]
 
 
+#: what a ticket that repeated only its gates says of the notes its author has not read (core/scheduler.py)
+_UNREAD = re.compile(r"Quedan? \d+ notas? para el autor sin leer")
+
+
 def reason(note: str) -> str:
     """A history note as a person reads it: no paths, no commands, no engine labels."""
     text = str(note or "")
@@ -108,12 +116,14 @@ def _verdict_line(ticket: Ticket) -> str:
     if not last:
         return ""
     who = model_name(str(last.get("reviewer") or "")) or "el revisor"
+    # a same-lab audit says so wherever its verdict is told: it is no independent review
+    mark = f" en una auditoría {NOT_INDEPENDENT}" if ticket.same_lab_audit else ""
     verified = int(last.get("verified") or 0)
     if last.get("verdict") == "APPROVE":
         left = "" if not verified else (", queda 1 hallazgo menor" if verified == 1 else f", quedan {verified} hallazgos menores")
-        return f"Aprobado por {who}{left}."
+        return f"Aprobado por {who}{mark}{left}."
     if last.get("verdict") == "REQUEST_CHANGES":
-        return f"{who} pide cambios."
+        return f"{who} pide cambios{mark}."
     return ""
 
 
@@ -134,7 +144,11 @@ def for_ticket(ticket: Ticket, note: str = "") -> Notice | None:
             return Notice("awaiting", f"{'Integrado' if integrated else 'No se integró'}: {name}",
                           _with_code(reason(note), ticket.id), NORMAL if integrated else URGENT, ticket.id, ticket.id)
         title = f"Listo para integrar: {name}" if approved and ticket.kind in ("implement", "spike") else f"Te espera: {name}"
-        return Notice("awaiting", title, _with_code(verdict or reason(note), ticket.id), NORMAL, ticket.id, ticket.id)
+        text = verdict or reason(note)
+        unread = _UNREAD.search(note or "")
+        if unread and unread[0] not in text:
+            text = f"{text} {unread[0]}." if text else f"{unread[0]}."      # after a repetition of its gates
+        return Notice("awaiting", title, _with_code(text, ticket.id), NORMAL, ticket.id, ticket.id)
     if state == "ESCALATED":
         permission = "pide permiso" in (note or "")
         title = f"Falta un permiso: {name}" if permission else f"Atascado: {name}"
@@ -212,6 +226,21 @@ def for_decision(decision: Decision, wait_minutes: int = 30) -> Notice:
 def for_reply(text: str) -> Notice:
     """The Maestro answered while nobody was looking: its first words, as plain text."""
     return Notice("reply", "Maestro", cut(plain(text), TEXT_MAX), NORMAL, "reply")
+
+
+def for_artifact(artefact) -> Notice:
+    """Something was left for the person to read: its name, and what is expected of the person if it says so."""
+    whom = "El Maestro te deja" if artefact.by == "maestro" else "Publicado"
+    text = cut(plain(artefact.note), TEXT_MAX) if artefact.note else "Ábrelo en Artefactos."
+    return Notice("artifact", cut(f"{whom}: {artefact.label}", TITLE_MAX), text, NORMAL, artefact.id,
+                  artifact=artefact.id, artifact_name=artefact.main)
+
+
+def for_pleno(kind: str, device_name: str, until_text: str, objective: str) -> Notice:
+    """A phone switched full power on or extended it (core/pleno.py): every phone hears it, and it sounds."""
+    done = "encendido" if kind == "encendido" else "alargado"
+    text = f"Desde «{device_name}», hasta el {until_text}." + (f" Objetivo: {objective}" if objective else "")
+    return Notice("pleno", cut(f"Poder pleno {done}", TITLE_MAX), cut(plain(text), TEXT_MAX), URGENT, "pleno")
 
 
 def for_quota(moment: str, title: str, text: str, pool: str = "") -> Notice:

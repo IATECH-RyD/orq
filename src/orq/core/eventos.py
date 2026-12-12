@@ -8,7 +8,8 @@ messages. Now:
   message there, and so does ``orq say`` when that project's session is already open (it used to refuse). The
   session hands each message to its Maestro.
 - **Eventos.** The session watches what a Maestro used to poll for and tells it in one message: a lock someone
-  else held (the CI takes ``unity``) is free again; a permission request has waited more than 10 minutes.
+  else held (the CI takes ``unity``) is free again, if this project cares about that lock; a permission request
+  has waited more than 10 minutes.
 """
 
 from __future__ import annotations
@@ -53,6 +54,23 @@ def take(state_dir: Path) -> list[dict]:
     return out
 
 
+def relevant_locks(profile, tickets, locks_needed) -> set[str]:
+    """The locks whose release is worth a turn of this project's Maestro: locks are shared by every project on
+    the computer. Those the project declares (its own and its gates') and those an open ticket needs.
+    ``locks_needed`` is ``Scheduler.locks_needed``: the ticket's own, plus those of ``[integrate]`` only while it
+    waits to be integrated."""
+    from . import locks
+    from .models import TERMINAL_STATES
+
+    names = list(profile.locks)
+    for gate in profile.gates.values():
+        names += gate.locks
+    for ticket in tickets:
+        if ticket.state not in TERMINAL_STATES:
+            names += locks_needed(ticket)
+    return {locks.norm(n) for n in names if n.strip()}
+
+
 class Watcher:
     """What changed since it last looked: locks freed, permissions waiting too long."""
 
@@ -61,7 +79,8 @@ class Watcher:
         self.holds: dict[str, dict] | None = None
         self.told_permissions: set[str] = set()
 
-    def events(self, state_dir: Path, now: float | None = None) -> list[str]:
+    def events(self, state_dir: Path, now: float | None = None, *, wanted: set[str]) -> list[str]:
+        """``wanted``: the locks this project cares about (``relevant_locks``); other releases are not told."""
         from . import locks
         from .mailbox import DecisionStore
 
@@ -71,8 +90,8 @@ class Watcher:
         if self.holds is not None:
             for name, before in self.holds.items():
                 holder = str(before.get("holder") or "")
-                if name in holds or holder.startswith(f"orq {self.project} "):
-                    continue                # still held, or it was one of this project's own tickets
+                if name in holds or name not in wanted or holder.startswith(f"orq {self.project} "):
+                    continue                # still held, nothing to this project, or one of its own tickets had it
                 since = time.strftime("%H:%M", time.localtime(float(before.get("since") or now)))
                 out.append(f"el cerrojo «{name}» quedó libre (lo tenía {holder} desde las {since}"
                            + (f", para {before.get('purpose')}" if before.get("purpose") else "") + ")")

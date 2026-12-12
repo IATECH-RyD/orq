@@ -618,6 +618,45 @@ def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: s
     )
 
 
+def _general_rules(ticket: Ticket, profile: Profile) -> str:
+    """The rules every author gets in every project, built from what orq knows of the project and of the ticket (they
+    used to be written, one stumble at a time, in a project's ``author_rules``). Each appears only when it applies."""
+    from . import compuertas
+
+    out = ("- No dejes nada corriendo en segundo plano ni termines tu turno con una orden a medias: orq toma el final "
+           "de tu turno como tu entrega. Corre las pruebas en primer plano y espera su resultado.\n")
+    gates = compuertas.named(ticket, profile.gates)
+    if gates:
+        usual = compuertas.usual_seconds(profile.state_dir)
+        parts = []
+        for name in gates:
+            spec = profile.gates.get(name)
+            if spec is None:
+                continue                # the scheduler stops the ticket on a gate the profile lacks; nothing to tell
+            notes = []
+            if spec.when:
+                notes.append("solo si el cambio toca " + ", ".join(f"`{w}`" for w in spec.when))
+            if name in usual:
+                notes.append("tarda " + compuertas.about(usual[name]))
+            parts.append(f"`{name}`" + (f" ({'; '.join(notes)})" if notes else ""))
+        if parts:
+            out += ("- Al entregar, orq pasa estas compuertas, en este orden: " + ", ".join(parts) + ". No las ejecutes "
+                    "enteras por tu cuenta: corre solo las pruebas de lo que tocaste y di en tu entrega cuáles.\n")
+    if profile.integrate.catch_up:
+        out += ("- orq pone tu rama al día sobre la rama del proyecto antes de las compuertas: no hagas rebase ni merge "
+                "por tu cuenta salvo que te lo pidan.\n")
+    reserved = [r.strip() for r in profile.integrate.reserved if r.strip()]
+    if reserved:
+        out += ("- Estos archivos los cambia solo la persona: " + ", ".join(f"`{r}`" for r in reserved) + ". No los "
+                "toques; si tu cambio los necesita (una versión, una línea de novedades), dilo en tu entrega con el "
+                "texto que propones.\n")
+    out += ("- No copies valores privados (claves, tokens, contraseñas, datos personales) en commits ni en tu entrega: "
+            "describe de qué tipo son.\n"
+            "- Si tu cambio altera algo que describe la documentación del proyecto (README, docs: una orden, una "
+            "opción, un comportamiento), actualízala en el mismo cambio.\n")
+    return out
+
+
 def author_brief(ticket: Ticket, profile: Profile, worktree: str, branch: str, reading: Reading | None = None,
                  engine: str = "claude") -> str:
     scope = ""
@@ -641,6 +680,7 @@ def author_brief(ticket: Ticket, profile: Profile, worktree: str, branch: str, r
         "- Si algo del encargo es ambiguo, elige la opción más conservadora y dilo en la entrega.\n"
         "- No arranques ComfyUI ni Ollama ni uses su API: si hace falta generar un recurso, dilo en la entrega.\n"
         f"{reports}"
+        + _general_rules(ticket, profile)
         + "".join(f"- {rule.strip()}\n" for rule in profile.author_rules if rule.strip())
         + _ask_dont_work_around(_author_tools(profile, engine), live=engine in ("claude", "agy"))
         + "\n## Entrega\n"

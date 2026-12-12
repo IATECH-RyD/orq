@@ -116,7 +116,11 @@ class Mailbox(_JsonStore):
         tickets.sort(key=lambda t: t.created)
         return tickets
 
-    def transition(self, ticket_id: str, new_state: str, note: str = "", by: str = "orq") -> Ticket:
+    def transition(self, ticket_id: str, new_state: str, note: str = "", by: str = "orq",
+                   gates_again: bool = False) -> Ticket:
+        """Move a ticket by the transitions table. Back in the queue it is its author's turn (a requeue, a rescue,
+        the phone...), unless ``gates_again`` (``orq ticket compuertas``, core/compuertas.py) or it only paused:
+        a repetition of its gates cut by its reviewer's quota or a lock goes on as such."""
         ticket = self.get(ticket_id)
         if new_state == ticket.state:
             return ticket
@@ -132,6 +136,8 @@ class Mailbox(_JsonStore):
             # The person asked to integrate what they were shown. If the ticket goes anywhere else first
             # (back to its author, cancelled), that request is void: what comes back is other work.
             ticket.merge_requested = False
+        if new_state == "QUEUED" and ticket.state not in ("PAUSED_QUOTA", "WAITING_LOCK"):
+            ticket.gates_again = gates_again
         ticket.state = new_state
         ticket.history.append(HistoryItem(state=new_state, by=by, note=note))
         return self.save(ticket)

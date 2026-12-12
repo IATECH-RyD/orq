@@ -125,3 +125,25 @@ def test_the_open_session_takes_the_change_and_tells_the_person(juego, monkeypat
     assert hub.profile.integrate.locks == ["main"]
     assert any("El Maestro cambió el perfil" in n and "revertir 1" in n for n in notes)
     capsys.readouterr()
+
+
+def test_who_may_switch_full_power_on_from_a_phone_is_the_persons_alone_even_against_full_power(juego, monkeypatch, capsys):
+    """Audit T-049 (A1): ``[pleno] phone_on`` widens who grants full power; the Maestro never changes it."""
+    from orq.core import pleno
+
+    state = load_profile(juego).state_dir
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    said = run(juego, "perfil", "cambiar", "pleno.phone_on", "true", "--por", "para encenderlo desde el móvil")
+    assert "solo la persona" in said and not DecisionStore(state / "decisions").pending()
+    pleno.turn_on(state, by="humano", hours=2, objective="todo")
+    assert "solo la persona" in run(juego, "perfil", "cambiar", "pleno.phone_on", "true", "--por", "para encenderlo desde el móvil")
+    assert load_profile(juego).pleno.phone_on is False and not pleno.records(state)[1:]     # nothing on the trail
+    # the person does it, and the Maestro cannot undo it either
+    monkeypatch.delenv("ORQ_MODE")
+    assert run(juego, "perfil", "cambiar", "pleno.phone_on", "true", "--por", "lo enciendo desde el móvil").startswith("ok 0")
+    assert load_profile(juego).pleno.phone_on is True
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    n = P.history(load_profile(juego))[-1]["n"]
+    assert "solo la persona" in run(juego, "perfil", "revertir", str(n), "--por", "mejor apagarlo de nuevo")
+    assert load_profile(juego).pleno.phone_on is True
+    capsys.readouterr()

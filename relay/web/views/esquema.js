@@ -545,8 +545,8 @@ export function mount(root, ctx) {
     const withFiles = S.tickets.filter((t) => t.files > 0);
     if (withFiles.length) {
       const total = withFiles.reduce((n, t) => n + t.files, 0);
-      tailBox.append(h('a', { class: 'row-link', href: route('entregas') }, icon('box'),
-        h('span', { class: 'row-t', text: 'Entregas' }),
+      tailBox.append(h('a', { class: 'row-link', href: route('artefactos') }, icon('sheets'),
+        h('span', { class: 'row-t', text: 'Artefactos' }),
         h('span', { class: 'row-s', text: `${total} ${total === 1 ? 'archivo' : 'archivos'} en ${withFiles.length} ${withFiles.length === 1 ? 'ticket' : 'tickets'}` }),
         icon('chevron')));
     }

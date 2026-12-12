@@ -590,6 +590,31 @@ async def test_a_branch_left_behind_is_put_on_top_of_main_or_stops_with_what_cla
     assert git(worktree, "rev-parse", "HEAD") == head and git(worktree, "status", "--porcelain") == ""
 
 
+@pytest.mark.parametrize("how", ["merge", "rebase"])
+async def test_a_branch_its_author_put_on_top_of_main_by_hand_is_checked_against_main(repo, how):
+    """The author merged or rebased main by hand: what main brought (other tickets' files, outside this ticket's
+    --allow) was counted as the ticket's own and the author was told to undo it."""
+    from conftest import git
+
+    hub, scheduler = hub_for(repo, {"autor": "author"})
+    hub.mailbox.create(implement_ticket(reviews=[], max_rounds=0, scope=Scope(allowed_write_globs=["nuevo_*"])))
+    first = await scheduler.run_ticket("T-001")
+    assert first.state == M.AWAITING_HUMAN, first.history[-1].note
+    worktree, base = Path(first.worktree), first.base
+    (repo / "otro").mkdir()
+    (repo / "otro" / "de_otro_ticket.txt").write_text("de main\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "otro ticket integrado")
+    tip = git(repo, "rev-parse", "HEAD")
+    if how == "merge":
+        git(worktree, "merge", "-q", "--no-edit", tip)
+    else:
+        git(worktree, "rebase", "-q", tip)
+    reason, details = await scheduler._gates(hub.mailbox.get("T-001"), worktree, base)
+    assert reason is None, (reason, details)
+    assert hub.mailbox.get("T-001").base == tip
+
+
 async def test_a_closed_ticket_leaves_its_card_for_orq_to_learn_from(repo, monkeypatch):
     from orq.core import retro
 

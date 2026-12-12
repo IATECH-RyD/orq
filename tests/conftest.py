@@ -19,10 +19,19 @@ def orq_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def as_the_person(monkeypatch):
+    """Every test starts as the person: none inherits the identity of the process that runs the suite (a gate runs
+    it with ``ORQ_MODE=gate``, an agent's shell with its own; core/caller.py). A test that wants one sets it."""
+    for key in ("ORQ_MODE", "ORQ_ROLE", "ORQ_PROJECT", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+
 from orq.core import catalog as _catalog  # noqa: E402
 
 #: the real one, for the tests that exercise it with a fake process
 REAL_UPDATE_AGY = _catalog.update_agy
+REAL_LOGIN_ARGV = _catalog._login_argv
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +42,15 @@ def no_real_agy_update(monkeypatch):
     async def skipped(timeout: float = 600):
         return True, False, "Already on the latest version."
     monkeypatch.setattr(catalog, "update_agy", skipped)
+
+
+@pytest.fixture(autouse=True)
+def no_real_login_check(monkeypatch):
+    """``orq models`` and ``orq ticket new`` ask each CLI whether it has a session: never the real ones from a
+    test, whose answers would depend on the computer that runs the suite."""
+    from orq.core import catalog
+
+    monkeypatch.setattr(catalog, "_login_argv", lambda engine, env: None)
 
 
 class FakeCard:

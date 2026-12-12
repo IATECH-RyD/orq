@@ -6,7 +6,7 @@ import time
 
 import pytest
 from conftest import fake_argv
-from textual.widgets import DataTable, Input, RichLog
+from textual.widgets import DataTable, Input, RichLog, Static
 
 from orq.config import MaestroSpec, load_profile
 from orq.core import fleet as F, models as M
@@ -15,6 +15,7 @@ from orq.core.hub import Hub
 from orq.core.maestro import MAESTRO_ID
 from orq.core.models import AgentReq, Decision, Ticket
 from orq.tui.app import OrqApp
+from orq.tui.schema import SchemaView
 from orq.tui.screens import ConfirmScreen, DecisionScreen, InboxScreen, MaestroPicker, TicketScreen
 
 SIZE = (150, 44)
@@ -122,6 +123,86 @@ async def test_models_that_may_bill_ask_for_confirmation(repo):
         assert app.maestro_spec.label() == "claude:fable@xhigh"
 
 
+#: what on_mount hands to set_interval, apart from the scheduler's _tick
+DRAWING = ("_refresh_fleet", "_pulse_links", "_refresh_tickets", "_refresh_pendientes", "action_refresh_quota")
+
+
+def record_work(app, monkeypatch) -> list[str]:
+    """What the timers ask for: the scheduler's turn, the links' animation and what they spawn."""
+    ran: list[str] = []
+    monkeypatch.setattr(app.scheduler, "tick", lambda: ran.append("tick"))
+    monkeypatch.setattr(SchemaView, "animate_links", lambda self: ran.append("links"))
+    monkeypatch.setattr(app, "_spawn", lambda coro: (ran.append(coro.__name__), coro.close()))
+    return ran
+
+
+@pytest.mark.parametrize("leaving", ["the widgets are gone", "exit was asked for"])
+async def test_a_late_timer_does_not_fail_while_the_app_closes(repo, monkeypatch, leaving):
+    app = make_app(repo, no_maestro=True, view="schema")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        ran = record_work(app, monkeypatch)
+        if leaving == "the widgets are gone":
+            await app.screen.remove_children()   # what Textual does on the way out, before it stops the timers
+        else:
+            app.exit()
+        ran.clear()                              # no await from here on: only the calls below
+        app._first_ticket_pass = True            # or _refresh_tickets returns before it touches the screen
+        for name in DRAWING:
+            getattr(app, name)()
+        # the quota draws on no widget: it is only left out once the app has ended
+        assert ran == (["go"] if leaving == "the widgets are gone" else [])
+        if leaving == "exit was asked for":
+            app._tick()
+            assert ran == []
+
+
+async def test_the_scheduler_does_not_depend_on_any_widget(repo, monkeypatch):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        ran = record_work(app, monkeypatch)
+        await app.screen_stack[0].query_one("#header").remove()
+        assert not app._can_draw()               # a widget the drawing needs is missing, and the app is alive
+        ran.clear()
+        app._tick()
+        assert "tick" in ran
+
+
+async def test_while_orq_stops_its_agents_the_screen_goes_on_drawing(repo, monkeypatch):
+    app = make_app(repo, no_maestro=True, view="schema")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        ran = record_work(app, monkeypatch)
+        app._quitting = True                     # _close_everything is waiting for the agents
+        app.hub.mailbox.create(Ticket(id="T-001", kind="research", title="mirar algo",
+                                      author=AgentReq(model="opus", role="investigador")))
+        app._last_notice = "deteniendo los agentes"
+        app._refresh_fleet()
+        assert "deteniendo los agentes" in str(app.query_one("#header", Static).render())
+        app._refresh_tickets()
+        assert app.query_one("#tickets", DataTable).row_count == 1
+        ran.clear()
+        app._pulse_links()
+        app.action_refresh_quota()
+        app._tick()                              # leaving: nothing new is launched
+        assert ran == ["links", "go"]
+
+
+async def test_a_timer_still_lets_other_errors_through(repo, monkeypatch):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+
+        def broken():
+            raise RuntimeError("otro fallo")
+
+        with monkeypatch.context() as patch:     # no await inside: the real timer cannot run into it
+            patch.setattr(app.hub.mailbox, "mtimes", broken)
+            with pytest.raises(RuntimeError, match="otro fallo"):
+                app._refresh_tickets()
+
+
 async def test_queued_ticket_runs_and_shows_in_both_tables(repo):
     app = make_app(repo, no_maestro=True)
     async with app.run_test(size=SIZE) as pilot:
@@ -184,3 +265,207 @@ async def test_quit_asks_first_when_agents_are_working(repo, monkeypatch):
     async with again.run_test(size=SIZE) as pilot:
         await pilot.pause(0.3)
         assert again.hub.mailbox.get("T-001").state == M.INTERRUPTED
+
+
+# -- «Te toca» (core/pendientes.py): the list of what the person has to do, pinned on the main screen -------------
+
+from orq.core import pendientes  # noqa: E402
+
+
+def panel(app) -> Static:
+    return app.query_one("#pendientes", Static)
+
+
+def panel_text(app) -> str:
+    return panel(app).render().plain if panel(app).display else ""
+
+
+def put_steps(app, *steps: str, by: str = "maestro") -> None:
+    """What the Maestro does from its terminal: another process writes the file."""
+    pendientes.put(app.hub.state_dir, list(steps), by=by)
+
+
+async def test_the_panel_is_hidden_without_steps_and_shows_them_numbered_when_there_are(repo):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.3)
+        assert not panel(app).display
+        put_steps(app, "Ahora: instala el APK", "Cuando te avise: prueba el login con T-012")
+        await until(pilot, lambda: panel(app).display, timeout=5)      # no restart: the timer saw the file change
+        text = panel_text(app)
+        assert "TE TOCA" in text and "2 por hacer" in text
+        assert " 1. Ahora: instala el APK" in text and " 2. Cuando te avise: prueba el login con T-012" in text
+        dump = screen_lines(app)                                       # the screen as text: under the header, over the tables
+        assert dump.index(next(line for line in dump if "TE TOCA" in line)) < dump.index(
+            next(line for line in dump if "Ticket" in line and "Estado" in line))
+
+
+def screen_lines(app) -> list[str]:
+    """What the screen shows, as text: the SVG a screenshot gives, back to lines."""
+    import html
+    import re
+
+    svg = app.export_screenshot()
+    rows: dict[float, list[tuple[float, str]]] = {}
+    for x, y, body in re.findall(r'<text[^>]*?x="([\d.]+)" y="([\d.]+)"[^>]*>(.*?)</text>', svg):
+        rows.setdefault(float(y), []).append((float(x), html.unescape(body).replace("\xa0", " ")))
+    return ["".join(t for _, t in sorted(parts)).rstrip() for _, parts in sorted(rows.items())]
+
+
+@pytest.mark.parametrize("view", ["table", "schema"])
+async def test_notices_and_messages_do_not_cover_or_move_the_panel(repo, view):
+    app = make_app(repo, {"*": "ok"}, maestro=MaestroSpec.parse("claude:opus@high"), view=view)
+    async with app.run_test(size=SIZE) as pilot:
+        put_steps(app, "Ahora: aprueba T-001", "Luego: contesta D-001")
+        await until(pilot, lambda: panel(app).display, timeout=5)
+        before = panel(app).region
+        assert before.y >= 5 and before.height >= 3              # right under the header
+        # notices of tickets and locks, and a conversation with the Maestro that fills its log
+        for number in range(1, 6):
+            app.hub.mailbox.create(Ticket(id=f"T-00{number}", kind="research", title=f"aviso {number}",
+                                          author=AgentReq(model="opus", role="investigador"), state=M.AWAITING_HUMAN))
+        for number in range(60):
+            app.hub.note(f"cerrojo {number} liberado")
+        await pilot.press(*"hola")
+        await pilot.press("enter")
+        await until(pilot, lambda: "respuesta 1" in log_text(app))
+        await pilot.pause(2.5)
+        assert panel(app).display and panel(app).region == before
+        assert "Ahora: aprueba T-001" in panel_text(app) and "Luego: contesta D-001" in panel_text(app)
+        assert any("Ahora: aprueba T-001" in line for line in screen_lines(app))
+        await pilot.press("f4")                                  # zoom on the conversation: the panel stays
+        await pilot.pause(0.3)
+        assert panel(app).display and panel(app).region == before
+
+
+async def test_marking_a_step_updates_the_panel_and_it_goes_away_with_the_last_one(repo):
+    from orq.tui.screens import PendientesScreen
+
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        put_steps(app, "uno", "dos", "tres")
+        await until(pilot, lambda: panel(app).display, timeout=5)
+        await pilot.press("f7")
+        await until(pilot, lambda: isinstance(app.screen, PendientesScreen))
+        await pilot.press("enter")                               # the first step still to do: «uno»
+        await pilot.pause(0.3)
+        steps = pendientes.load(app.hub.state_dir).steps
+        assert [s.done for s in steps] == [True, False, False] and steps[0].done_by == "humano"
+        assert isinstance(app.screen, PendientesScreen)          # stays open to mark the next
+        text = panel_text(app)
+        assert "2 por hacer" in text and "1 hecho" in text and " uno" not in text and " 2. dos" in text
+        await pilot.press("down", "down", "enter")               # «tres» (the cursor kept the row it was on)
+        await pilot.press("up", "enter")                         # «dos»
+        await pilot.pause(0.3)
+        assert all(s.done for s in pendientes.load(app.hub.state_dir).steps)
+        assert not panel(app).display                            # nothing left to do: the panel is gone
+        await pilot.press("enter")                               # on a done step Enter takes it back
+        await pilot.pause(0.3)
+        assert panel(app).display and "1 por hacer" in panel_text(app)
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, PendientesScreen))
+
+
+async def test_a_change_made_from_outside_shows_without_restarting(repo):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        put_steps(app, "primero")
+        await until(pilot, lambda: "primero" in panel_text(app), timeout=5)
+        put_steps(app, "segundo", "tercero")                     # replaced
+        await until(pilot, lambda: "segundo" in panel_text(app) and "primero" not in panel_text(app), timeout=5)
+        pendientes.mark(app.hub.state_dir, [1], by="humano")     # marked from `orq pendientes hecho 1`
+        await until(pilot, lambda: "1 por hacer" in panel_text(app) and "segundo" not in panel_text(app), timeout=5)
+        pendientes.clear(app.hub.state_dir, by="maestro")
+        await until(pilot, lambda: not panel(app).display, timeout=5)
+
+
+async def test_the_list_is_there_when_orq_opens(repo):
+    pendientes.put(load_profile(repo).state_dir, ["de antes"], by="maestro")
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.3)
+        assert panel(app).display and "de antes" in panel_text(app)
+
+
+@pytest.mark.parametrize("content", ["", '{"steps": [{"text": "a", "do', "[1]", "\x00\x01"])
+async def test_a_corrupt_file_does_not_break_the_interface(repo, content):
+    path = load_profile(repo).state_dir / pendientes.FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(2.5)                                   # several timer turns on the broken file
+        assert not panel(app).display
+        assert "lista de pendientes" in log_text(app) and log_text(app).count("lista de pendientes") == 1
+        await pilot.press("f7")                                  # still opens, and says why there is nothing
+        await pilot.pause(0.3)
+        assert app.screen.query_one("#pend-note", Static).render().plain.startswith("la lista de pendientes")
+        await pilot.press("escape")
+        put_steps(app, "ya sí")                                  # a new list repairs it
+        await until(pilot, lambda: panel(app).display and "ya sí" in panel_text(app), timeout=5)
+
+
+async def test_a_step_that_names_a_ticket_or_a_decision_opens_it(repo):
+    from orq.tui.screens import PendientesScreen
+
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        app.hub.mailbox.create(Ticket(id="T-001", kind="research", title="listo", author=AgentReq(model="opus"),
+                                      state=M.AWAITING_HUMAN))
+        app.hub.decisions.save(Decision(id="D-001", question="¿Rodar o esquivar?", options=["rodar", "esquivar"]))
+        put_steps(app, "Aprueba T-001", "Contesta D-001", "Sin ningún id", "Mira T-077")
+        await until(pilot, lambda: panel(app).display, timeout=5)
+        await pilot.press("f7")
+        await until(pilot, lambda: isinstance(app.screen, PendientesScreen))
+        await pilot.press("o")                                   # T-001
+        await until(pilot, lambda: isinstance(app.screen, TicketScreen))
+        await pilot.press("escape")
+        await pilot.press("f7")
+        await until(pilot, lambda: isinstance(app.screen, PendientesScreen))
+        await pilot.press("down", "o")                           # D-001
+        await until(pilot, lambda: isinstance(app.screen, DecisionScreen))
+        await pilot.press("escape")
+        await pilot.press("f7")
+        await until(pilot, lambda: isinstance(app.screen, PendientesScreen))
+        await pilot.press("down", "down", "o")                   # no id: says so and stays
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, PendientesScreen)
+        await pilot.press("down", "o")                           # T-077 does not exist: says so, opens nothing
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, (TicketScreen, DecisionScreen))
+
+
+async def test_a_step_is_plain_text_in_the_panel(repo):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        put_steps(app, "[bold red]hola[/] [link=http://x]pulsa[/link] [")
+        await until(pilot, lambda: panel(app).display, timeout=5)
+        assert "[bold red]hola[/] [link=http://x]pulsa[/link] [" in panel_text(app)
+        await pilot.press("f7")
+        await pilot.pause(0.3)
+        assert "[bold red]hola[/]" in app.screen.query_one("#pend-steps").get_option_at_index(0).prompt.plain
+
+
+async def test_f7_without_steps_opens_nothing(repo):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.3)
+        await pilot.press("f7")
+        await pilot.pause(0.3)
+        assert len(app.screen_stack) == 1 and not panel(app).display
+
+
+async def test_a_mark_on_a_list_replaced_meanwhile_is_not_applied(repo):
+    from orq.tui.screens import PendientesScreen
+
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        put_steps(app, "viejo uno", "viejo dos")
+        await until(pilot, lambda: panel(app).display, timeout=5)
+        await pilot.press("f7")
+        await until(pilot, lambda: isinstance(app.screen, PendientesScreen))
+        put_steps(app, "nuevo uno", "nuevo dos")                 # the Maestro replaced it while the dialog was open
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        assert not any(s.done for s in pendientes.load(app.hub.state_dir).steps)
+        assert "nuevo uno" in app.screen.query_one("#pend-steps").get_option_at_index(0).prompt.plain

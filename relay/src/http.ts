@@ -83,13 +83,15 @@ export interface App {
 }
 
 /** What a page of the web client may do: load its own files and talk to its own relay, and nothing
- * else. No inline script, no foreign anything, no frame around it. `connect` is where it may connect:
- * itself and, spelled out for the browsers that do not take `'self'` to cover it, its own WebSocket. */
+ * else. No inline script, no foreign anything, no frame around it, and no frame of its own that loads
+ * anything (the preview's frame is painted from here and never navigates: web/preview.js). `connect` is
+ * where it may connect: itself and, spelled out for the browsers that do not take `'self'` to cover
+ * it, its own WebSocket. */
 export function staticCsp(origin: string | null): string {
   const socket = origin === null ? "" : ` ${origin.replace(/^http/, "ws")}`;
   return (
     "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; " +
-    `connect-src 'self'${socket}; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+    `connect-src 'self'${socket}; worker-src 'self'; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
   );
 }
 /** The browser features the client uses, for itself only: the microphone (voice) and the door's keys.

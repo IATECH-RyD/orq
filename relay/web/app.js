@@ -21,6 +21,7 @@ import * as ticket from './views/ticket.js';
 import * as agente from './views/agente.js';
 import * as esperan from './views/esperan.js';
 import * as entregas from './views/entregas.js';
+import * as artefactos from './views/artefactos.js';
 import * as cuotas from './views/cuotas.js';
 import * as sesiones from './views/sesiones.js';
 
@@ -36,16 +37,20 @@ const VIEWS = {
   esperan: { mount: esperan.mount, tab: 'esperan', title: 'Te esperan' },
   cuotas: { mount: cuotas.mount, tab: 'cuotas', title: 'Cuotas y coste' },
   sesiones: { mount: sesiones.mount, tab: 'sesiones', title: 'Sesiones' },
-  entregas: { mount: entregas.mount, title: 'Entregas', up: 'esquema' },
+  artefactos: { mount: artefactos.mount, tab: 'artefactos', title: 'Artefactos' },
+  entregas: { mount: entregas.mount, title: 'Entregas', up: 'artefactos' },
   ticket: { mount: ticket.mount, title: 'Ticket', up: 'esquema' },
   agente: { mount: agente.mount, title: 'Agente', up: 'esquema' },
-  archivo: { mount: entregas.mountViewer, title: 'Entrega', up: 'entregas' },
+  archivo: { mount: entregas.mountViewer, title: 'Entrega', up: 'artefactos' },
 };
 
+// Six tabs: on a narrow phone each one has about 64 px, and «Conversación» does not fit in that at a readable
+// size: there it says «Chat» (the fourth field), and every tab keeps its whole name for screen readers.
 const TABS = [
   ['esquema', 'schema', 'Esquema'],
-  ['conversacion', 'chat', 'Conversación'],
+  ['conversacion', 'chat', 'Conversación', 'Chat'],
   ['esperan', 'inbox', 'Te esperan'],
+  ['artefactos', 'sheets', 'Artefactos'],
   ['cuotas', 'gauge', 'Cuotas'],
   ['sesiones', 'devices', 'Sesiones'],
 ];
@@ -297,8 +302,9 @@ function gate() {
 
 function buildNav() {
   clear(el.nav);
-  for (const [name, iconName, label] of TABS) {
-    const item = h('a', { class: 'tab', href: hashOf(name) }, h('span', { class: 'tab-i' }, icon(iconName)), h('span', { class: 'tab-l', text: label }));
+  for (const [name, iconName, label, short] of TABS) {
+    const item = h('a', { class: 'tab', href: hashOf(name), 'aria-label': label }, h('span', { class: 'tab-i' }, icon(iconName)),
+      h('span', { class: 'tab-l', 'aria-hidden': 'true' }, short ? [h('span', { class: 'tab-full', text: label }), h('span', { class: 'tab-short', text: short })] : label));
     if (name === 'esperan') {
       badge = h('span', { class: 'tab-badge', hidden: true });
       item.firstChild.append(badge);
@@ -428,7 +434,8 @@ function notice(m) {
   const seconds = noticeSeconds();
   if (!(seconds > 0)) return;
   const text = [m.title, m.text].filter(Boolean).join(' · ') || 'Algo te espera.';
-  const open = m.ticket ? () => go('ticket', String(m.ticket)) : m.event === 'reply' ? () => go('conversacion') : () => go('esperan');
+  const open = m.artifact && m.name ? () => go('archivo', String(m.artifact), String(m.name))
+    : m.ticket ? () => go('ticket', String(m.ticket)) : m.event === 'reply' ? () => go('conversacion') : () => go('esperan');
   toast(text, { kind: 'info', action: { label: 'Abrir', run: open }, ms: seconds * 1000 });
 }
 

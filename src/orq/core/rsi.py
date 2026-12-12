@@ -252,6 +252,8 @@ def reviewer_notes(profile: Profile) -> list[str]:
     except Exception:
         return []
     for ticket in tickets:
+        if ticket.same_lab_audit:           # not independent: no measure of a reviewer
+            continue
         for v in ticket.verdicts:
             if v.get("mode") == "asset":
                 continue
@@ -307,7 +309,22 @@ def propose(profile: Profile, proposals: list[Proposal]) -> list[Proposal]:
     return proposals
 
 
-def apply(profile: Profile, pid: str, by: str) -> str:
+def _person_answered(profile: Profile, proposal: Proposal) -> bool:
+    """Whether the person already answered this proposal's decision (an answer of the Maestro's is not theirs)."""
+    from .mailbox import DecisionStore
+
+    try:
+        decision = DecisionStore(profile.state_dir / "decisions").get(proposal.decision)
+    except Exception:
+        return False
+    return (decision.state != "asked" and bool(decision.answer)
+            and not str(decision.answered_by or "").startswith("maestro"))
+
+
+def apply(profile: Profile, pid: str, by: str, pleno=None) -> str:
+    """``pleno``: the Maestro's full power (core/pleno.py). Then it applies a proposal that is the person's as the
+    person would, on the trail first (raises ``pleno.TrailError`` when it cannot be written) and listed as still in
+    force after the power ends."""
     from . import memory, perfil
 
     proposal = next((p for p in known(profile) if p.id.upper() == pid.upper()), None)
@@ -315,11 +332,32 @@ def apply(profile: Profile, pid: str, by: str) -> str:
         raise perfil.PerfilError(f"no hay ninguna propuesta {pid} (orq rsi las lista)")
     if proposal.state != "abierta":
         raise perfil.PerfilError(f"{proposal.id} ya está {proposal.state}")
-    if proposal.person:
+    if proposal.person and pleno is not None and by == "maestro" and not _person_answered(profile, proposal):
+        # what the person already answered is theirs and is respected below; this is only for what still waits
+        from . import pleno as P
+        from .mailbox import DecisionStore
+
+        c = proposal.change or {}
+        what = (f"memoria: {proposal.memory[:120]}" if proposal.memory
+                else f"perfil: {c.get('key')} ({c.get('op')} {perfil.value_text(c.get('value'))})")
+        # a memory stays in force after the power ends just as a key of the profile does
+        P.record(profile.state_dir, pleno, "rsi", f"aplica {proposal.id}: {what}"[:300], motivo=proposal.why,
+                 decision=proposal.decision or "", lasting=what[:300])
+        by = P.BY
+        store = DecisionStore(profile.state_dir / "decisions")
+        try:
+            decision = store.get(proposal.decision)
+            if decision.state == "asked":
+                decision.answer, decision.answered_by, decision.state = "Aplicar", P.BY, "applied"
+                decision.answer_note = "aplicada con el poder pleno"
+                store.save(decision)
+        except Exception:
+            pass                        # the proposal is applied all the same; the trail says so
+    elif proposal.person:
         from .mailbox import DecisionStore
 
         decision = DecisionStore(profile.state_dir / "decisions").get(proposal.decision)
-        if not decision.answer or decision.answered_by == "maestro":
+        if not decision.answer or str(decision.answered_by or "").startswith("maestro"):
             raise perfil.PerfilError(f"{proposal.id} es de la persona ({proposal.decision}); espera su respuesta")
         if not decision.answer.lower().startswith("aplicar"):
             proposal.state = "descartada"

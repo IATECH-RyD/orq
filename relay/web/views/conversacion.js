@@ -8,6 +8,8 @@ import { markdown } from '../md.js';
 import { labBadge, modelEl, agentPill, updateAgentPill, ticketPill, whoLine, kindLabel, toast, emptyState } from '../ui.js';
 import { openMaestroMenu, openMaestroPicker } from './maestro.js';
 import { route } from './esquema.js';
+import { fileRoute } from './ticket.js';
+import { vLabel } from '../artefactos.js';
 
 const FOLD_OVER = 4;
 const DRAFT_KEY = 'orq.draft';
@@ -249,7 +251,15 @@ export function mount(root, ctx) {
         push(h('div', { class: 'say' }, markdown(data.text), stamp(ev.ts)));
       }
     } else if (kind === 'status') {
-      if (data.orq) mention(ev.summary, line('note', '— ' + (ev.summary || ''), ev.ts));
+      const art = data.artifact;
+      if (data.orq && art && typeof art === 'object' && /^A-\d{3,}$/.test(String(art.id || '')) && art.name) {
+        // the Maestro published something to read: touching it opens it (orq artefacto add)
+        push(h('a', { class: 'conv-art', href: fileRoute(String(art.id), String(art.name)) },
+          h('span', { class: 'conv-art-i' }, icon('sheets')),
+          h('span', { class: 'conv-art-t' }, h('b', { text: String(art.title || art.id) + ' ' + vLabel(art.version) }),
+            h('span', { text: 'Artefacto publicado · tócalo para leerlo' })),
+          stamp(ev.ts), icon('chevron')));
+      } else if (data.orq) mention(ev.summary, line('note', '— ' + (ev.summary || ''), ev.ts));
       else if (data.status === 'compact') line('note', '— contexto compactado', ev.ts);
     } else if (kind === 'error' || kind === 'retry') {
       line('bad', '! ' + (ev.summary || (kind === 'retry' ? 'reintento' : 'error')), ev.ts);

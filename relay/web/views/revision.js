@@ -13,7 +13,7 @@
 
 import { h, icon, clear, shorten } from '../dom.js';
 import { labBadge, modelEl } from '../ui.js';
-import { VERDICT } from '../labs.js';
+import { SAME_LAB_TEXT, verdictLabel } from '../audit.js';
 
 const SEV = [['blocker', 'bloqueante', 'bloqueantes', 'bad'], ['major', 'importante', 'importantes', 'warn'], ['minor', 'menor', 'menores', 'dim']];
 const SEV_RANK = { blocker: 0, major: 1, minor: 2 };
@@ -82,7 +82,10 @@ const counts = (r) => {
  * The panel. `ctx` gives `reviewerOf(v)` (who reviewed, with lab and model) and `fileHref(name)` (the
  * viewer of a delivery, or '' when the PC did not list it).
  */
-export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null }) {
+export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null, notIndependent = false }) {
+  // an APPROVE of the author's own lab is not shown as one (audit.js): its chip and its head say so
+  const marked = { same_lab_audit: notIndependent === true };
+  const verdictOf = (r) => verdictLabel(r.verdict, marked);
   const rounds = roundsOf(full).slice().sort((a, b) => (a.round ?? 0) - (b.round ?? 0));
   const box = h('div', { class: 'rv' });
   if (!rounds.length) return box;
@@ -95,7 +98,7 @@ export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null }) {
   box.append(chips, body);
 
   function chip(r, i) {
-    const [label, cls] = VERDICT[r.verdict] || [String(r.verdict || '?'), 'dim'];
+    const [label, cls] = verdictOf(r);
     const n = counts(r);
     const on = !comparing && i === pick;
     return h('button', {
@@ -122,7 +125,7 @@ export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null }) {
   // -- one round -----------------------------------------------------------
 
   function roundView(r) {
-    const [label, cls] = VERDICT[r.verdict] || [String(r.verdict || '?'), 'dim'];
+    const [label, cls] = verdictOf(r);
     const req = reviewerOf(r);
     const n = counts(r);
     const out = h('div', { class: 'rv-round' });
@@ -130,6 +133,9 @@ export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null }) {
       h('strong', { class: 'v-chip', text: label.toLowerCase() }),
       h('span', { class: 'req' }, labBadge(req.lab, req.lab_name), modelEl(req.model, req.effort, req.lab)),
       h('span', { class: 'rv-r', text: 'ronda ' + (r.round ?? '?') })));
+    if (notIndependent === true && r.verdict === 'APPROVE') {
+      out.append(h('p', { class: 'v-samelab', role: 'note' }, icon('warn'), h('span', { text: SAME_LAB_TEXT + '.' })));
+    }
     if (r.summary) out.append(foldText(r.summary, 'rv-sum'));
 
     // the criteria, with how many hold
@@ -221,7 +227,7 @@ export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null }) {
       const rest = n.total - n.blocker - n.major - n.minor;
       if (rest > 0) bar.append(h('i', { class: 'tone-dim', vars: { '--n': rest } }));
       bar.style.width = (n.total / max) * 100 + '%';
-      const [label, cls] = VERDICT[r.verdict] || [String(r.verdict || '?'), 'dim'];
+      const [label, cls] = verdictOf(r);
       return h('div', { class: 'rv-tr' }, h('b', { text: 'R' + (r.round ?? i) }), h('span', { class: 'rv-bar-w' }, bar),
         h('span', { class: 'rv-n', text: String(n.total) }), h('span', { class: 'rv-tv v-' + cls, text: label.toLowerCase() }));
     }))));

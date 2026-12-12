@@ -1,8 +1,11 @@
 // A small Markdown renderer that builds DOM nodes. The source is text written by AI agents, so it is
 // never parsed as HTML: every piece ends up in a text node, links only leave to http(s) and images
-// are not loaded (they are shown as a link).
+// are not loaded from anywhere (they are shown as a link). The one exception is what the caller vouches for:
+// `image(target, alt)` may give the node of an image that is a file of the same artefact or ticket, opened
+// from the relay like any delivery (never a network address), and `link(target)` an address inside the app.
 
 import { h, icon, safeHttpUrl } from './dom.js';
+import { highlight, copyText } from './code.js';
 
 const MAX_DEPTH = 6;
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
@@ -12,8 +15,37 @@ const QUOTE = /^ {0,3}>\s?/;
 const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 
-/** Render Markdown into a new `<div class="md">`. */
-export function markdown(source, { compact = false } = {}) {
+/** What the caller said about images and links of this document, while it is being drawn (synchronously). */
+let OPTS = {};
+
+/** GitHub's notes in a quote: `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`. */
+const CALLOUTS = {
+  note: ['note', 'Nota', 'info'], tip: ['tip', 'Consejo', 'check'], important: ['important', 'Importante', 'info'],
+  warning: ['warning', 'Atención', 'warn'], caution: ['caution', 'Cuidado', 'warn'],
+  nota: ['note', 'Nota', 'info'], consejo: ['tip', 'Consejo', 'check'], importante: ['important', 'Importante', 'info'],
+  aviso: ['warning', 'Atención', 'warn'], atencion: ['warning', 'Atención', 'warn'], cuidado: ['caution', 'Cuidado', 'warn'],
+};
+
+/**
+ * Render Markdown into a new `<div class="md">`. `image(target, alt)`: the node to show for `![alt](target)`
+ * when the target is a file the caller can open itself, or null; `link(target)`: an in-app address for a
+ * relative link, or null. Without them, as before: no image is shown and only http(s) links are links.
+ * `soft`: a document's way with line ends — a single one joins the lines (as Markdown says), a line that ends in
+ * a backslash breaks; without it, as in a chat, every line end breaks.
+ * `anchors`: a link to a section of the same document (`[riesgos](#riesgos)`) is a jump (`.md-jump`, its section
+ * in `data-to`) that the viewer moves to (views/entregas.js); without it, as in a chat, it stays text.
+ */
+export function markdown(source, { compact = false, image = null, link = null, soft = false, anchors = false } = {}) {
+  const before = OPTS;
+  OPTS = { image: typeof image === 'function' ? image : null, link: typeof link === 'function' ? link : null, soft: !!soft, anchors: !!anchors };
+  try {
+    return render(source, compact);
+  } finally {
+    OPTS = before;
+  }
+}
+
+function render(source, compact) {
   const root = h('div', { class: 'md' + (compact ? ' md-compact' : '') });
   // a very long run of blanks is what makes the line patterns below slow: nothing an agent writes needs one
   const text = String(source == null ? '' : source).replace(/\r\n?/g, '\n').replace(/\t/g, '    ')
@@ -78,6 +110,16 @@ function blocks(lines, out, depth) {
         body.push(lines[i].replace(QUOTE, ''));
         i += 1;
       }
+      const kind = /^\s*\[!([A-Za-zÁÉÍÓÚáéíóú]+)\]\s*(.*)$/.exec(body[0] || '');
+      const callout = kind && CALLOUTS[kind[1].toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')];
+      if (callout) {
+        const [tone, label, iconName] = callout;
+        const title = h('p', { class: 'md-callout-t' }, icon(iconName), h('span', { text: kind[2].trim() || label }));
+        const el = h('div', { class: 'md-callout md-' + tone, role: 'note' }, title);
+        blocks(body.slice(1), el, depth + 1);
+        out.append(el);
+        continue;
+      }
       const el = h('blockquote');
       blocks(body, el, depth + 1);
       out.append(el);
@@ -115,10 +157,22 @@ function blocks(lines, out, depth) {
   }
 }
 
-function codeBlock(text, lang) {
-  const pre = h('pre', { class: 'md-pre' }, h('code', { text }));
-  if (!lang) return pre;
-  return h('div', { class: 'md-code' }, h('span', { class: 'md-lang', text: lang.slice(0, 24) }), pre);
+/** A block of code with its language, basic colours and a button that copies it as it is. */
+export function codeBlock(text, lang) {
+  const code = h('code');
+  code.append(highlight(text, lang));
+  const pre = h('pre', { class: 'md-pre', tabIndex: 0 }, code);
+  const said = h('span', { text: 'Copiar' });
+  const copy = h('button', { type: 'button', class: 'md-copy', 'aria-label': 'Copiar el código', on: { click: async () => {
+    const ok = await copyText(text);
+    copy.classList.toggle('done', ok);
+    said.textContent = ok ? 'Copiado' : 'No se pudo';
+    setTimeout(() => {
+      copy.classList.remove('done');
+      said.textContent = 'Copiar';
+    }, 1600);
+  } } }, icon('copy'), said);
+  return h('div', { class: 'md-code' }, h('div', { class: 'md-code-h' }, h('span', { class: 'md-lang', text: (lang || 'código').slice(0, 24) }), copy), pre);
 }
 
 function cells(line) {
@@ -252,6 +306,11 @@ function inline(text, out, depth) {
     }
 
     if (ch === '\n') {
+      if (OPTS.soft) {
+        buffer = buffer.replace(/ +$/, '') + ' ';
+        i += 1;
+        continue;
+      }
       buffer = buffer.replace(/ +$/, '');
       flush();
       out.append(h('br'));
@@ -281,8 +340,11 @@ function inline(text, out, depth) {
       if (link) {
         flush();
         const url = safeHttpUrl(link.url);
+        // a file of the same artefact or ticket, opened by the caller; never an address of the network
+        const own = OPTS.image && !url ? OPTS.image(link.url, link.label) : null;
         const label = 'imagen' + (link.label ? ': ' + link.label : '');
-        if (url) out.append(anchor(url, [icon('image'), label], 'md-imglink'));
+        if (own instanceof Node) out.append(own);
+        else if (url) out.append(anchor(url, [icon('image'), label], 'md-imglink'));
         else out.append(h('span', { class: 'md-noimg', text: '[' + label + ']' }));
         i = link.end;
         continue;
@@ -294,8 +356,18 @@ function inline(text, out, depth) {
       if (link) {
         flush();
         const url = safeHttpUrl(link.url);
+        const inside = !url && OPTS.link ? OPTS.link(link.url) : null;
         if (url && depth < MAX_DEPTH) {
           const a = anchor(url, []);
+          inline(link.label, a, depth + 1);
+          out.append(a);
+        } else if (typeof inside === 'string' && inside.startsWith('#view=') && depth < MAX_DEPTH) {
+          const a = h('a', { href: inside, class: 'md-inlink' });
+          inline(link.label, a, depth + 1);
+          out.append(a);
+        } else if (OPTS.anchors && /^#[^\s#]{1,200}$/.test(link.url) && depth < MAX_DEPTH) {
+          // no address: the app's own routes live in the hash, and a jump inside a document must not leave it
+          const a = h('a', { class: 'md-jump', role: 'link', tabIndex: 0, data: { to: link.url.slice(1) } });
           inline(link.label, a, depth + 1);
           out.append(a);
         } else {
@@ -397,4 +469,19 @@ function readLink(text, start) {
 
 function anchor(url, kids, cls) {
   return h('a', { href: url, rel: 'noopener noreferrer', target: '_blank', class: cls || null }, kids);
+}
+
+/** A heading's anchor as GitHub writes it: lower case, punctuation out, a hyphen for each space. */
+export function anchorOf(text) {
+  return String(text || '').trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s+/g, '-');
+}
+
+/** Whether the anchor of a link (`#configuracion`, `#Configuraci%C3%B3n`) names this heading, accents or not. */
+export function sameAnchor(target, heading) {
+  let wanted = String(target || '');
+  try {
+    wanted = decodeURIComponent(wanted);
+  } catch { /* as it is */ }
+  const bare = (x) => anchorOf(x).normalize('NFD').replace(/\p{M}+/gu, '');
+  return anchorOf(wanted) === anchorOf(heading) || bare(wanted) === bare(heading);
 }

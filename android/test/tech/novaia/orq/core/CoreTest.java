@@ -446,6 +446,7 @@ public final class CoreTest {
         same("nosniff", "nosniff", headers.get("X-Content-Type-Options"));
         same("Referrer-Policy", "no-referrer", headers.get("Referrer-Policy"));
         check("la CSP no deja scripts de fuera ni en línea", WebAssets.CSP.contains("script-src 'self';") && !WebAssets.CSP.contains("unsafe"));
+        check("la CSP no deja navegar ningún marco (la vista previa aislada nunca carga una dirección)", WebAssets.CSP.contains("frame-src 'none';"));
         check("el tipo no va entre las cabeceras (lo pone la vista)", !headers.containsKey("Content-Type"));
     }
 
@@ -456,21 +457,24 @@ public final class CoreTest {
             return;
         }
         String source = new String(Files.readAllBytes(http), StandardCharsets.UTF_8);
-        int start = source.indexOf("const STATIC_CSP");
-        int end = start < 0 ? -1 : source.indexOf("\";", start);
-        if (start < 0 || end < 0) {
-            System.out.println("  (relay/src/http.ts ya no define STATIC_CSP así: compara la CSP a mano)");
+        // `export function staticCsp(origin)`: its `return ( "…" + `…${socket}…` );`, with the socket the app allows
+        int start = source.indexOf("export function staticCsp");
+        int from = start < 0 ? -1 : source.indexOf("return (", start);
+        int end = from < 0 ? -1 : source.indexOf(");", from);
+        if (start < 0 || from < 0 || end < 0) {
+            System.out.println("  (relay/src/http.ts ya no define staticCsp así: compara la CSP a mano)");
             return;
         }
         StringBuilder value = new StringBuilder();
-        String text = source.substring(source.indexOf('=', start) + 1, end + 1);
-        boolean inside = false;
+        String text = source.substring(from + "return (".length(), end);
+        char quote = 0;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
-            if (c == '"') inside = !inside;
-            else if (inside) value.append(c);
+            if (quote == 0 && (c == '"' || c == '`')) quote = c;
+            else if (c == quote) quote = 0;
+            else if (quote != 0) value.append(c);
         }
-        same("la CSP de la app es la STATIC_CSP del relé", value.toString(), WebAssets.CSP);
+        same("la CSP de la app es la staticCsp del relé", value.toString().replace("${socket}", " wss:"), WebAssets.CSP);
     }
 
     // ---------------------------------------------------------------------------------------------

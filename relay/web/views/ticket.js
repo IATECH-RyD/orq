@@ -12,6 +12,8 @@ import { micButton } from '../voice.js';
 import { route } from './esquema.js';
 import { reviewPanel } from './revision.js';
 import { openReassignPicker, runSuggestedReassign } from './reasignar.js';
+import { SAME_LAB_TEXT, sameLab, approvalDoesNotCount, markApart } from '../audit.js';
+import { batchText } from './lote.js';
 
 export const fileRoute = (ticket, name) => '#view=archivo/' + encodeURIComponent(ticket) + '/' + encodeURIComponent(name);
 export const baseName = (path) => String(path || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || String(path || '');
@@ -310,6 +312,10 @@ const WAITING_STATES = new Set(['AWAITING_HUMAN', 'ESCALATED', 'FAILED', 'PAUSED
 const WAIT_TONE = { ready: 'ok', review: 'ok', queued: 'live', integrating: 'live', budget: 'warn', quota_reassign: 'quota' };
 
 export function standing(t, verdicts = []) {
+  // an approval of the author's own lab is not one: that goes first, over any «Listo para integrar» (audit.js)
+  if ((t.state === 'AWAITING_HUMAN' || t.state === 'ESCALATED') && !t.merge_requested && approvalDoesNotCount(t, verdicts)) {
+    return { tone: 'warn', title: SAME_LAB_TEXT + '.', text: sameLabText(t, verdicts), kind: 'same_lab' };
+  }
   const said = baseStanding(t, verdicts);
   const why = t.waiting_for;
   if (!why || !why.label || !WAITING_STATES.has(t.state)) return said;
@@ -337,6 +343,17 @@ function waitText(t, why, fallback) {
   return fallback;
 }
 
+/** The line under a same-lab approval: who reviewed whom, and that the decision is the person's without it. */
+function sameLabText(t, verdicts) {
+  const name = (req) => (req ? modelTag(req.model, req.effort).name : '');
+  const last = verdicts.length ? verdicts[verdicts.length - 1] : null;
+  const who = last ? name(reviewerOf(t, last)) : (t.reviewers || []).map(name).filter(Boolean).join(' y ');
+  const author = name(t.author);
+  const lab = (t.author && t.author.lab_name) || '';
+  return `${who || 'El revisor'} y ${author || 'el autor'} son del mismo laboratorio${lab ? ` (${lab})` : ''}: su visto bueno no `
+    + 'es una revisión independiente. Mira tú el trabajo, o pide otra revisión, antes de decidir si entra.';
+}
+
 function baseStanding(t, verdicts = []) {
   const last = verdicts.length ? verdicts[verdicts.length - 1] : null;
   const name = (req) => (req ? modelTag(req.model, req.effort).name : '');
@@ -346,6 +363,8 @@ function baseStanding(t, verdicts = []) {
   const note = t.note || '';
   if (t.state === 'AWAITING_HUMAN' && t.merge_requested) {
     const why = t.merge && t.merge.waiting;
+    // one of a batch of «Integrar todos» says its place and what it waits for (views/lote.js)
+    if (t.batch) return { tone: 'live', title: 'Por integrar: espera su turno en el lote.', text: batchText(t) + '. Si uno de antes no se integra, este no se intenta.' };
     return { tone: 'live', title: 'Por integrar: espera su turno.', text: why ? `Espera: ${why}.` : 'No hace falta que hagas nada: orq te avisa al terminar.' };
   }
   switch (t.state) {
@@ -356,6 +375,7 @@ function baseStanding(t, verdicts = []) {
       if (!last) return { tone: 'ok', title: 'Listo. Falta tu decisión.', text: note };
       const who = name(reviewerOf(t, last)) || 'El revisor';
       const n = findingsOf(last);
+      if (last.verdict === 'APPROVE' && sameLab(t)) return { tone: 'warn', title: SAME_LAB_TEXT + '.', text: sameLabText(t, verdicts) };
       if (last.verdict === 'APPROVE') {
         const left = last.mode === 'asset' ? '' : n ? ` Dejó ${plural(n, 'hallazgo', 'hallazgos')}: ${n === 1 ? 'míralo' : 'míralos'} en Revisión.` : ' Sin hallazgos.';
         return { tone: 'ok', title: 'Aprobado. Falta que decidas si entra.', text: `${who} revisó lo que ${t.kind === 'asset' ? 'generó' : 'escribió'} ${author}.${left}` };
@@ -387,7 +407,7 @@ function baseStanding(t, verdicts = []) {
 /** The strip that says it: the verdict in its colour, in one sentence. */
 function standingBanner(st) {
   return h('div', { class: 'vb tone-' + st.tone },
-    h('span', { class: 'vb-i' }, st.tone === 'live' ? h('i', { class: 'spin' }) : icon(TONE_ICON[st.tone] || 'info')),
+    h('span', { class: 'vb-i' }, st.tone === 'live' ? h('i', { class: 'spin' }) : icon(st.kind === 'same_lab' ? 'warn' : TONE_ICON[st.tone] || 'info')),
     h('div', { class: 'vb-t' }, h('strong', { text: st.title }), st.text ? h('span', { text: st.text }) : null));
 }
 
@@ -605,6 +625,7 @@ export function mount(root, ctx, params) {
       h('div', { class: 'tkx-top' }, h('span', { class: 'tk-id', text: t.id }), h('span', { class: 'tkx-meta', text: meta.join(' · ') }), ticketPill(t)),
       h('h1', { class: 'tkx-title', text: t.title || '' }),
       standingBanner(st),
+      markApart(t, verdicts) ? h('p', { class: 'v-samelab' }, icon('warn'), h('span', { text: SAME_LAB_TEXT + '.' })) : null,
       // the last note of its history: once the whole ticket is here, it is read in Actividad
       !full && t.note && t.note !== st.text ? h('p', { class: 'tkx-note', text: t.note }) : null,
       t.merged && t.state !== 'DONE' ? h('p', { class: 'tkh-merge good' }, icon('merge'), `Integrado como ${String(t.merged).slice(0, 10)}`) : null,
@@ -689,6 +710,7 @@ export function mount(root, ctx, params) {
       const listed = new Map(files.map((f) => [baseName(f.name), f.name]));
       panels.revision.append(reviewPanel(full, {
         onResolve: t.closed || !canOrder() ? null : resolve,
+        notIndependent: sameLab(t) || sameLab(full),
         reviewerOf: (v) => reviewerOf(t, v),
         fileHref: (name) => (listed.has(baseName(name)) ? fileRoute(id, listed.get(baseName(name))) : ''),
       }));

@@ -7,6 +7,7 @@ import { S, canOrder } from '../state.js';
 import { prefs, applyTheme, READ_SIZES, MOTIONS, noticeSeconds } from '../prefs.js';
 import { button, sectionTitle, confirm, toast, emptyState, wakeButton } from '../ui.js';
 import * as native from '../native.js';
+import { forgetSession } from '../keys.js';
 import { openGuide } from '../guia.js';
 import { openProjects } from './proyectos.js';
 
@@ -81,6 +82,7 @@ export function mount(root, ctx) {
     if (!ok) return;
     try {
       await ctx.net.forget(x.sid);
+      await forgetSession(x.sid);
       toast(`«${x.title || own}» ya no sale en la lista.`, { kind: 'ok' });
     } catch (err) {
       toast(err.message, { kind: 'error' });

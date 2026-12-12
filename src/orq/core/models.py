@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .labs import lab_of
 
@@ -41,10 +41,15 @@ TERMINAL_STATES = frozenset({DONE, FAILED, CANCELLED})
 
 _ANY_ACTIVE = {PAUSED_QUOTA, WAITING_LOCK, INTERRUPTED, FAILED, CANCELLED}
 
+#: how every history line of «orq ticket compuertas» starts (core/compuertas.py): the evaluation of models and the
+#: rescue of explored tickets skip those lines, which are no turn and no correction of its author
+GATES_AGAIN_NOTE = "Repetir compuertas"
+
 #: allowed moves; anything else is a programming error or a corrupted ticket
 TRANSITIONS: dict[str, set[str]] = {
     DRAFT: {QUEUED, CANCELLED},
-    QUEUED: {PREPARING, AUTHORING, REVIEW, PAUSED_QUOTA, WAITING_LOCK, CANCELLED, FAILED},
+    # GATE: «orq ticket compuertas» (core/compuertas.py) starts at its gates, on the branch as it is, without its author
+    QUEUED: {PREPARING, AUTHORING, GATE, REVIEW, PAUSED_QUOTA, WAITING_LOCK, CANCELLED, FAILED},
     PREPARING: {AUTHORING, REVIEW} | _ANY_ACTIVE,
     AUTHORING: {GATE, REVIEW, AWAITING_HUMAN, DONE, ESCALATED} | _ANY_ACTIVE,   # ESCALATED: it asks for a permission
     GATE: {REVIEW, REWORK, AWAITING_HUMAN, ESCALATED} | _ANY_ACTIVE,
@@ -234,6 +239,10 @@ class Ticket(BaseModel):
     acceptance_criteria: list[str] = Field(default_factory=list)
     #: model that wrote the thing under review, when it is not ``author``
     reviewed_model: str | None = None
+    #: an audit_only or spec_review created with ``--mismo-laboratorio`` (no other lab was available): it runs with
+    #: the blind audit's harness but the cross-lab rule is not applied, so it is NEVER independent. It is never
+    #: taken off (not even by a reassignment), never counts as an approval and never scores (core/evaluacion.py)
+    same_lab_audit: bool = False
     max_rounds: int = 2
     #: a validator: the implement ticket whose tests it writes against the specification
     validates: str | None = None
@@ -292,6 +301,17 @@ class Ticket(BaseModel):
     merge_requested: bool = False
     #: message for the single commit it becomes there; empty: the one of the branch's first commit
     merge_message: str = ""
+    #: push the target branch after integrating, even if the profile says ``push = false`` (``--publicar``)
+    merge_publish: bool = False
+    #: the full power (core/pleno.py) the Maestro asked for this integration with, if it did: its push is written there
+    merge_pleno: str | None = None
+    #: the batch it was asked for in (``orq ticket integrate --todos``, core/lote.py) and its place there, from 1:
+    #: the batch goes strictly one by one in that order, and stops if one does not end integrated. "" alone
+    merge_batch: str = ""
+    merge_batch_pos: int = 0
+    #: its next pass runs only its gates, on its branch as it is, without a turn of its author nor a round
+    #: (``orq ticket compuertas``, core/compuertas.py); the scheduler clears it when it takes the ticket
+    gates_again: bool = False
     #: the commit it became, once integrated
     merged_commit: str | None = None
     #: the steps of the integration running now (or the last one), for whoever watches it:
@@ -305,6 +325,14 @@ class Ticket(BaseModel):
     created_by: str = "humano"
     created: float = Field(default_factory=time.time)
     updated: float = Field(default_factory=time.time)
+
+    @model_validator(mode="after")
+    def _same_lab_only_on_audits(self) -> "Ticket":
+        """The same-lab mark means something only on an audit_only or a spec_review: on any other kind (a JSON
+        written by hand, a bug) it is dropped when the ticket is read, so it never takes a ticket out of the ranking."""
+        if self.same_lab_audit and self.kind not in ("audit_only", "spec_review"):
+            self.same_lab_audit = False
+        return self
 
     def waiting_for(self, lock_wait: str = "", position: int = 0) -> dict | None:
         """Why the ticket waits, in plain words («Te espera» alone meant too many things), and the one action
@@ -371,6 +399,8 @@ class Decision(BaseModel):
     #: "decision" (the Maestro asks), or "permiso" (an agent waits, mid-turn, for a tool it is not allowed)
     kind: str = "decision"
     tickets: list[str] = Field(default_factory=list)
+    #: the artefacts the question is about (``A-NNN``, core/artefactos.py): the person reads them before answering
+    artifacts: list[str] = Field(default_factory=list)
     #: a ``permiso``: what was asked, for whoever answers it (``{"tool", "input", "cwd", "ticket"}``)
     request: dict | None = None
     #: who answered: "" (the person, as always) or "maestro" (core/maestro_permits.py), and why

@@ -17,6 +17,7 @@ from pathlib import Path
 from ..core import events as E
 from ..core.events import Ev, shorten
 from .base import (
+    AGENT_NEVER,
     MODE_AUTHOR,
     MODE_MAESTRO,
     MODE_READONLY,
@@ -38,7 +39,7 @@ MAESTRO_ALLOWED = [
 ]
 MAESTRO_DENIED = ["Edit", "Write", "NotebookEdit"]
 #: what closes, approves, integrates or deletes is the person's: an author or a reviewer never runs it
-AGENT_DENIED = [f"{shell}(orq {command}*)" for command in PERSON_ONLY for shell in ("Bash", "PowerShell")]
+AGENT_DENIED = [f"{shell}(orq {command}*)" for command in (*PERSON_ONLY, *AGENT_NEVER) for shell in ("Bash", "PowerShell")]
 
 #: variables a parent Claude Code session leaves behind; a child must not inherit them, or it
 #: takes itself for part of that session (seen in a shell opened by Claude Code 2.1.329)
@@ -177,6 +178,10 @@ class ClaudeAdapter:
         """orq's answer to a ``can_use_tool`` request (``--permission-prompt-tool stdio``)."""
         return json.dumps({"type": "control_response", "response": {
             "subtype": "success", "request_id": request_id, "response": answer}}, ensure_ascii=False)
+
+
+#: ``origin.kind`` of a result that answers the notice of a background task, not a message from orq
+TASK_NOTIFICATION = "task-notification"
 
 
 def run_cost(total: float, before: float) -> float:
@@ -379,6 +384,14 @@ class ClaudeParser:
 
     def _on_result(self, obj: dict) -> list[Ev]:
         ok = not obj.get("is_error") and obj.get("subtype") == "success"
+        origin = str((obj.get("origin") or {}).get("kind") or "") if isinstance(obj.get("origin"), dict) else ""
+        total = float(obj.get("total_cost_usd") or 0.0)
+        if (origin == TASK_NOTIFICATION and not obj.get("num_turns") and not obj.get("result")
+                and total < self.cost_before):
+            # On --resume, the notice of a background command left unfinished comes first, with no turn and
+            # no API time (measured on 2.1.341): its total is where this process's counter starts, and it can
+            # be below what orq saw the session cost before. The run's real result counts from there.
+            self.cost_before = total
         usage = obj.get("usage") or {}
         window = 0
         for stats in (obj.get("modelUsage") or {}).values():
@@ -396,8 +409,9 @@ class ClaudeParser:
             "structured": obj.get("structured_output"),
             "session_id": obj.get("session_id"),
             "turns": int(obj.get("num_turns") or 0),
-            "cost_usd": run_cost(float(obj.get("total_cost_usd") or 0.0), self.cost_before),
-            "cost_total_usd": float(obj.get("total_cost_usd") or 0.0),
+            "cost_usd": run_cost(total, self.cost_before),
+            "cost_total_usd": total,
+            "origin": origin,
             "input_tokens": sum(int(usage.get(k) or 0) for k in (
                 "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
             "output_tokens": int(usage.get("output_tokens") or 0),

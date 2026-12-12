@@ -22,8 +22,20 @@ from ..adapters.base import MODE_MAESTRO, PERSON_ONLY
 PERSON = "humano"
 MAESTRO = "maestro"
 
-#: of those, the ones the Maestro may run (when the person asks, or by the project's ``[integrate] by``)
-MAESTRO_MAY = ("ticket approve", "ticket close", "ticket cancel", "ticket integrate", "worktree prune")
+#: of those, the ones the Maestro may run (when the person asks, or by the project's ``[integrate] by``); and
+#: switching full power off, when it deems the goal met (core/pleno.py)
+MAESTRO_MAY = ("ticket approve", "ticket close", "ticket cancel", "ticket integrate", "worktree prune", "piloto pleno off")
+
+#: what stays the person's even with full power on (core/pleno.py): switching it on, extending it or changing its
+#: goal (``orq piloto pleno`` with or without --horas/--objetivo)...
+PLENO_KEPT = ("piloto pleno",
+              # ...taking away what was left for the person to read (core/artefactos.py)...
+              "artefacto quitar")
+#: ...and the ``orq rc`` actions that give another device control of a session, from which the mode could be
+#: switched on: pairing a phone, opening a session the paired phones drive (start, home), making Windows open one
+#: by itself (wake) and publishing the app the phones install (app). Open with full power: devices, status (they
+#: only read), revoke (it takes control away) and stop (it closes a session)
+RC_KEPT = ("start", "home", "pair", "wake", "app")
 
 
 def stamp(spec) -> dict[str, str]:
@@ -67,12 +79,65 @@ def who(state_dir: Path | None = None, work_folders: list[str] | None = None) ->
     return PERSON
 
 
-def refusal(command: str, caller: str) -> str | None:
-    """Why this caller may not run this command, or None if it may."""
-    if caller == PERSON or command not in PERSON_ONLY:
+def _base(command: str) -> str:
+    """The ``PERSON_ONLY`` entry a command falls under: ``rc pair`` under ``rc``, ``piloto pleno off`` under ``piloto``."""
+    head = command.split(" ", 1)[0]
+    return head if head in ("rc", "piloto") else command
+
+
+#: ``orq pendientes`` (core/pendientes.py), the list of what the person has to do. Its actions are not in
+#: ``PERSON_ONLY`` because the Maestro runs some of them and full power never opens the rest to it: the Maestro
+#: publishes the list (``poner``), empties it (``limpiar``) and reads it (``ver``); marking a step done or taking
+#: it back (``hecho``, ``deshacer``) is the person's, with or without full power, because only she knows she did it
+#: (what no longer applies, the Maestro drops by putting a new list). An agent of a ticket runs none of them.
+PENDIENTES_MAESTRO = ("poner", "limpiar", "ver")
+PENDIENTES_PERSON = ("hecho", "deshacer")
+
+
+def pendientes_refusal(action: str, who: str) -> str | None:
+    """Why this caller may not run ``orq pendientes <action>``, or None if it may."""
+    if who == PERSON:
+        return None
+    if who == MAESTRO:
+        if action in PENDIENTES_MAESTRO:
+            return None
+        return (f"`orq pendientes {action}` es de la persona: solo ella da por hecho lo que le toca, ni con el poder pleno "
+                f"lo marca el Maestro. Si un paso ya no aplica, pon la lista nueva sin él (`orq pendientes poner ...`) "
+                f"o vacíala (`orq pendientes limpiar`).")
+    return (f"`orq pendientes {action}` no lo ejecuta un agente de un ticket: la lista de lo que le toca a la persona "
+            f"la publica el Maestro y la marca ella. Si algo le toca a la persona, dilo en tu entrega.")
+
+
+def kept_by_person(command: str) -> bool:
+    """Whether a command stays the person's even with full power on."""
+    if command in PLENO_KEPT:
+        return True
+    words = command.split()
+    return bool(words) and words[0] == "rc" and (words[1:] or ["start"])[0] in RC_KEPT
+
+
+def refusal(command: str, caller: str, pleno: bool = False) -> str | None:
+    """Why this caller may not run this command, or None if it may.
+
+    ``command``: ``ticket approve``, ``rc pair``, ``piloto pleno off``... ``pleno``: full power is on
+    (core/pleno.py ``active_of``); it opens every command of ``PERSON_ONLY`` to the Maestro, except
+    ``kept_by_person``. It never opens anything to an agent of a ticket."""
+    if caller == PERSON or _base(command) not in PERSON_ONLY:
         return None
     if caller == MAESTRO and command in MAESTRO_MAY:
         return None
+    if caller == MAESTRO and pleno and not kept_by_person(command):
+        return None
+    if command == "artefacto add" and caller != MAESTRO:
+        return ("un agente de un ticket no publica artefactos: deja lo que la persona deba ver en la carpeta de adjuntos "
+                "de tu ticket (.orq-adjuntos); orq lo recoge al acabar tu turno y se lo enseña.")
+    if command == "artefacto quitar" and caller == MAESTRO:
+        return ("quitar un artefacto es de la persona, también con el poder pleno: lo que se le dejó para leer solo lo "
+                "quita la persona. Si sobra uno, dilo en tu respuesta.")
     whom = "el Maestro" if caller == MAESTRO else "un agente de un ticket"
+    if caller == MAESTRO and pleno:
+        return (f"`orq {command}` sigue siendo de la persona también con el poder pleno: encenderlo, alargarlo o cambiar "
+                f"su objetivo, y dar a otro dispositivo el control de la sesión, no lo ejecuta {whom}. Si hace falta, "
+                f"dilo en tu respuesta.")
     return (f"`orq {command}` es de la persona: no lo ejecuta {whom}. Si hace falta, dilo en tu respuesta o deja una "
             f"decisión (orq decision ask).")

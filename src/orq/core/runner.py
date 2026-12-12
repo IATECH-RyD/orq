@@ -37,6 +37,8 @@ def no_push_env(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+#: ``origin`` of a result that answers a background task's notice, not a message (adapters/claude.py)
+TASK_NOTICE = "task-notification"
 #: events that only come while a turn is running: one arriving with nothing pending opens a turn orq did not count
 TURN_WORK = frozenset({E.TEXT_DELTA, E.TEXT, E.THINKING, E.TOOL_START, E.SUBAGENT_START})
 
@@ -213,6 +215,16 @@ class AgentRun:
             if ev.kind == E.INIT and ev.data.get("session_id"):
                 self.outcome.session_id = ev.data["session_id"]
             elif ev.kind == E.RESULT:
+                if (ev.data.get("origin") == TASK_NOTICE and not int(ev.data.get("turns") or 0)
+                        and not ev.data.get("text") and self._pending > 0):
+                    # Claude Code, on --resume, answers the notice of a background command the last session
+                    # left unfinished with an empty result (no turn) BEFORE it reads orq's message. That is
+                    # not the answer: the turn is still to come. Shown as a note, so that nothing downstream
+                    # (the phone's reply, the card) takes it for one. A notice's result WITH turns or text is
+                    # a real turn (the model worked on a task that ended) and ends like any other.
+                    self._emit(Ev(E.STATUS, "aviso de una tarea en segundo plano; sigue el turno",
+                                  {"origin": TASK_NOTICE, "text": ev.data.get("text") or ""}, parent=ev.parent))
+                    continue
                 self._on_result(ev)
             elif ev.kind in TURN_WORK and self._pending == 0 and self.running:
                 # a turn orq did not count (one more for messages that arrived while the last was running)

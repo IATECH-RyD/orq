@@ -97,6 +97,13 @@ class GateSpec(BaseModel):
     #: an integration that does not run it never holds them (otherwise a ticket that only changes a document
     #: keeps the CI waiting for ``unity`` while it integrates)
     locks: list[str] = Field(default_factory=list)
+    #: whether a pass of this gate may stand for another run on exactly the same content (``[integrate]
+    #: reuse_gates``, core/reuso.py). Unset: yes, unless it declares ``locks`` or ``needs`` (a gate that needs Unity
+    #: or a device depends on something outside the tree, which the same tree does not make the same)
+    reusable: bool | None = None
+
+    def may_reuse(self) -> bool:
+        return self.reusable if self.reusable is not None else not (self.locks or self.needs)
 
 
 class Limits(BaseModel):
@@ -362,6 +369,15 @@ class IntegrateSpec(BaseModel):
     #: what counts as small: at most this many files and this many changed lines
     small_files: int = 3
     small_lines: int = 80
+    #: a gate that already passed on exactly the same tree (same gate, same definition), within
+    #: ``reuse_gates_minutes``, is not run again: the merged commit of a branch that was up to date has the tree the
+    #: ticket's gates passed on minutes before (core/reuso.py). Also in the ticket's own flow. Off: as before.
+    #: What a pass is compared by is the git tree and the gate's command and exit codes: NOT the environment
+    #: variables, the files git ignores (generated, copied or linked into the folder) nor the tools' versions. And a
+    #: gate reused at integration no longer runs in the integration's clean folder: one that passed in the ticket's
+    #: folder thanks to an ignored or generated file is not caught there
+    reuse_gates: bool = False
+    reuse_gates_minutes: int = Field(default=240, ge=1, le=10080)
 
 
 #: rungs of each laboratory, from the dearest down: an explored ticket goes one rung below what was asked
@@ -416,6 +432,15 @@ class NotifySpec(BaseModel):
         return bool(self.url or self.cmd or self.desktop)
 
 
+class PlenoSpec(BaseModel):
+    """``[pleno]``: full power (core/pleno.py) as this project allows it."""
+
+    #: whether a phone paired with ``orq rc`` may switch full power on or extend it (``pleno.on``, after the
+    #: fingerprint the phone itself checks). Seeing it, reading its summary and switching it off never depend on it.
+    #: Only the person changes it (core/perfil.py PERSON_ONLY). Its default lives here and nowhere else.
+    phone_on: bool = False
+
+
 class Profile(BaseModel):
     name: str
     root: Path
@@ -456,6 +481,7 @@ class Profile(BaseModel):
     integrate: IntegrateSpec = Field(default_factory=IntegrateSpec)
     evaluacion: EvaluacionSpec = Field(default_factory=EvaluacionSpec)
     notify: NotifySpec = Field(default_factory=NotifySpec)
+    pleno: PlenoSpec = Field(default_factory=PlenoSpec)
     limits: Limits = Field(default_factory=Limits)
     #: models that ask for a second confirmation before each launch
     confirm_models: list[str] = Field(default_factory=lambda: ["fable", "claude-fable-5-2"])
@@ -621,6 +647,7 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
         "gates": raw.get("gates", {}),
         "integrate": raw.get("integrate", {}),
         "evaluacion": {**base.get("evaluacion", {}), **raw.get("evaluacion", {})},
+        "pleno": {**base.get("pleno", {}), **raw.get("pleno", {})},
         "notify": notify,
         "limits": limits,
         "labs": {str(k): str(v) for k, v in declared.items()},
@@ -790,6 +817,8 @@ stall_minutes = 10
 # default = true                     # corre en todo ticket implement sin nombrarla con --gate
 # when = ["src/**"]                  # solo si el cambio toca estas rutas
 # locks = ["unity"]                  # cerrojos que toma mientras corre, y solo si corre (una que abre el editor)
+# reusable = false                   # con [integrate] reuse_gates: si su paso vale por otro sobre el mismo contenido
+#                                    # (por defecto si, salvo las que declaran locks o needs)
 
 # Integrar un ticket aprobado en la rama del proyecto (orq ticket integrate).
 # [integrate]
@@ -803,6 +832,11 @@ stall_minutes = 10
 # agent = "claude:sonnet@medium"     # agente de cierre en la carpeta del proyecto (brief = "...")
 # agent_when = ["Assets/**"]         # sin agente si el cambio no toca estas rutas
 # agent_small = "claude:haiku"       # para un cambio pequeno (small_files = 3, small_lines = 80)
+# reuse_gates = true                 # no repite una compuerta que ya paso sobre el mismo arbol (rama al dia).
+#                                    # Compara el arbol de git y la orden: NO las variables de entorno, los archivos
+#                                    # que git ignora (generados, copiados) ni las versiones de las herramientas; y la
+#                                    # compuerta reutilizada al integrar ya no corre en la carpeta limpia de integracion
+# reuse_gates_minutes = 240          # hasta cuanto vale ese paso
 
 # Evaluacion de modelos (orq ranking): orq da una parte de los tickets a una configuracion mas barata, por un hash
 # del ticket, y lo devuelve a la de antes si sale mal. Va encendida por defecto en todos los proyectos.

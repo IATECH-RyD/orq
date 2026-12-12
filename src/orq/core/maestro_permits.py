@@ -12,6 +12,10 @@
   («permitido por el Maestro»).
 
 Off (the default), nothing changes.
+
+With full power on (core/pleno.py) the Maestro gets every request whatever the profile says, and may allow what
+``refusal`` lists (with a reason, marked in the trail) and «Permitir siempre» (a lasting rule, which the summary lists
+as still in force after the power ends). Every answer it gives then is written in the trail first.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from typing import Callable
 from .models import Decision
 
 ALLOW_WORDS = ("permitir", "allow", "si", "sí")
+ALWAYS_WORDS = ("siempre", "permitir-siempre", "always")
 DENY_WORDS = ("rechazar", "deny", "no")
 
 _SHELLS = ("Bash", "PowerShell")
@@ -96,7 +101,14 @@ def refusal(request: dict, phone_holder: str | None = None) -> str | None:
     return None
 
 
-def tell_text(decision: Decision) -> str:
+def tell_text(decision: Decision, pleno: bool = False) -> str:
+    if pleno:
+        return (f"[aviso de orq] {decision.id}: {decision.question}\n\n"
+                f"Con el poder pleno lo contestas tú: `orq permiso answer {decision.id} permitir`, "
+                f"`orq permiso answer {decision.id} siempre` (una regla que sigue después del poder pleno) o "
+                f"`orq permiso answer {decision.id} rechazar --motivo \"…\"`. Lo que orq no te dejaría permitir sin el "
+                f"poder pleno (red, instalar, push/fetch, fuera de la carpeta del ticket, ajustes, perfil, claves, adb sin "
+                f"el cerrojo phone) lo puedes permitir con --motivo, y queda marcado en el rastro.")
     return (f"[aviso de orq] {decision.id}: {decision.question}\n\n"
             f"Puedes contestarlo tú (el proyecto lo permite): `orq permiso answer {decision.id} permitir` o "
             f"`orq permiso answer {decision.id} rechazar --motivo \"…\"`. Permite solo lo rutinario para el ticket; "
@@ -110,7 +122,11 @@ def attach(hub, session: Callable[[], object | None]) -> None:
     from .maestro import MAESTRO_ID
 
     def tell(decision: Decision) -> None:
-        if not getattr(hub.profile, "maestro_answers_permissions", False) or decision.asked_by == MAESTRO_ID:
+        from . import pleno as P
+
+        folder = getattr(hub.profile, "state_dir", None)
+        full = folder is not None and P.active_in(folder) is not None
+        if not (full or getattr(hub.profile, "maestro_answers_permissions", False)) or decision.asked_by == MAESTRO_ID:
             return
         maestro = session()
         if maestro is None:
@@ -122,7 +138,7 @@ def attach(hub, session: Callable[[], object | None]) -> None:
 
         async def send() -> None:
             try:
-                await maestro.send(tell_text(decision), internal="aviso")
+                await maestro.send(tell_text(decision, full), internal="aviso")
             except Exception as exc:  # the request is still the person's to answer
                 hub.note(f"{decision.id}: no se pudo pasar al Maestro ({exc}); lo contestas tú.")
 
@@ -131,9 +147,28 @@ def attach(hub, session: Callable[[], object | None]) -> None:
     hub.permissions.tell = tell
 
 
-def answer(store, decision_id: str, verdict: str, reason: str = "", *, by: str, phone_holder: str | None = None) -> str:
-    """Records an answer to a ``permiso`` decision. Returns what to print; raises ValueError when it may not."""
-    from .permissions import ALLOW, DENY
+def lasting_rule(decision: Decision) -> str:
+    """The rule «Permitir siempre» adds for this request, as ``Permissions.ask`` kept it in the request; or "".
+
+    Never searched for in the whole question: its «Para qué» is the agent's own text and could name another rule.
+    A request from before the rule was kept: only the question's last line, the one ``ask`` writes."""
+    from .permissions import ALWAYS
+
+    rule = (decision.request or {}).get("rule")
+    if isinstance(rule, str) and rule.strip():
+        return rule.strip()
+    lines = (decision.question or "").splitlines()
+    match = re.fullmatch("«" + re.escape(ALWAYS) + r"» añade la regla (.+)\.", lines[-1].strip()) if lines else None
+    return match.group(1).strip() if match else ""
+
+
+def answer(store, decision_id: str, verdict: str, reason: str = "", *, by: str, phone_holder: str | None = None,
+           pleno=None, state_dir: Path | None = None) -> str:
+    """Records an answer to a ``permiso`` decision. Returns what to print; raises ValueError when it may not.
+
+    ``pleno``: the Maestro's full power (core/pleno.py). Then what ``refusal`` lists may be allowed with a
+    ``reason``, «siempre» too, and the answer is written in the trail of ``state_dir`` before it counts."""
+    from .permissions import ALLOW, ALWAYS, DENY
 
     decision = store.get(decision_id)
     if decision.kind != "permiso":
@@ -141,20 +176,40 @@ def answer(store, decision_id: str, verdict: str, reason: str = "", *, by: str, 
     if decision.state != "asked":
         raise ValueError(f"{decision.id} ya está contestada ({decision.answer}).")
     word = verdict.strip().lower()
-    if word in ALLOW_WORDS:
+    full = pleno is not None and by == "maestro"
+    why = ""
+    if word in ALLOW_WORDS or word in ALWAYS_WORDS:
         if by == "maestro":
-            why = refusal(decision.request or {}, phone_holder)
-            if why:
+            why = refusal(decision.request or {}, phone_holder) or ""
+            if why and not full:
                 raise ValueError(f"{decision.id}: no puedes permitirlo porque {why}. Queda para la persona.")
+            if why and not reason.strip():
+                raise ValueError(f"{decision.id}: sin el poder pleno no podrías permitirlo ({why}). Con él puedes, pero di "
+                                 f"por qué con --motivo \"…\": queda marcado en el rastro.")
         chosen = ALLOW
+        if word in ALWAYS_WORDS:
+            if by == "maestro" and not full:
+                raise ValueError(f"{decision.id}: «Permitir siempre» deja una regla para siempre: es de la persona.")
+            if ALWAYS not in (decision.options or []):
+                raise ValueError(f"{decision.id}: esta petición no tiene una regla que dejar para siempre; contesta permitir.")
+            chosen = ALWAYS
     elif word in DENY_WORDS:
         chosen = DENY
     else:
-        raise ValueError("La respuesta es «permitir» o «rechazar».")
+        raise ValueError("La respuesta es «permitir», «siempre» o «rechazar».")
+    if full:
+        from . import pleno as P
+
+        rule = lasting_rule(decision) if chosen == ALWAYS else ""
+        P.record(state_dir, pleno, "permiso", f"{decision.id} {chosen}: {decision.question.splitlines()[0][:200]}",
+                 motivo=reason, refused=why, lasting=f"regla «Permitir siempre» {rule or '(la de la petición)'}" if chosen == ALWAYS else "",
+                 decision=decision.id, ticket=str((decision.request or {}).get("ticket") or ""))
+        by = P.BY
     decision.answer = chosen
     decision.answered_by = by
     decision.answer_note = reason.strip()[:500]
     decision.state = "answered"
     decision.updated = time.time()
     store.save(decision)
-    return f"{decision.id}: {chosen.lower()} ({'el Maestro' if by == 'maestro' else by})."
+    whom = "el Maestro" if by == "maestro" else ("el Maestro con el poder pleno" if full else by)
+    return f"{decision.id}: {chosen.lower()} ({whom})."

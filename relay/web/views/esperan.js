@@ -2,14 +2,23 @@
 // lead to each section; below, the permissions an agent is stopped on, the questions the Maestro left
 // (each answered with one tap), the tickets ready for a decision, and the ones that failed or are
 // stuck. Notifications land here.
+//
+// Pinned above all that, the list «Te toca» (what the Maestro left for the person to do, views/tetoca.js); then
+// the autopilot's switch with full power beside it (views/pleno.js) and how the last «Integrar todos» ended
+// (views/lote.js), whose button heads «Listos para integrar». A computer whose orq sends none of these: no card.
 
 import { h, icon, clear, shorten, fmtAgo, reducedMotion } from '../dom.js';
 import { S, canOrder, keepFull, ticketById, waitingBySection, integrating } from '../state.js';
 import { labOf, modelTag, engineOf, parsePermission } from '../labs.js';
 import { labBadge, engineEl, whoLine, kindLabel, toast, emptyState, confirm, ageEl, waitBoxes } from '../ui.js';
-import { actionButtons, standing, reviewerOf, findingsOf, plural, mergeSteps } from './ticket.js';
+import { actionButtons, standing, reviewerOf, findingsOf, plural, mergeSteps, fileRoute } from './ticket.js';
 import { fileKind } from '../net.js';
+import { vLabel } from '../artefactos.js';
 import { route } from './esquema.js';
+import { SAME_LAB_TEXT, approvalDoesNotCount, markApart } from '../audit.js';
+import { plenoCard, refreshCountdowns } from './pleno.js';
+import { todoCard } from './tetoca.js';
+import { integrateAllRow, batchEndCard, batchLine } from './lote.js';
 
 // The sections, in the order they are shown: the most urgent first. `tone` is the meaning its colour
 // has everywhere in the app (style.css).
@@ -30,8 +39,11 @@ export function mount(root, ctx, params) {
   root.append(box);
   const asking = new Set();       // tickets whose detail is on its way
   const answering = new Set();    // decisions being answered
+  const marking = new Set();      // steps of «Te toca» whose mark is on its way
   let alive = true;
   let drawn = '';
+  // full power counts down: only its time is written again, the card is not redrawn
+  const clock = setInterval(() => refreshCountdowns(box), 20000);
 
   async function answer(decision, value) {
     if (answering.has(decision.id)) return;
@@ -113,6 +125,7 @@ export function mount(root, ctx, params) {
       h('div', { class: 'decision-top' }, h('span', { class: 'tk-id', text: d.id || 'Decisión' }),
         (d.tickets || []).length ? h('span', { class: 'decision-on', text: 'sobre' }) : null, ticketLinks(d)),
       h('h3', { class: 'decision-q', text: d.question || '' }),
+      artifactLinks(d),
       d.interim && !options.includes(String(d.interim)) ? h('p', { class: 'decision-i' }, 'Mientras no contestes, se sigue con ', h('b', { text: String(d.interim) }), '.') : null,
       h('div', { class: 'decision-o' },
         options.map((option) => h('button', { type: 'button', class: 'opt' + (option === marked ? ' on' : ''), disabled: !able, on: { click: () => answer(d, option) } },
@@ -124,10 +137,28 @@ export function mount(root, ctx, params) {
           icon('edit'), h('span', { class: 'opt-t', text: options.length ? 'Escribir otra respuesta' : 'Escribir la respuesta' }))));
   }
 
+  /** What the question asks to read first (orq decision ask --artefacto): each opens in the viewer. */
+  function artifactLinks(d) {
+    const list = Array.isArray(d.artifacts) ? d.artifacts.filter((a) => a && a.id && a.name) : [];
+    if (!list.length) return null;
+    return h('div', { class: 'decision-a' }, list.map((a) => h('a', { class: 'btn small decision-art', href: fileRoute(a.id, a.name) },
+      icon('sheets'), h('span', { text: `Ver ${a.title} ${vLabel(a.version)}` }), icon('chevron'))));
+  }
+
   /** The strip of a ticket's card: its verdict in its colour, with the logo of who gave it. */
   function strip(t, full) {
     const verdicts = full && Array.isArray(full.verdicts) ? full.verdicts.filter((v) => v && typeof v === 'object') : [];
+    const said = causeStrip(t, verdicts);
+    // a same-lab audit with no APPROVE to take the place of: its own cause, and the mark apart (audit.js)
+    return markApart(t, verdicts) ? [said, h('p', { class: 'v-samelab small' }, icon('warn'), h('span', { text: SAME_LAB_TEXT + '.' }))] : said;
+  }
+
+  function causeStrip(t, verdicts) {
     const last = verdicts.length ? verdicts[verdicts.length - 1] : null;
+    if (t.state === 'AWAITING_HUMAN' && approvalDoesNotCount(t, verdicts)) {
+      // the author's own lab approved it: that is not an approval (audit.js)
+      return h('div', { class: 'wt-strip tone-warn' }, icon('warn'), h('span', null, h('b', { text: SAME_LAB_TEXT + '.' })));
+    }
     if (t.state === 'AWAITING_HUMAN' && last && last.verdict === 'APPROVE') {
       const req = reviewerOf(t, last);
       return h('div', { class: 'wt-strip tone-ok' }, labBadge(req.lab, req.lab_name),
@@ -167,8 +198,9 @@ export function mount(root, ctx, params) {
         h('div', { class: 'tk-top' }, h('span', { class: 'tk-id', text: t.id }),
           h('span', { class: 'wt-when', text: [kindLabel(t.kind), t.updated ? fmtAgo(t.updated) : ''].filter(Boolean).join(' · ') }), icon('chevron', 'tk-go')),
         h('h3', { class: 'wt-title', text: t.title || '' }),
-        h('div', { class: 'wt-strip tone-live' }, icon('lock'), h('span', null, h('b', { text: st.title })))),
-      mergeSteps(t, t.merge, { compact: true }));
+        h('div', { class: 'wt-strip tone-live' }, icon('lock'), h('span', null, h('b', { text: st.title }))),
+        batchLine(t)),
+      t.batch && t.merge && t.merge.phase === 'queued' ? null : mergeSteps(t, t.merge, { compact: true }));
   }
 
   function mergingSection(items) {
@@ -215,15 +247,21 @@ export function mount(root, ctx, params) {
     const going = integrating();
     const tickets = [...groups.listos, ...groups.fallos];
     const jobs = going.length ? S.fleet.filter((a) => going.some((t) => t.id === a.ticket)).map((a) => [a.id, a.live]) : [];
-    const sig = JSON.stringify([groups, going, jobs, canOrder(), tickets.map((t) => fresh(t.id)), [...answering], S.auto && S.auto.pilot]);
+    const sig = JSON.stringify([groups, going, jobs, canOrder(), tickets.map((t) => fresh(t.id)), [...answering], S.auto && S.auto.pilot,
+      S.pleno, S.todo, S.batch, [...marking]]);
     if (!force && sig === drawn) return;
     drawn = sig;
     clear(box);
     const total = SECTIONS.reduce((sum, s) => sum + groups[s.key].length, 0);
     ctx.setTitle('Te esperan', total ? String(total) : '');
     if (!S.has) return;
+    const todo = todoCard(ctx, marking, () => alive && render(true));
+    if (todo) box.append(todo);
     const pilot = pilotCard();
-    if (pilot) box.append(pilot);
+    const pleno = plenoCard(ctx);
+    if (pilot || pleno) box.append(h('div', { class: 'ws-auto' }, pilot, pleno));
+    const ended = batchEndCard(() => alive && render(true));
+    if (ended) box.append(ended);
     if (!total) {
       box.append(emptyState('check', 'Nada te espera', 'Cuando un agente pida un permiso, el Maestro tenga una pregunta o un ticket esté listo para que decidas, aparecerá aquí.'));
       if (going.length) box.append(mergingSection(going));
@@ -240,6 +278,7 @@ export function mount(root, ctx, params) {
         h('div', { class: 'wsec-h' },
           h('span', { class: 'wsec-i' }, icon(s.icon)),
           h('div', { class: 'wsec-t' }, h('h2', { tabIndex: -1, text: s.title }), h('span', { text: s.sub }))),
+        s.key === 'listos' ? integrateAllRow(ctx) : null,
         h('div', { class: 'stack' }, items.map(CARD[s.key]))));
       if (s.key === 'listos' && going.length) box.append(mergingSection(going));
     }
@@ -254,10 +293,12 @@ export function mount(root, ctx, params) {
 
   return {
     update(keys) {
-      if (keys.has('decisions') || keys.has('tickets') || keys.has('fleet') || keys.has('auto') || keys.has('snapshot') || keys.has('full') || keys.has('link') || keys.has('sessions')) render(false);
+      if (keys.has('decisions') || keys.has('tickets') || keys.has('fleet') || keys.has('auto') || keys.has('snapshot') || keys.has('full') || keys.has('link') || keys.has('sessions')
+        || keys.has('pleno') || keys.has('todo') || keys.has('batch')) render(false);
     },
     unmount() {
       alive = false;
+      clearInterval(clock);
     },
   };
 }

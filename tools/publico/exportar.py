@@ -40,7 +40,7 @@ GITLEAKS_CONFIG = ".gitleaks.toml"
 ONLY_FROM_PUBLIC = {"README.md"}
 TESTS = (("pytest", ["uv", "run", "python", "-m", "pytest", "-q"]),
          ("node", ["node", "--test", "relay/test/"]))
-TEST_TIMEOUT = 30 * 60
+TEST_TIMEOUT = 60 * 60   # la batería de pytest ya tarda casi 30 minutos dentro de la copia
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".icns", ".svg", ".avif", ".tif", ".tiff"}
 OPAQUE = (IMAGES - {".svg"}) | {".woff", ".woff2", ".ttf", ".otf", ".pdf", ".zip", ".gz", ".7z", ".jar", ".apk",
                                 ".mp3", ".mp4", ".webm", ".wav", ".ogg", ".glb", ".bin", ".exe", ".dll"}

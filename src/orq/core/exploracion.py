@@ -90,6 +90,19 @@ def next_rung(ladders: list[list[str]], label: str) -> str | None:
     return None
 
 
+def below_top(ladders: list[list[str]], label: str) -> str | None:
+    """For a ``label`` that uses the model of a ladder's first rung, at any effort: the first rung of that ladder
+    with another model. None when it heads no ladder or the whole ladder is that model."""
+    wanted = _key(label)
+    if wanted is None:
+        return None
+    for ladder in ladders:
+        top = _key(ladder[0]) if ladder else None
+        if top is not None and top[:2] == wanted[:2]:
+            return next((x for x in ladder[1:] if (key := _key(x)) is not None and key[:2] != top[:2]), None)
+    return None
+
+
 def cited_paths(text: str) -> list[str]:
     """Paths a brief names (``src/a/b.py``, ``Assets/**``, ``README.md``), in a form globs can be matched with."""
     out = []
@@ -250,6 +263,9 @@ def rescue_cause(ticket: M.Ticket) -> str | None:
     if not explored.get("to") or explored.get("rescued"):
         return None
     if ticket.state == M.ESCALATED:
+        last = next((h for h in reversed(ticket.history) if h.state == M.ESCALATED), None)
+        if last is not None and (last.note or "").startswith(M.GATES_AGAIN_NOTE):
+            return None     # its gates repeated by the person or the Maestro failed again: theirs to decide, not a rescue
         causes = evaluacion.escalation_causes(ticket)
         if causes and causes[-1] in RESCUE_ESCALATIONS:
             return causes[-1]

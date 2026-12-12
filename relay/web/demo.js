@@ -4,7 +4,8 @@
 //
 // `?demo=<variant>` shows the other states: unpaired, pairing, door, expired, pair_failed, home_only,
 // unauthorized, unreachable (no relay, nothing kept), sinrele (no relay, last picture kept),
-// offline (PC off, picture from the relay), vacio (no tickets), sinmaestro.
+// offline (PC off, picture from the relay), vacio (no tickets), sinmaestro, antiguo (a computer whose orq predates
+// the full power, «Integrar todos», «Te toca» and the same-lab mark: it sends none of them).
 //
 // The plain demo has one of everything the palette has a colour for: a permission (violet), two
 // questions (amber), a ticket ready (green), one that failed (red), one held by a quota (orange), one
@@ -20,6 +21,7 @@
 
 import { S, apply, emit, setPhase, setLink, setSid } from './state.js';
 import { OrderError, fileKind } from './net.js';
+import { PLAN_REF, maestroRows, findFile, drawn } from './demo-artefactos.js';
 
 const SID = '9f2c41aa07b3-5e1d0c77';
 const SID2 = '9f2c41aa07b3-a41c9e02';
@@ -206,6 +208,7 @@ const TEXTS = {
   'T-012.patch': PATCH,
   'T-012-adjuntos/lighthouse-reservar.json': JSON.stringify(LIGHTHOUSE),
   'T-009-autor-r0.md': '# T-009 · Inicio de sesión con enlace por correo\n\nEntrar sin contraseña: un enlace de un solo uso que caduca a los 15 minutos. La sesión queda en una cookie `HttpOnly` y `SameSite=Lax`.\n\n- [x] Enlace de un solo uso\n- [x] Caduca a los 15 min\n- [x] Cookie segura\n',
+  'T-018-revisor-r0.md': '# Veredicto de claude:haiku: APPROVE\n\n- Ronda: 0\n- Modo: auditoría ciega\n- Independencia: NO, escribió claude:sonnet (Anthropic) y revisa claude:haiku (Anthropic)\n\n## Resumen\n\nEl aviso de cambio de hora se manda al reservar y al mover una reserva. Sin hallazgos que bloqueen.\n',
   'T-014-revisor-r0.md': '# Veredicto de ollama:qwen3-coder:30b: APPROVE\n\nLos recordatorios se programan 24 h antes en la zona horaria de la reserva, y una reserva cancelada borra el suyo de la cola. Sin hallazgos que bloqueen.\n',
 };
 
@@ -366,6 +369,15 @@ function demoPdf() {
 
 // -- the session ---------------------------------------------------------------
 
+/**
+ * What the demo was asked for, for the walk-through in Chrome (relay/test/e2e/recorrido.mjs), which imports this
+ * same module: every file opened (`origin/name`), and a wait it may put before the index (to see that a file
+ * which does not need the index does not wait for it).
+ */
+// what the walk (relay/test/e2e/recorrido.mjs) reads and steers: files asked for, how long the index takes, how
+// many times the fingerprint was asked (`presence`), a fingerprint that fails, and a plan that changes under the person
+export const demoLog = { files: [], indexWaitMs: 0, presence: 0, presenceFails: false, planChange: false };
+
 export function createDemo(variant) {
   const t0 = now();
   const timers = new Set();
@@ -393,6 +405,7 @@ export function createDemo(variant) {
       // a permission: an agent stopped mid-turn, as src/orq/core/permissions.py words it
       { id: 'D-006', kind: 'permiso', question: 'autor de T-013 (claude:sonnet) pide usar Bash: npm install --save-dev stripe-mock\nPara qué: Probar el webhook contra una pasarela simulada, sin tocar la de verdad.\n«Permitir siempre en este proyecto» añade la regla Bash(npm install*).',
         options: ['Permitir', 'Permitir siempre en este proyecto', 'Rechazar'], recommended: null, interim: null, tickets: ['T-013'], created: t0 - 134 },
+      { id: 'D-007', kind: 'decision', created: t0 - 1470, question: 'Falta que confirmes si seguimos con el Plan de implementación v01: tres tickets, el calendario y el cobro uno detrás de otro.', options: ['Seguir con el plan', 'Cambiar el orden de las fases', 'Esperar'], recommended: 'Seguir con el plan', interim: 'Seguir con el plan', tickets: [], artifacts: [PLAN_REF] },
       { id: 'D-004', kind: 'decision', created: t0 - 1800, question: '¿Hasta cuándo se puede cancelar una reserva sin coste?', options: ['Hasta 24 h antes', 'Hasta 2 h antes', 'Siempre'], recommended: 'Hasta 24 h antes', interim: 'Hasta 24 h antes', tickets: ['T-012'] },
       { id: 'D-005', kind: 'decision', created: t0 - 900, question: '¿Con qué se mandan los correos?', options: ['Un servicio de envío con API', 'Un servidor SMTP propio', 'Solo avisos dentro de la app'], recommended: 'Un servicio de envío con API', interim: 'Un servicio de envío con API', tickets: ['T-014'] },
     ],
@@ -419,6 +432,20 @@ export function createDemo(variant) {
 
   const stamp = (ago) => new Date((t0 - ago) * 1000).toTimeString().slice(0, 5);
   D.notice = `${stamp(240)}  T-012 te espera`;
+
+  // full power (bridge.pleno_view): off, switched on once before (there is a summary to read)
+  D.pleno = { active: false, may_on: true, max_hours: 24, trail: true };
+  D.plenoTrail = [{ id: 'P-20261210-2310-a41c', start: t0 - 86400, until: t0 - 86400 + 8 * 3600, objective: 'Dejar el cobro listo para revisar', by: 'humano',
+    end: { kind: 'apagado', by: 'maestro (poder pleno)', ts: t0 - 86400 + 5 * 3600, motivo: 'objetivo cumplido: T-013 en revisión' },
+    actions: [[t0 - 86400 + 3600, 'permiso', 'Bash npm install --save-dev stripe-mock (D-003)', 'regla «Permitir siempre» Bash(npm install*)'],
+      [t0 - 86400 + 2 * 3600, 'pregunta', 'D-002 contestada: «Una pasarela con modo de pruebas»', '']] }];
+  // «Te toca» (bridge.todo_view): what the Maestro left the person to do
+  D.todo = { rev: '3be07c51a9d2', updated: t0 - 600, note: '', steps: [
+    { n: 1, text: 'Prueba el calendario en el móvil: reserva la misma hora desde dos pestañas a la vez', done: true, done_by: 'humano', done_at: t0 - 300 },
+    { n: 2, text: 'Contesta D-004: hasta cuándo se puede cancelar gratis', done: false, done_by: '', done_at: null },
+    { n: 3, text: 'Revisa tú T-018: lo auditó un modelo del mismo laboratorio', done: false, done_by: '', done_at: null },
+  ] };
+  D.lastBatch = null;
 
   // -- tickets ---------------------------------------------------------------
 
@@ -522,6 +549,35 @@ export function createDemo(variant) {
       { role: 'revisor', model: 'gpt-5.5', effort: 'high', lab: 'openai', lab_name: 'OpenAI', turns: 8, cost: 0.18, started: t0 - 900, ended: t0 - 250, ok: true },
     ],
   });
+
+  // an audit of the same lab (`orq ticket new --mismo-laboratorio`: only audit_only and spec_review carry the mark,
+  // models.py): its APPROVE is not an approval. As orq leaves it: waiting for the person to review it, to approve or
+  // not, and nothing to integrate
+  ticket('T-018', 'audit_only', 'Auditar el aviso por correo cuando cambia la hora de una reserva', 'AWAITING_HUMAN', 'TE ESPERA', {
+    needs_human: true, author: SONNET, reviewers: [HAIKU], cost: 0.64, updated: t0 - 700, same_lab_audit: true,
+    note: 'veredicto APPROVE: 0 hallazgos (auditoría NO independiente: mismo laboratorio)',
+    waiting_for: { kind: 'review', label: 'Listo para que lo revises', action: 'approve' },
+    files: [{ name: 'T-018-revisor-r0.md', type: 'text', bytes: 300, attachment: false }],
+    actions: ['approve', 'requeue', 'reassign', 'cancel'],
+    brief: 'Mandar un correo a quien reservó cuando el negocio mueve su hora, con la hora nueva y un enlace para cancelar.', gates: ['lint', 'tests'],
+    history: [{ ts: t0 - 2600, state: 'AUTHORING', label: 'AUTOR', by: 'orq', note: '' }, { ts: t0 - 1400, state: 'REVIEW', label: 'REVISION', by: 'orq', note: '' },
+      { ts: t0 - 700, state: 'AWAITING_HUMAN', label: 'TE ESPERA', by: 'orq', note: 'veredicto APPROVE: 0 hallazgos (auditoría NO independiente: mismo laboratorio)' }],
+    verdicts: [{ reviewer: HAIKU.label, mode: 'blind_audit', round: 0, verdict: 'APPROVE', summary: 'Hace lo pedido. Sin hallazgos.', findings: 0, verified: 0, report: 'T-018-revisor-r0.md',
+      independence: 'NO independiente: escribió sonnet (Anthropic) y revisa haiku (Anthropic)' }],
+    reviews: [{ round: 0, reviewer: HAIKU.label, mode: 'blind_audit', verdict: 'APPROVE', report: 'T-018-revisor-r0.md', author_report: '',
+      independence: 'NO independiente: escribió sonnet (Anthropic) y revisa haiku (Anthropic)', summary: 'Hace lo pedido. Sin hallazgos.',
+      criteria: [{ criterion: 'El correo sale al mover la hora', status: 'PASS', evidence: 'notificar.ts lo manda desde moverReserva().' }], findings: [], not_checked: [] }],
+    runs: [{ role: 'autor', model: 'sonnet', effort: 'medium', lab: 'anthropic', lab_name: 'Anthropic', turns: 16, cost: 0.51, started: t0 - 2600, ended: t0 - 1450, ok: true },
+      { role: 'revisor', model: 'haiku', lab: 'anthropic', lab_name: 'Anthropic', turns: 5, cost: 0.13, started: t0 - 1400, ended: t0 - 720, ok: true }],
+  });
+  for (const [id, title, ago] of [['T-019', 'Exportar las reservas del día en CSV', 1500], ['T-020', 'Horas de cierre por festivos', 1100]]) {
+    ticket(id, 'implement', title, 'AWAITING_HUMAN', 'TE ESPERA', {
+      needs_human: true, author: FLASH, reviewers: [GPT], cost: 0.3, updated: t0 - ago, note: 'veredicto APPROVE: 0 hallazgos',
+      waiting_for: { kind: 'ready', label: 'Listo para integrar', action: 'integrate' }, actions: ['approve', 'integrate', 'requeue', 'reassign', 'cancel'],
+      history: [{ ts: t0 - ago, state: 'AWAITING_HUMAN', label: 'TE ESPERA', by: 'orq', note: 'veredicto APPROVE: 0 hallazgos' }],
+      verdicts: [{ reviewer: GPT.label, mode: 'blind_audit', round: 0, verdict: 'APPROVE', summary: 'Sin hallazgos.', findings: 0, verified: 0, independence: 'comprobada: escribió gemini-3.8-flash (Google), revisa gpt-5.5 (OpenAI)' }],
+    });
+  }
 
   // two stuck in the usual ways: no agreement after rounds, and a budget spent
   ticket('T-016', 'implement', 'Política de cancelación y devoluciones', 'ESCALATED', 'ESCALADO', {
@@ -657,19 +713,47 @@ export function createDemo(variant) {
 
   // -- messages --------------------------------------------------------------
 
+  /** What a computer with an older orq would send of the same: without the fields it did not know. */
+  const aged = (m) => {
+    if (variant !== 'antiguo') return m;
+    const out = { ...m };
+    delete out.pleno;
+    delete out.todo;
+    delete out.batch;
+    if (Array.isArray(out.tickets)) out.tickets = out.tickets.map(({ same_lab_audit: _a, batch: _b, ...rest }) => rest);
+    return out;
+  };
+
   const send = (m) => {
-    if (!stopped) apply(clone({ ...m, sid: SID }));
+    if (!stopped) apply(clone(aged({ ...m, sid: SID })));
   };
 
   function snapshot(cached = false) {
     return { t: 'snapshot', v: 1, at: now(), cached, project: { name: 'reservas', title: D.title || '' }, maestro: D.maestro, conversation: D.conversation,
-      tickets: D.tickets.map(summary), fleet: D.fleet, decisions: D.decisions, quota: D.quota, auto: D.auto, spend: D.spend, notice: D.notice };
+      tickets: D.tickets.map(summary), fleet: D.fleet, decisions: D.decisions, quota: D.quota, auto: D.auto, spend: D.spend, notice: D.notice,
+      artifacts: { count: index().length, last: 'A-005' }, pleno: D.pleno, todo: D.todo, batch: batchView() };
+  }
+
+  /** The index as the PC gives it (core/artefactos.py `index`): what tickets delivered and what the Maestro published. */
+  function index() {
+    const rows = maestroRows(t0);
+    for (const t of D.tickets) {
+      (t.files || []).forEach((f, k) => {
+        const base = f.name.split('/').pop();
+        const report = /^T-\d+-(.+?)-r(\d+)\.md$/.exec(base);
+        const role = report ? ({ autor: 'Informe del autor', revisor: 'Veredicto del revisor' }[report[1]] || 'Informe (' + report[1] + ')') + ' · ronda ' + report[2] : base;
+        rows.push({ name: f.name, file: base, title: role, type: f.type, bytes: f.bytes, at: Math.round(((t.updated || t0) - 60 * k) * 10) / 10,
+          version: 0, attachment: !!f.attachment, origin: { kind: 'ticket', id: t.id, title: t.title } });
+      });
+    }
+    return rows.sort((a, b) => b.at - a.at);
   }
 
   function flush() {
     if (!dirty.size || S.sid !== SID) return;
     const m = { t: 'state', at: now() };
-    for (const key of dirty) m[key] = key === 'tickets' ? D.tickets.map(summary) : D[key];
+    if (dirty.has('tickets')) dirty.add('batch');       // how many could go in changes with them
+    for (const key of dirty) m[key] = key === 'tickets' ? D.tickets.map(summary) : key === 'batch' ? batchView() : D[key];
     dirty.clear();
     send(m);
   }
@@ -707,7 +791,10 @@ export function createDemo(variant) {
   past(1520, 'maestro', 'tool_start', 'Bash orq ticket new --kind implement --title "Recordatorios por correo 24 h antes"', { id: 'tu_02', name: 'Bash', input: { command: 'orq ticket new --kind implement --title "Recordatorios por correo 24 h antes" --author agy:gemini-3.8-flash --review ollama:qwen3-coder:30b' } });
   past(1518, 'maestro', 'tool_end', '', { id: 'tu_02', name: 'Bash', is_error: false, output: 'T-014 creado' });
   past(1500, 'orq', 'status', 'T-014: AUTOR', { orq: true });
-  past(1490, 'maestro', 'text', '', { text: 'Ya están en marcha el calendario y los recordatorios. El cobro entra en cuanto el calendario suelte la base de datos.\n\nTe dejo dos preguntas en **Te esperan**; mientras no contestes sigo con la opción recomendada.' });
+  past(1490, 'maestro', 'text', '', { text: 'Ya están en marcha el calendario y los recordatorios. El cobro entra en cuanto el calendario suelte la base de datos.\n\nTe dejo el **Plan de implementación v01** en Artefactos: falta que confirmes si seguimos con él. Las preguntas están en **Te esperan**; mientras no contestes sigo con la opción recomendada.' });
+  past(1486, 'maestro', 'tool_start', 'Bash orq artefacto add docs/plan-implementacion.md docs/esquema-arquitectura.png --titulo "Plan de implementación"', { id: 'tu_07', name: 'Bash', input: { command: 'orq artefacto add docs/plan-implementacion.md docs/esquema-arquitectura.png --titulo "Plan de implementación" --nota "Falta que confirmes si seguimos con este plan"' } });
+  past(1485, 'maestro', 'tool_end', '', { id: 'tu_07', name: 'Bash', is_error: false, output: 'A-001 publicado como «Plan de implementación v01»' });
+  past(1485, 'orq', 'status', 'Artefacto publicado: «Plan de implementación v01» (A-001)', { orq: true, artifact: PLAN_REF });
   past(1489, 'maestro', 'result', 'turno terminado', { ok: true });
   past(700, 'maestro', 'user', '', { text: '[aviso de orq] T-012 pasó las compuertas y está en revisión. db queda libre.', internal: 'aviso' });
   past(690, 'maestro', 'tool_start', 'Bash orq ticket new --kind implement --title "Cobro de la reserva con la pasarela en modo de pruebas"', { id: 'tu_03', name: 'Bash', input: { command: 'orq ticket new --kind implement --title "Cobro de la reserva con la pasarela en modo de pruebas" --author claude:sonnet@medium --review codex:gpt-5.5@high --lock db' } });
@@ -921,6 +1008,89 @@ export function createDemo(variant) {
     throw new OrderError(text, 'rejected', { ok: false, error: text, ...extra });
   };
 
+  // -- full power, «Integrar todos», «Te toca»: as the computer does them (rc/bridge.py), with the same checks ----
+
+  const hhmm = (ts) => new Date(ts * 1000).toTimeString().slice(0, 5);
+  const day = (ts) => { const d = new Date(ts * 1000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hhmm(ts)}`; };
+
+  function plenoSummary() {
+    const g = D.plenoTrail[D.plenoTrail.length - 1];
+    const lines = [`Poder pleno ${g.id}: encendido por ${g.by}${g.device ? ` desde el teléfono «${g.device}»` : ''} el ${day(g.start)} hasta el ${day(g.until)}. Objetivo: ${g.objective}`];
+    if (D.pleno.active && D.pleno.id === g.id) lines.push(`Estado: activo hasta el ${day(g.until)}.`);
+    else if (g.end) lines.push(`Estado: ${g.end.kind} por ${g.end.by} el ${day(g.end.ts)}` + (g.end.motivo ? `. Motivo: ${g.end.motivo}` : '') + '.');
+    lines.push('', `Lo que hizo el Maestro con él (${g.actions.length}):`);
+    lines.push(...(g.actions.length ? g.actions.map(([ts, kind, what]) => `  ${hhmm(ts)} ${kind}: ${what}`) : ['  (nada)']));
+    lines.push('', 'Sigue vigente después de apagarse (reglas «Permitir siempre» y claves sensibles del perfil):');
+    const lasting = g.actions.filter((a) => a[3]);
+    lines.push(...(lasting.length ? lasting.map((a) => '  - ' + a[3]) : ['  (nada)']));
+    return lines.join('\n') + '\n';
+  }
+
+  const batchCandidates = () => D.tickets.filter((x) => x.kind === 'implement' && x.state === 'AWAITING_HUMAN' && !x.merge_requested);
+  const batchView = () => ({ candidates: batchCandidates().length, last: D.lastBatch });
+
+  /** The plan (core/lote.py), in the demo: by arrival, and T-020 clashes with T-019 unless the plan changed. */
+  function batchPlan() {
+    const found = batchCandidates().sort((a, b) => a.updated - b.updated);
+    const commit = (x) => (x.id.replace('T-', '') + 'c0ffee1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7').slice(0, 40);
+    const clash = found.some((x) => x.id === 'T-019') && !D.rebased;
+    const places = [];
+    const left = [];
+    for (const x of found) {
+      if (x.id === 'T-020' && clash) {
+        left.push({ id: x.id, title: x.title, reason: 'no entra limpio después de T-019: chocan en src/reservas/horario.ts. Pide a su autor que lo rehaga sobre lo que haya en main y vuelve a intentarlo.',
+          files: ['src/reservas/horario.ts'], clashes_with: ['T-019'] });
+        continue;
+      }
+      const before = places.length ? places[places.length - 1].id : '';
+      places.push({ id: x.id, title: x.title, commit: commit(x),
+        reason: before ? `después de ${before}: llegó a esperarte más tarde` : 'el primero que llegó a esperarte; no depende de ningún otro' });
+    }
+    return { target: 'main', problem: '', rehearsed: true, publishes: false, ahead: [], places, left, left_total: left.length };
+  }
+
+  /** The batch, in the demo: each one in its turn; the first fails its gate, and the rest are not tried. */
+  function runBatch(places) {
+    const id = 'L-' + day(now()).replace(/[-:]/g, '').replace(' ', '-') + String(new Date().getSeconds()).padStart(2, '0');   // local time, as lote.py
+    places.forEach((p, i) => {
+      const x = byId(p.id);
+      x.merge_requested = true;
+      x.actions = ['cancel'];
+      x.batch = { id, pos: i + 1, total: places.length, running: false, wait: i ? `antes va ${places[i - 1].id}` : '' };
+      x.merge = { phase: 'queued', steps: [], waiting: '' };
+      move(x, 'AWAITING_HUMAN', 'POR INTEGRAR', `integración pedida (lote ${id}, ${i + 1} de ${places.length})`, 'humano');
+      x.actions = ['cancel'];
+    });
+    const first = byId(places[0].id);
+    later(1200, () => {
+      first.batch = { ...first.batch, running: true, wait: '' };
+      first.merge_requested = false;
+      first.merge = { phase: 'running', waiting: '', steps: [{ key: 'check', label: 'Comprobar la rama del proyecto', state: 'ok' }, { key: 'squash', label: 'Fusionar en una carpeta aparte', state: 'ok' },
+        { key: 'gate:tests', label: 'Compuerta «tests»', state: 'run', start: now() }, { key: 'advance', label: 'Avanzar main', state: 'todo' }] };
+      move(first, 'MERGING', 'INTEGRANDO', 'integrando');
+      flush();
+    });
+    later(demoLog.batchMs || 5200, () => {
+      const why = 'la compuerta «tests» falló (2 de 131 pruebas: exportar.test.ts)';
+      first.merge = null;
+      delete first.batch;
+      move(first, 'AWAITING_HUMAN', 'TE ESPERA', 'no se integró: ' + why);
+      const rest = places.slice(1).map((p) => byId(p.id));
+      for (const x of rest) {
+        x.merge_requested = false;
+        x.merge = null;
+        delete x.batch;
+        move(x, 'AWAITING_HUMAN', 'TE ESPERA', `no se intentó: ${first.id}, del mismo lote, no se integró: ${why}`);
+      }
+      D.lastBatch = { batch: id, at: now(), failed: first.id, stopped: true,
+        text: `Lote parado: 0 de ${places.length} integrados. no entró ${first.id}: ${why}` + (rest.length ? `; no se intentaron ${rest.map((x) => x.id).join(', ')}.` : '.') };
+      dirty.add('batch');
+      orqNote(`${id}: ${D.lastBatch.text}`);
+      flush();
+    });
+    return id;
+  }
+
   function handle(body) {
     const t = body.id ? byId(body.id) : null;
     switch (body.op) {
@@ -1131,6 +1301,13 @@ export function createDemo(variant) {
         t.updated = now();
         dirty.add('tickets');
         return {};
+      case 'artifact.list': {
+        const rows = index();
+        const offset = Number(body.offset) || 0;
+        const limit = Math.min(500, Number(body.limit) || 500);
+        return { artifacts: rows.slice(offset, offset + limit), total: rows.length, capped: false,
+          next: offset + limit < rows.length ? offset + limit : null, mark: { count: rows.length, last: 'A-005' } };
+      }
       case 'decision.answer': {
         const d = D.decisions.find((x) => x.id === body.id);
         if (!d) fail('Esa decisión ya estaba contestada.');
@@ -1194,6 +1371,71 @@ export function createDemo(variant) {
         dirty.add('auto');
         return { text: said.join(' ') };
       }
+      case 'pleno.on': {
+        const hours = body.hours;
+        if (D.pleno.may_on === false) fail('Este proyecto no deja encender el poder pleno desde el teléfono. Para permitirlo, en el ordenador: orq perfil cambiar pleno.phone_on true --por "<motivo>" (solo tú puedes). O enciéndelo allí con orq piloto pleno.');
+        if (!Number.isInteger(hours) || hours < 1 || hours > 24) fail('Las horas del poder pleno son un número entero de 1 a 24.');
+        // as pendientes.clean: control and format characters are spaces, and spaces collapse
+        const goal = typeof body.objective === 'string' ? body.objective.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').split(/\s+/).filter(Boolean).join(' ') : '';
+        if (body.objective != null && typeof body.objective !== 'string') fail('El objetivo llega en un formato que no entiendo.');
+        if (goal.length > 1000) fail('El objetivo es demasiado largo: como mucho 1000 caracteres.');
+        const on = D.pleno.active;
+        if (!on && !goal) fail('Escribe el objetivo: es lo que el Maestro tiene que conseguir con el poder pleno.');
+        const start = now();
+        if (on && start + hours * 3600 < D.pleno.until - 60) {
+          const left = D.pleno.until - start;
+          fail(`Eso lo acortaría: le quedan ${Math.floor(left / 3600)} h ${String(Math.floor((left % 3600) / 60)).padStart(2, '0')} min y alargar cuenta desde ahora, así que pide al menos ${Math.min(24, Math.ceil((left - 60) / 3600))} h. Apágalo si quieres que acabe antes.`);
+        }
+        const g = on ? D.plenoTrail[D.plenoTrail.length - 1] : { id: 'P-' + day(start).replace(/[-:]/g, '').replace(' ', '-') + '-d3m0', by: 'humano', actions: [] };
+        Object.assign(g, { start, until: start + hours * 3600, objective: goal || g.objective, device: g.device || 'Teléfono de la demostración' });
+        if (!on) D.plenoTrail.push(g);
+        D.pleno = { active: true, may_on: true, max_hours: 24, trail: true, id: g.id, by: 'humano', start, until: g.until, objective: g.objective };
+        dirty.add('pleno');
+        orqNote(`Poder pleno ${on ? 'alargado' : 'encendido'} desde el teléfono hasta las ${hhmm(g.until)}. Objetivo: ${g.objective}`);
+        return { text: `Poder pleno ${on ? 'alargado' : 'encendido'} hasta el ${day(g.until)}. El Maestro puede con orq lo que puedes tú, menos encenderlo o alargarlo. Todo queda en su resumen.`, pleno: D.pleno };
+      }
+      case 'pleno.off': {
+        if (!D.pleno.active) return { text: 'El poder pleno ya estaba apagado.', pleno: D.pleno };
+        const g = D.plenoTrail[D.plenoTrail.length - 1];
+        g.end = { kind: 'apagado', by: 'humano', ts: now(), motivo: '' };
+        D.pleno = { active: false, may_on: true, max_hours: 24, trail: true };
+        dirty.add('pleno');
+        orqNote('Poder pleno apagado desde el teléfono.');
+        return { text: 'Poder pleno apagado: el Maestro vuelve a dejarte lo que es tuyo. Su resumen dice qué hizo con él.', pleno: D.pleno };
+      }
+      case 'pleno.summary':
+        return { text: plenoSummary() };
+      case 'batch.plan':
+        return { plan: batchPlan() };
+      case 'batch.run': {
+        const shown = body.shown;
+        if (!Array.isArray(shown) || !shown.length || shown.some((x) => !x || typeof x.id !== 'string' || typeof x.commit !== 'string')) fail('Falta el plan que viste: pídelo otra vez.');
+        if (demoLog.planChange) {         // another ticket went back to its author and returned meanwhile
+          demoLog.planChange = false;
+          D.rebased = true;
+        }
+        const now2 = batchPlan();
+        const same = JSON.stringify(shown.map((x) => [x.id, x.commit])) === JSON.stringify(now2.places.map((x) => [x.id, x.commit]));
+        if (!same) fail('El plan cambió mientras lo mirabas: no se pidió nada. Mira el nuevo.', { changed: true, plan: now2 });
+        const id = runBatch(now2.places);
+        const asked = now2.places.map((x) => x.id);
+        return { text: `Integración pedida de ${asked.join(', ')}, en ese orden y de una en una. Si una no se integra, las que quedan no se intentan y te llega un aviso.`, batch: id, asked, stopped: '' };
+      }
+      case 'todo.mark': {
+        const { n, done, rev } = body;
+        if (!Number.isInteger(n) || n < 1 || n > 12) fail('Di qué paso: un número de 1 a 12.');
+        if (typeof done !== 'boolean') fail('Falta decir si el paso está hecho o se deshace.');
+        if (typeof rev !== 'string' || !/^[0-9a-f]{1,40}$/.test(rev)) fail('Falta la versión de la lista que viste: vuelve a abrirla.');
+        if (rev !== D.todo.rev) fail('La lista cambió mientras la mirabas: no se marcó nada. Mira la nueva.', { changed: true, todo: clone(D.todo) });
+        const step = D.todo.steps[n - 1];
+        if (!step) fail(`No hay un paso ${n}: la lista tiene ${D.todo.steps.length}.`, { changed: false, todo: clone(D.todo) });
+        if (step.done === done) return { text: 'Ya estaba así.', todo: clone(D.todo) };
+        Object.assign(step, { done, done_by: done ? 'humano' : '', done_at: done ? now() : null });
+        D.todo = { ...D.todo, updated: now() };
+        dirty.add('todo');
+        orqNote(`Te toca: paso ${n} ${done ? 'hecho' : 'por hacer otra vez'}, desde el teléfono.`);
+        return { text: done ? `Paso ${n} hecho.` : `Paso ${n} otra vez por hacer.`, todo: clone(D.todo) };
+      }
       case 'quota.refresh':
         for (const pool of D.quota) for (const w of pool.windows) w.used = Math.min(0.99, Math.max(0.01, w.used + (Math.random() - 0.4) * 0.04));
         dirty.add('quota');
@@ -1249,13 +1491,28 @@ export function createDemo(variant) {
         throw new OrderError('En la demostración esta sesión solo abre proyectos: lo demás se prueba en «reservas».', 'rejected', { ok: false });
       }
     }
+    if (variant === 'antiguo' && /^(pleno|batch|todo)\./.test(String(body.op))) {
+      throw new OrderError(`Orden desconocida: ${body.op}`, 'rejected', { ok: false, error: `Orden desconocida: ${body.op}` });
+    }
     const result = handle(clone(body));
+    if (variant === 'antiguo' && result && result.ticket) result.ticket = aged({ tickets: [result.ticket] }).tickets[0];
     later(30, flush);
     return { t: 'result', ok: true, ...clone(result) };
   }
 
   async function file(ticketId, name) {
+    demoLog.files.push(ticketId + '/' + name);
     await new Promise((resolve) => setTimeout(resolve, 260));
+    if (/^A-\d+$/.test(ticketId)) {
+      if (variant === 'offline' && !urls.has(ticketId + '/' + name)) throw new OrderError('El ordenador no está conectado.', 'offline');
+      const own = findFile(ticketId, name);
+      if (!own) throw new OrderError(`El artefacto ${ticketId} no tiene ningún archivo llamado ${name}.`, 'rejected');
+      const kind = fileKind(own.type, name);
+      const key = ticketId + '/' + name;
+      if (kind === 'text') return { name, kind, bytes: new TextEncoder().encode(own.text).length, url: '', text: async () => own.text };
+      if (!urls.has(key)) urls.set(key, URL.createObjectURL(await drawn(own.draw)));
+      return { name, kind, bytes: 0, url: urls.get(key), text: async () => '' };
+    }
     const t = byId(ticketId);
     const entry = t && t.files.find((f) => f.name === name);
     if (!entry) throw new OrderError(`${ticketId} no tiene ninguna entrega llamada ${name}.`, 'rejected');
@@ -1337,6 +1594,8 @@ export function createDemo(variant) {
       D.auto.held = [];
       Object.assign(D.quota[1].windows[0], { used: 0.24, resets_at: t0 + 11200, status: 'allowed' });
     }
+    drop('T-018', 'T-019', 'T-020');
+    D.todo = { ...D.todo, steps: [] };
     if (tone === 'pregunta' || tone === 'reposo') drop('T-012');
     if (tone === 'reposo') drop('T-013', 'T-014');
     D.notice = '';
@@ -1388,6 +1647,7 @@ export function createDemo(variant) {
       emit('sessions');
       if (variant === 'vacio') {
         D.tickets.length = 0;
+        D.todo = { ...D.todo, steps: [] };
         D.fleet.splice(1);
         D.decisions = [];
         D.conversation.events = [];
@@ -1433,6 +1693,13 @@ export function createDemo(variant) {
     },
     attach,
     order,
+    /** The fingerprint before a delicate order, in the demo: there is none to ask for; it counts that it was asked. */
+    async presence() {
+      demoLog.presence += 1;
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      if (demoLog.presenceFails) throw new Error('No se confirmó la huella: no se mandó nada.');
+      return true;
+    },
     /** Switching the computer on, in the demo: the signal "leaves", and nothing comes of it. */
     async forget(sid) {
       const at = sessions.findIndex((x) => x.sid === sid);
@@ -1447,6 +1714,19 @@ export function createDemo(variant) {
       return { ok: true };
     },
     file,
+    /** The whole index, page by page, as net.js asks for it. */
+    async artifacts() {
+      if (demoLog.indexWaitMs) await new Promise((resolve) => setTimeout(resolve, demoLog.indexWaitMs));
+      const rows = [];
+      let offset = 0;
+      let last = null;
+      while (offset != null) {
+        last = await order({ op: 'artifact.list', offset });
+        rows.push(...last.artifacts);
+        offset = last.next;
+      }
+      return { rows, total: last.total, capped: last.capped, mark: last.mark };
+    },
     async voice() {
       await new Promise((resolve) => setTimeout(resolve, 1100));
       return 'Integra el calendario y dile a sonnet que el webhook rechace las firmas falsas.';

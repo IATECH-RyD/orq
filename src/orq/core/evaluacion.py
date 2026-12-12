@@ -277,8 +277,8 @@ def escalation_causes(ticket: M.Ticket) -> list[str]:
     """Why it stopped each time it escalated, from orq's own messages (core/scheduler.py)."""
     out = []
     for item in ticket.history:
-        if item.state != M.ESCALATED:
-            continue
+        if item.state != M.ESCALATED or (item.note or "").startswith(M.GATES_AGAIN_NOTE):
+            continue        # a repetition of its gates that failed again stopped for the person, not for its author
         low = (item.note or "").lower()
         if "pide permiso" in low:
             out.append("permiso")
@@ -330,7 +330,9 @@ def rework_count(ticket: M.Ticket, verdicts: list[dict]) -> int:
     what the person dismissed, plus each gate that failed. (v1 counted round numbers, so a round reviewed twice
     counted once, and it held dismissed false alarms against the author.)"""
     asked = sum(1 for v in verdicts if v["verdict"] == "REQUEST_CHANGES" and v["blocking"] - v["dismissed"] > 0)
-    gates = sum(len(_GATE_FAIL.findall(h.note or "")) for h in ticket.history)
+    # a repetition of its gates (orq ticket compuertas) is no turn of its author: not a correction
+    gates = sum(len(_GATE_FAIL.findall(h.note or "")) for h in ticket.history
+                if not (h.note or "").startswith(M.GATES_AGAIN_NOTE))
     return asked + gates
 
 
@@ -832,6 +834,8 @@ class Evaluation:
     exploration: dict = field(default_factory=dict)
     #: seeded exams per reviewer (phase 3.4): ``{label: {"n", "detected", "blocking", "kinds", "cost"}}``
     exams: dict = field(default_factory=dict)
+    #: audits by the author's own laboratory (``--mismo-laboratorio``): counted apart, never scored for anyone
+    not_independent: int = 0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -847,7 +851,7 @@ def _exams_of(profile, tickets: list[M.Ticket], since: float, cut_off: float, us
     except OSError:
         return
     for t in tickets:
-        if not t.exam or t.created < since or t.created > cut_off or t.exam not in answers:
+        if not t.exam or t.same_lab_audit or t.created < since or t.created > cut_off or t.exam not in answers:
             continue
         result = examenes.grade(answers[t.exam], t)
         if result is None or not result["reviewer"]:
@@ -907,7 +911,7 @@ def evaluate(profiles: list, since: float = 0.0, cut_off: float | None = None, u
     unscored: dict[str, int] = {}
     exploration: dict = {"explored": 0, "rescued": 0, "skipped": 0, "causes": {}}
     exams: dict = {}
-    scored_authors = scored_reviews = total = 0
+    scored_authors = scored_reviews = total = not_independent = 0
 
     def row(cell: str, label: str, papel: str) -> Row:
         return cells.setdefault(cell, {}).setdefault(label, Row(label=label, papel=papel))
@@ -917,13 +921,17 @@ def evaluate(profiles: list, since: float = 0.0, cut_off: float | None = None, u
         reverted = reverted_commits(profile.root) if any(t.merged_commit for t in tickets) else set()
         fixed_by: dict[str, list[str]] = {}
         for t in tickets:
-            if t.created <= cut_off:
+            if t.created <= cut_off and not t.same_lab_audit:      # not independent: it corrects nobody's score
                 for target in t.fixes:
                     fixed_by.setdefault(target, []).append(t.id)
         risky = list(getattr(profile.integrate, "risky", []) or [])
         _exams_of(profile, tickets, since, cut_off, usage, exams)
         for t in tickets:
             if t.kind == "asset" or t.exam or t.created < since or t.created > cut_off:
+                continue
+            if t.same_lab_audit:
+                # not independent: its verdict is no review, for or against its auditor or whoever it audited
+                not_independent += 1
                 continue
             total += 1
             facts = ticket_facts(t, cache.get(t.id), usage)
@@ -1056,7 +1064,23 @@ def evaluate(profiles: list, since: float = 0.0, cut_off: float | None = None, u
                       tickets=total, scored_authors=scored_authors, scored_reviews=scored_reviews,
                       unscored=dict(sorted(unscored.items())), cells=table,
                       calibration=dict(sorted(calibration.items())), facts=all_facts, exploration=exploration,
-                      exams=dict(sorted(exams.items())))
+                      exams=dict(sorted(exams.items())), not_independent=not_independent)
+
+
+def cost_per_success(profile, kind: str, labels: list[str]) -> list[str] | None:
+    """What ``orq ranking`` says each configuration cost per clean success writing this kind of ticket in this
+    project (every difficulty together), as text; None unless it knows it for all of them."""
+    group = GROUP_BY_KIND.get(kind, kind)
+    rows = {r["label"]: r for r in evaluate([profile]).cells.get(f"{AUTHOR}|{group}|todas", [])}
+    out = []
+    for label in labels:
+        row = rows.get(label)
+        low, high = row["cost_per_success"] if row else (None, None)
+        if low is None or (high is None and not low):     # no clean success, or nothing priced
+            return None
+        estimated = "" if row["cost_kind"] == "real" else ", estimado"
+        out.append(f"{_money([low, high])} por éxito en {row['n']} ticket{'' if row['n'] == 1 else 's'}{estimated}")
+    return out
 
 
 # -- text ----------------------------------------------------------------------------------------------------------
@@ -1089,6 +1113,9 @@ def render(ev: Evaluation, summary_only: bool = False) -> str:
              f"cerrados hace {PARAMS['maturity_days']} días o más."]
     if ev.unscored:
         lines.append("Sin evaluar como autor: " + ", ".join(f"{k} {v}" for k, v in ev.unscored.items()) + ".")
+    if ev.not_independent:
+        lines.append(f"Auditorías NO independientes (mismo laboratorio, --mismo-laboratorio): {ev.not_independent}; "
+                     f"aparte, sin contar en los tickets ni puntuar a nadie.")
     x = ev.exploration or {}
     if x.get("explored") or x.get("skipped"):
         share = x["rescued"] / x["explored"] if x.get("explored") else 0.0

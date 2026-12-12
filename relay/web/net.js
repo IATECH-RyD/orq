@@ -23,8 +23,13 @@ const VERSION = 2;
 /** What a delivery may be shown as (protocol §6). Anything else is only offered to save. */
 const MIMES = new Set(['text/plain; charset=utf-8', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4',
   'video/webm', 'audio/mpeg', 'audio/wav', 'audio/ogg', 'application/pdf']);
-/** Opened deliveries kept in memory, so going back to one does not download it again. */
-const OPEN_FILES = 4;
+/** Opened deliveries kept in memory, so going back to one does not download it again (a document opens the
+ *  images it shows from the same artefact too): this many, and while they add up to less than OPEN_BYTES. */
+const OPEN_FILES = 12;
+const OPEN_BYTES = 200 * 1024 * 1024;
+/** An origin of files (protocol §5 `file.get`): a ticket, or an artefact the Maestro published. */
+const ARTIFACT_RE = /^A-\d{3,}$/;
+const INDEX_PAGES = 12;
 
 export class OrderError extends Error {
   constructor(message, code = '', result = null) {
@@ -89,6 +94,21 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
   let house = null;          // what opens with the house key (seal.house), once the relay handed its wrap
   let pass = '';             // having gone through the door, for as long as the relay said
   let doorFrame = null;      // the relay's challenge, while it waits for the proof
+  // the relay's name and this device's door keys, as the last challenge listed them: the fingerprint asked again
+  // before a delicate order (`presence`) uses the same key. Kept here: a pass still good brings no challenge.
+  let doorInfo = (() => {
+    try {
+      const kept = JSON.parse(readLocal('orq.door') || 'null');
+      return kept && typeof kept.rp === 'string' && Array.isArray(kept.registered) ? kept : null;
+    } catch {
+      return null;
+    }
+  })();
+  const keepDoor = (rp, registered) => {
+    doorInfo = { rp: String(rp || ''), registered: registered.filter((r) => r && typeof r.id === 'string' && typeof r.kind === 'string')
+      .map((r) => ({ id: r.id, kind: r.kind })).slice(0, 8) };
+    writeLocal('orq.door', JSON.stringify(doorInfo));
+  };
   let proving = false;
   let held = false;          // the door is waiting for the person: no reconnecting behind their back
   let frames = Promise.resolve();   // frames are handled one at a time, in the order they came
@@ -281,6 +301,7 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
       const reply = await doors.prove(frame, creds.dev);
       if (socket === ws && doorFrame === frame) {
         doorFrame = null;                  // a challenge is good once
+        if (reply.register) keepDoor(frame.rp, [...(Array.isArray(frame.registered) ? frame.registered : []), reply.register]);
         send(reply);
         setPhase('door', 'checking', '');
       }
@@ -380,6 +401,7 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
       case 'door': {
         clearTimeout(helloTimer);          // the relay now waits for the proof, up to two minutes
         doorFrame = m;
+        if (typeof m.rp === 'string' && Array.isArray(m.registered)) keepDoor(m.rp, m.registered);
         await prove();
         break;
       }
@@ -701,9 +723,10 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     } catch (err) {
       throw new OrderError(err instanceof seal.SealError ? err.message : 'No se pudo abrir el archivo.', 'file');
     }
-    const entry = { parts, mime, url: URL.createObjectURL(new Blob(parts, { type: mime })) };
+    const entry = { parts, mime, url: URL.createObjectURL(new Blob(parts, { type: mime })), bytes: parts.reduce((n, p) => n + (p.byteLength || p.size || 0), 0) };
     opened.set(key, entry);
-    while (opened.size > OPEN_FILES) {
+    const held = () => [...opened.values()].reduce((n, e) => n + (e.bytes || 0), 0);
+    while (opened.size > OPEN_FILES || (opened.size > 1 && held() > OPEN_BYTES)) {
       const [oldKey, old] = opened.entries().next().value;
       opened.delete(oldKey);
       URL.revokeObjectURL(old.url);
@@ -715,12 +738,14 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
    * Ask the PC for a delivery, download it from the relay and open it (protocol §6). Returns the file
    * ready to show: `url` is a `blob:` address of the opened bytes, which never leave the phone.
    */
-  async function file(ticket, name) {
+  async function file(origin, name) {
     const sid = S.sid;
-    const id = sid + '|' + ticket + '|' + name;
+    const id = sid + '|' + origin + '|' + name;
     let info;
     try {
-      info = (await order({ op: 'file.get', ticket, name }, { timeout: FILE_TIMEOUT_MS })).file || {};
+      // a ticket's delivery or an artefact of the Maestro's: the PC picks it from that origin's own list
+      const from = ARTIFACT_RE.test(origin) ? { artifact: origin } : { ticket: origin };
+      info = (await order({ op: 'file.get', ...from, name }, { timeout: FILE_TIMEOUT_MS })).file || {};
     } catch (err) {
       info = (err.code === 'offline' || err.code === 'link' || err.code === 'timeout') ? seenFiles()[id] : null;
       if (!info) throw err;
@@ -740,6 +765,22 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
       /** Keep it outside the app: the browser's own download, or the phone's downloads folder inside the app. */
       save: () => (native.present ? native.save(shown.split('/').pop() || 'archivo', mime, entry.parts) : null),
     };
+  }
+
+  /**
+   * The index of everything left for the person (protocol §5 `artifact.list`), every page. Returns
+   * `{rows, total, capped, mark}`; the caller keeps it for when the PC is off (`keepIndex`).
+   */
+  async function artifacts() {
+    const rows = [];
+    let offset = 0;
+    let last = null;
+    for (let page = 0; page < INDEX_PAGES && offset != null; page++) {
+      last = await order({ op: 'artifact.list', offset });
+      for (const row of Array.isArray(last.artifacts) ? last.artifacts : []) if (row && typeof row.name === 'string' && row.origin) rows.push(row);
+      offset = Number.isInteger(last.next) && last.next > offset ? last.next : null;
+    }
+    return { rows, total: Number(last && last.total) || rows.length, capped: !!(last && last.capped), mark: (last && last.mark) || null };
   }
 
   /** Recorded audio to text (protocol §8). Rejects with code `voice` when there is no voice service. */
@@ -786,7 +827,7 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     const snapshot = {
       t: 'snapshot', v: VERSION, sid: S.sid, at: S.at, project: S.project, maestro: S.maestro,
       conversation: { ...S.conversation, events: S.conversation.events.slice(-120) },
-      tickets: S.tickets, fleet: S.fleet, decisions: S.decisions, quota: S.quota, auto: S.auto, spend: S.spend, notice: S.notice,
+      tickets: S.tickets, fleet: S.fleet, decisions: S.decisions, quota: S.quota, auto: S.auto, spend: S.spend, notice: S.notice, artifacts: S.artifactsMark,
     };
     keys.idbSet('last', { sid: S.sid, sessions: S.sessions, snapshot }).catch(() => {});
   }
@@ -854,9 +895,12 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     enter,
     attach,
     order,
+    /** The fingerprint again before a delicate order (door.js `presence`): checked on this phone only. */
+    presence: () => doors.presence(doorInfo),
     wake,
     forget,
     file,
+    artifacts,
     voice,
     ensureSession,
     pushKey,
@@ -864,6 +908,8 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     pushUnsubscribe: (subscription) => postJson('/push/unsubscribe', subscription),
     forgetLocal: () => {
       writeLocal('orq.files', null);
+      writeLocal('orq.door', null);
+      doorInfo = null;
       for (const entry of opened.values()) URL.revokeObjectURL(entry.url);
       opened.clear();
       return keys.idbDel('last').catch(() => {});

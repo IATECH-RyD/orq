@@ -9,7 +9,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .. import paths
@@ -239,6 +242,115 @@ def installed_quota_engines(max_age_s: float = 300) -> list[str]:
     found = [engine for engine in QUOTA_ENGINES if get_adapter(engine).executable()]
     _installed = (now, found)
     return list(found)
+
+
+#: How to sign in to the engines whose CLI can say by itself, locally, whether it has a session. An installed
+#: engine without one fails its first ticket with a 401. agy is not here: it has no command for this (``agy
+#: models`` and ``agy usage`` go to Google).
+SIGN_IN = {"codex": "codex login", "claude": "claude auth login"}
+#: the most one check may take; the checks of several engines run at the same time
+LOGIN_TIMEOUT_S = 5.0
+#: how long an answer is kept, on disk: every ``orq`` command is a process of its own
+LOGIN_KEEP_S = 300.0
+
+
+def _login_cache_file():
+    return paths.data_dir() / "cache" / "sessions.json"
+
+
+def _login_argv(engine: str, env: dict[str, str]) -> list[str] | None:
+    from ..adapters import get_adapter
+
+    adapter = get_adapter(engine)
+    if engine == "codex":
+        return adapter.login_argv(env)
+    return [adapter.executable(), "auth", "status"]
+
+
+def _claude_signed_in(said: str) -> bool | None:
+    """What ``claude auth status`` printed (JSON). Only Anthropic's own sign-in is judged: with another
+    provider (Bedrock, Vertex) orq cannot tell."""
+    try:
+        data = json.loads(said[said.index("{"):said.rindex("}") + 1])
+    except ValueError:
+        return None
+    if data.get("loggedIn") is True:
+        return True
+    return False if data.get("loggedIn") is False and data.get("apiProvider") == "firstParty" else None
+
+
+def _end_tree(proc: subprocess.Popen) -> None:
+    """Kill a check that did not finish, with whatever it started."""
+    import psutil
+
+    try:
+        for child in psutil.Process(proc.pid).children(recursive=True):
+            child.kill()
+    except (psutil.Error, OSError):
+        pass
+    proc.kill()
+    try:
+        proc.wait(2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _signed_in(engine: str) -> bool | None:
+    """Ask the engine's CLI. None when it did not run, did not finish in time or did not say."""
+    from ..adapters import get_adapter
+
+    env = get_adapter(engine).environment(dict(os.environ))     # the one its agents will run with
+    argv = _login_argv(engine, env)
+    if argv is None:
+        return None
+    # to a file, not a pipe: a child of the CLI that outlives it cannot keep orq waiting
+    with tempfile.TemporaryFile() as out:
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    env=env, creationflags=NO_WINDOW)
+        except OSError:
+            return None
+        try:
+            code = proc.wait(LOGIN_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _end_tree(proc)
+            return None
+        out.seek(0)
+        said = out.read().decode("utf-8", errors="replace")
+    if engine == "codex":
+        return get_adapter(engine).signed_in(code, said)
+    return _claude_signed_in(said)
+
+
+def signed_out(engines: Iterable[str]) -> set[str]:
+    """Of ``engines``, those installed here that answer that they have no session. Whatever cannot be told is
+    left out. "No session" is not kept, so that signing in shows at once; "signed in" and "cannot tell" are,
+    for LOGIN_KEEP_S."""
+    from ..adapters import get_adapter
+    from .mailbox import atomic_write_text
+
+    try:
+        cache = dict(json.loads(_login_cache_file().read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        cache = {}
+    now = time.time()
+    wanted = set(engines)
+    ask = []
+    for engine in SIGN_IN:
+        kept = cache.get(engine)
+        if (engine in wanted and not (isinstance(kept, (int, float)) and 0 <= now - kept < LOGIN_KEEP_S)
+                and get_adapter(engine).executable()):
+            ask.append(engine)
+    if not ask:
+        return set()
+    with ThreadPoolExecutor(len(ask)) as pool:
+        answers = dict(zip(ask, pool.map(_signed_in, ask)))
+    cache.update({engine: now for engine, answer in answers.items() if answer is not False})
+    try:
+        atomic_write_text(_login_cache_file(), json.dumps(cache))
+    except OSError:
+        pass
+    return {engine for engine, answer in answers.items() if answer is False}
 
 
 async def all_choices(refresh: bool = False) -> list[ModelChoice]:

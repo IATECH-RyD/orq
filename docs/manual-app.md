@@ -113,12 +113,62 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
   Lo ves en la conversación. Al pedir **Integrar**, el ticket sale de aquí y queda «POR INTEGRAR»
   hasta que orq lo fusiona (puede esperar su turno o el cerrojo de Unity); mientras tanto no se puede
   aprobar, porque eso lo cerraría sin integrar.
+  - **Te toca**, fijada arriba: lo que el Maestro te dejó por hacer a ti (probar algo en el móvil,
+    contestar una pregunta, mirar un ticket), con una casilla por paso. Tocas la fila entera para marcarlo
+    hecho y otra vez para deshacerlo; el Maestro lo ve al momento. Si el Maestro cambió la lista mientras
+    la mirabas, no se marca nada y ves la nueva. Poner o borrar la lista es cosa suya (`orq pendientes`).
+  - **Poder pleno**, junto al piloto automático: durante unas horas (de 1 a 24) el Maestro puede con orq
+    lo que puedes tú, menos encenderlo o alargarlo, para cumplir un objetivo que escribes tú. La tarjeta
+    dice si está encendido, cuánto le queda, el objetivo y quién lo encendió. **Encender…** y
+    **Alargar…** piden primero tu huella (o el bloqueo del teléfono); **Apagar** solo pide confirmar.
+    **Resumen** cuenta qué hizo el Maestro con él y qué sigue vigente después (y desde qué teléfono se
+    encendió o alargó). Encenderlo desde el teléfono viene **apagado** en cada proyecto: hasta que lo
+    permites tú en el ordenador (`orq perfil cambiar pleno.phone_on true --por "<motivo>"`), la tarjeta lo
+    enseña, lo apaga y lee su resumen, y «Encender…» te explica eso mismo con la orden. El Maestro no
+    puede cambiar ese permiso, ni con el poder pleno. Alargar cuenta las horas **desde ahora**, como en la
+    terminal, y nunca lo acorta: si pides menos de lo que le queda, te dice cuántas hacen falta (para que
+    acabe antes, apágalo). Cada vez que se enciende o se alarga desde un teléfono te llega un aviso.
+  - **Integrar todos**, sobre «Listos para integrar» cuando hay dos o más: orq calcula el orden y te lo
+    enseña antes de pedir nada (por qué va cada uno donde va, y cuáles se quedan fuera y por qué; por
+    ejemplo, porque chocan con otro), y si después de cada uno se publica la rama o no, como lo dice la
+    terminal. Si al confirmar el plan ya no es el que viste (llegó otro ticket, alguno cambió), no se pide
+    nada y ves el nuevo. Si otro orq pide uno de esos tickets justo en ese instante, el lote se pide hasta
+    ahí y te lo dice. Mientras el lote avanza, cada ticket dice si se
+    integra ahora o espera su turno; si uno no entra, los que quedan no se intentan y una tarjeta te dice
+    dónde se paró y por qué, hasta que tocas «Entendido».
+  - **Auditoría NO independiente.** Si una auditoría la hizo un modelo del mismo laboratorio que el
+    autor (los dos de Anthropic, por ejemplo), su visto bueno no cuenta como aprobación: el ticket, su
+    revisión y el informe del revisor lo dicen en amarillo («Auditoría NO independiente (mismo
+    laboratorio): no cuenta como aprobación»). Sin veredicto todavía, la marca va aparte, sin tapar lo
+    que espera el ticket. Revísalo tú o pide otra revisión.
+
+  Con un orq antiguo en el ordenador, «Te toca», el poder pleno e «Integrar todos» no aparecen.
 - **Cuotas.** Cuánto llevas gastado de cada cuenta, cuándo se restablece, qué está en pausa por cuota y
   el interruptor de reanudación automática. También el coste por ticket.
-- **Entregas.** Los informes y archivos que dejaron los agentes (texto, imágenes, vídeo, PDF). Se
-  descifran en el teléfono.
+- **Artefactos.** Todo lo que se te dejó para leer o mirar, en un solo sitio: los informes, capturas y
+  vídeos de los tickets y los documentos que te publica el Maestro (`orq artefacto add`). Lo más reciente
+  primero, agrupado por día; cada tarjeta dice qué es, de dónde viene (el Maestro, tú o un ticket), la
+  hora, el tamaño, la versión y si es **nuevo** (no lo has abierto en este teléfono). El buscador encuentra
+  por nombre, título, número de ticket o título del ticket, sin importar acentos, mayúsculas ni guiones
+  («plan implementacion» encuentra «Plan de implementación v01»). Los filtros separan lo del Maestro de lo
+  de los tickets y documentos, imágenes, vídeo y audio u otros. Con cientos, salen de 60 en 60 («Ver
+  más»). Sin conexión se ve la última lista y se abre lo que ya abriste; olvidar el teléfono, o quitar una
+  sesión de la lista, borra esa lista guardada y las marcas de «nuevo». Una pregunta del Maestro en Te esperan ofrece «Ver …» para leer antes de
+  contestar, y su aviso en la conversación se toca para abrirlo.
+- **El visor.** Un documento se lee a un ancho cómodo con su índice (plegado arriba en el teléfono, fijo
+  al lado en una pantalla ancha); las tablas anchas se desplazan solas; el código lleva colores y
+  «Copiar»; las imágenes del mismo artefacto salen dentro del texto (nunca se descarga nada de internet).
+  Un enlace a una sección del mismo documento («ver [Riesgos](#riesgos)») salta a ella. Una página HTML se
+  enseña aislada (sin scripts, sin red, los enlaces no se abren) o como código. JSON se pliega y CSV se ve
+  como tabla; una muy grande enseña su principio (60 columnas y unas 20 000 celdas como mucho), lo dice, y
+  entera está en «Texto». Si hay varias versiones de un título, se salta entre ellas arriba.
+- **Entregas** (desde la ficha de un ticket). Los informes y archivos de ese ticket, con el mismo visor.
+  Todo se descifra en el teléfono.
 - **Sesiones.** Los proyectos abiertos, «Abrir un proyecto», este teléfono, los avisos, el tema y la
   versión de la app, y «Cómo se usa»: una guía de tarjetas animadas (se abre sola la primera vez).
+
+En un teléfono estrecho la barra de abajo lleva seis pestañas; «Conversación» se lee «Chat» para que
+quepan todas.
 
 La nova de la cabecera dice el estado de un vistazo: pulso lento en reposo, más rápido y brillante
 cuando hay agentes trabajando, y cambia de color cuando algo espera tu decisión o algo falló.
@@ -322,6 +372,12 @@ tienes los avisos de lo que te espera.
   ataque puede dar órdenes.
 - **La puerta.** Tener el teléfono no basta: para entrar hace falta tu huella o tu cara, que
   desbloquean una llave guardada en el hardware del teléfono. El pase dura 12 horas.
+- **La huella para el poder pleno.** Encenderlo o alargarlo desde el teléfono vuelve a pedir la huella,
+  con la misma llave. Esa comprobación la hace el propio teléfono: evita un toque sin querer o que otra
+  persona lo encienda con tu teléfono desbloqueado, pero el ordenador no puede comprobarla. Por eso
+  encenderlo desde el teléfono viene apagado y solo lo permites tú, en el ordenador
+  (`orq perfil cambiar pleno.phone_on true --por "<motivo>"`); apagarlo siempre se puede. Lo que sí
+  queda en el ordenador es qué teléfono lo encendió o alargó: en su rastro, en el resumen y en un aviso.
 - **Límites.** El relé y el gateway frenan a quien pruebe credenciales o inunde de peticiones; un
   teléfono con credencial válida nunca queda fuera por lo que hagan otros desde su misma red.
 - **Lo que un teléfono puede pedir** es una lista cerrada (hablar con el Maestro, actuar sobre tickets,
@@ -353,6 +409,9 @@ ven «Hay una versión nueva» en «Sesiones».
 - **No apaga ni reinicia el ordenador**, y encenderlo necesita el cable y la preparación de arriba.
 - **iPhone:** no hay app nativa; orq se instala como app web en la pantalla de inicio. Pasos, límites y qué aporta un Mac en `docs/iphone.md`.
 - **No edita código desde el teléfono**: se le pide al Maestro.
+- **No pone ni borra la lista «Te toca»**: solo marca y desmarca sus pasos.
+- **No busca dentro del contenido** de los artefactos, ni se comentan o editan desde el teléfono: el
+  buscador mira nombres y títulos.
 
 ## 13. Si algo no va
 

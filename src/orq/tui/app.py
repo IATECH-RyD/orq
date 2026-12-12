@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
 from collections import deque
@@ -16,7 +17,7 @@ from textual.css.query import NoMatches
 from textual.widgets import DataTable, Footer, Input, RichLog, Static
 
 from ..config import MaestroSpec, Profile
-from ..core import events as E, memory, models as M
+from ..core import events as E, memory, models as M, pendientes
 from ..core.catalog import ModelChoice, all_choices
 from ..core.events import Ev, shorten
 from ..core.fleet import fmt_tokens
@@ -38,6 +39,7 @@ from .screens import (
     InboxScreen,
     AdoptScreen,
     MaestroPicker,
+    PendientesScreen,
     SessionPicker,
     TextScreen,
     TicketScreen,
@@ -57,12 +59,27 @@ def local_server_up() -> bool:
 GENERAL = MAESTRO_ID
 #: ticket states worth interrupting the user (and telling the Maestro) about
 SETTLED = (M.AWAITING_HUMAN, M.ESCALATED, M.FAILED, M.DONE, M.PAUSED_QUOTA)
+#: the widgets of the main screen that the timers draw on
+REFRESHED = ("#header", "#pendientes", "#fleet", "#tickets", "#detail-title", "#log", "#typing", SchemaView)
+
+
+def drawing(work):
+    """A timer that only draws: it does nothing when there is nothing to draw on (_can_draw). While orq stops its
+    agents to leave it goes on drawing, so the person sees them stop. The scheduler's timer is not one of these."""
+    @functools.wraps(work)
+    def run(app: "OrqApp") -> None:
+        if app._can_draw():
+            work(app)
+    return run
 
 
 class OrqApp(App[int]):
     TITLE = "orq"
     CSS = """
     #header { height: 5; background: #0b1118; }
+    #pendientes { display: none; height: auto; max-height: 10; background: #1c1606; padding: 0 1;
+                  border-bottom: solid #d7a000; }
+    #pendientes.pending { display: block; }
     #table-view { height: 1fr; }
     Screen.mode-schema #table-view { display: none; }
     Screen.mode-table #schema { display: none; }
@@ -84,6 +101,7 @@ class OrqApp(App[int]):
         Binding("f4", "zoom", "Ampliar"),
         Binding("f5", "refresh_quota", "Cuotas"),
         Binding("f6", "toggle_view", "Esquema/Tabla"),
+        Binding("f7", "pendientes", "Te toca"),
         Binding("ctrl+k", "stop_agent", "Detener agente", priority=True),
         Binding("escape", "focus_prompt", "Mensaje", show=False),
         Binding("ctrl+q", "request_quit", "Salir", priority=True),
@@ -133,11 +151,18 @@ class OrqApp(App[int]):
         self._spend_cache: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._gpu_ticks = 0
         self._gpu_reading = False
+        #: «Te toca» (core/pendientes.py): the file as the timer last saw it, so that it is read again only when it
+        #: changes, and the note it was last told about (a corrupt file is said once, not every second)
+        self._pendientes_stamp: object = False
+        self._pendientes: pendientes.Lista = pendientes.Lista()
+        self._pendientes_note = ""
 
     # -- layout ----------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         yield Static(id="header")
+        # pinned under the header, outside both views and outside the conversation: no notice or message moves it
+        yield Static(id="pendientes", markup=False)
         yield SchemaView(id="schema")
         with Vertical(id="table-view"):
             yield DataTable(id="fleet", cursor_type="row")
@@ -147,7 +172,7 @@ class OrqApp(App[int]):
                     yield Static(id="detail-title")
                     yield RichLog(id="log", wrap=True, markup=False, max_lines=5000)
                     yield Static(id="typing")
-        yield Input(id="prompt", placeholder="Mensaje al Maestro y Enter.  F1 ayuda · F2 elegir Maestro · F3 te esperan")
+        yield Input(id="prompt", placeholder="Mensaje al Maestro y Enter.  F1 ayuda · F2 elegir Maestro · F3 te esperan · F7 te toca")
         yield Footer()
 
     def _main(self, selector, expect_type=None):
@@ -183,11 +208,13 @@ class OrqApp(App[int]):
         self.set_interval(1.0, self._refresh_fleet)
         self.set_interval(0.09, self._pulse_links)
         self.set_interval(2.0, self._refresh_tickets)
+        self.set_interval(1.0, self._refresh_pendientes)
         self.set_interval(1.5, self._tick)
         self.set_interval(180.0, self.action_refresh_quota)
         self.action_refresh_quota()
         self._refresh_fleet()
         self._refresh_tickets()
+        self._refresh_pendientes()
         self._show_agent(GENERAL)
         self._main("#prompt", Input).focus()
 
@@ -298,6 +325,22 @@ class OrqApp(App[int]):
 
     # -- periodic refresh ------------------------------------------------
 
+    def _ended(self) -> bool:
+        """The app has asked to exit, or no longer runs."""
+        return self._exit or not self.is_running
+
+    def _can_draw(self) -> bool:
+        """False once the app has ended or the main screen has lost its widgets. A timer can still fire then:
+        Textual takes the screens down before it stops the app's timers, and query_one raises NoMatches."""
+        if self._ended() or not self.screen_stack:
+            return False
+        try:
+            for selector in REFRESHED:
+                self._main(selector)
+        except NoMatches:
+            return False
+        return True
+
     def _start_remote(self) -> None:
         """Let a paired phone see and drive this same session, through the person's relay."""
         from ..config import load_rc
@@ -322,7 +365,8 @@ class OrqApp(App[int]):
         self.hub.note(f"Control remoto activado hacia {spec.url}. `orq rc pair`, desde otra terminal, empareja un teléfono.")
 
     def _tick(self) -> None:
-        if self._quitting:
+        # never by the widgets: this is what launches tickets and integrations
+        if self._quitting or self._ended():
             return
         try:
             self.scheduler.tick()
@@ -352,6 +396,7 @@ class OrqApp(App[int]):
         finally:
             self._gpu_reading = False
 
+    @drawing
     def _refresh_fleet(self) -> None:
         now = time.time()
         stall = self.profile.limits.stall_minutes * 60
@@ -393,16 +438,11 @@ class OrqApp(App[int]):
             self._sync_schema()
         self._write_fleet_file(views, now, stall)
 
+    @drawing
     def _pulse_links(self) -> None:
         """Move the light along the lines of the schema, only while it is on screen and something is working."""
-        if self.orq_view == "schema" and len(self.screen_stack) == 1 and not self._quitting:
-            # every 0.09 s: it may fire while the app is closing and its widgets are already gone (test_schema
-            # failed now and then at the end of run_test). Nothing to animate then.
-            try:
-                view = self._main(SchemaView)
-            except NoMatches:
-                return
-            view.animate_links()
+        if self.orq_view == "schema" and len(self.screen_stack) == 1:
+            self._main(SchemaView).animate_links()
 
     def _sync_schema(self) -> None:
         talk = ""
@@ -444,6 +484,7 @@ class OrqApp(App[int]):
         except OSError:
             pass
 
+    @drawing
     def _refresh_tickets(self) -> None:
         stamps = self.hub.mailbox.mtimes()
         if stamps == self._ticket_stamp and not self._first_ticket_pass:
@@ -472,6 +513,64 @@ class OrqApp(App[int]):
             if ticket.state in SETTLED:
                 self._ticket_settled(ticket)
         self._first_ticket_pass = False
+
+    @drawing
+    def _refresh_pendientes(self) -> None:
+        """The panel «Te toca»: shown while the list has steps still to do. The file is looked at every second but
+        read only when it changed, so what the Maestro puts from its terminal (or the person marks with
+        ``orq pendientes``) appears without restarting. It only draws: nothing here launches work."""
+        state = self.hub.state_dir
+        stamp = pendientes.stamp(state)
+        if stamp == self._pendientes_stamp:
+            return
+        self._pendientes_stamp = stamp
+        lista = pendientes.load(state)
+        self._pendientes = lista
+        panel = self._main("#pendientes", Static)
+        if lista.pending():
+            panel.update(render.pendientes_panel(lista))
+            panel.add_class("pending")
+        else:
+            panel.update("")
+            panel.remove_class("pending")
+        if lista.note != self._pendientes_note:
+            self._pendientes_note = lista.note
+            if lista.note:
+                self.hub.note(lista.note[:1].upper() + lista.note[1:] + ".")
+
+    def pendientes_changed(self) -> None:
+        """Something marked a step from inside the interface: draw it now instead of at the next second."""
+        self._pendientes_stamp = False
+        self._refresh_pendientes()
+
+    def action_pendientes(self) -> None:
+        if not self._pendientes.steps and not self._pendientes.note:
+            self.notify("No hay nada pendiente para ti.", timeout=4)
+            return
+        self.push_screen(PendientesScreen(self.hub.state_dir), self._pendientes_closed)
+
+    def _pendientes_closed(self, result) -> None:
+        """A step that names a ticket (T-NNN) or a decision (D-NNN) opens it, as F3 does."""
+        if not result:
+            return
+        _, item = result
+        if item.startswith("T-"):
+            try:
+                self.hub.mailbox.get(item)
+            except MailboxError:
+                self.notify(f"No existe el ticket {item}.", severity="warning", markup=False, timeout=6)
+                return
+            self._open_ticket(item)
+            return
+        try:
+            decision = self.hub.decisions.get(item)
+        except MailboxError:
+            self.notify(f"No existe la decisión {item}.", severity="warning", markup=False, timeout=6)
+            return
+        if decision.state != "asked":
+            self.notify(f"{item} ya está contestada: {decision.answer}", markup=False, timeout=6)
+            return
+        self._inbox_picked(("decision", item))
 
     def _ticket_settled(self, ticket: M.Ticket) -> None:
         note = ticket.history[-1].note if ticket.history else ""
@@ -846,6 +945,9 @@ class OrqApp(App[int]):
         self._open_ticket(ticket_id)
 
     def action_refresh_quota(self) -> None:
+        if self._ended():           # it draws on no widget of its own
+            return
+
         async def go() -> None:
             await self.hub.refresh_agy_quota()
             if await asyncio.to_thread(local_server_up):
@@ -932,6 +1034,9 @@ class OrqApp(App[int]):
             if action == "deliveries":
                 self.push_screen(DeliveriesScreen(ticket_id, self.hub.state_dir))
                 return
+            if action == "integrate_all":
+                self._integrate_all()
+                return
             if action == "integrate":
                 def confirmed(yes: bool | None) -> None:
                     if not yes:
@@ -947,9 +1052,7 @@ class OrqApp(App[int]):
                         return
                     self.hub.note(f"{ticket_id}: integración pedida; orq fusiona, pasa las compuertas y no hace push.")
 
-                target = self.profile.integrate.branch or "la rama del proyecto"
-                self.push_screen(ConfirmScreen(f"¿Integrar {ticket_id} en {target}? Un commit, sus compuertas y sin push.",
-                                               yes="Sí, integrar", no="No"), confirmed)
+                self._spawn(self._ask_integrate(ticket_id, confirmed))
                 return
             target = {"approve": M.DONE, "requeue": M.QUEUED, "cancel": M.CANCELLED}[action]
             try:
@@ -963,8 +1066,70 @@ class OrqApp(App[int]):
             self._ticket_stamp = {}
             self._refresh_tickets()
 
-        from ..core import deliveries
-        self.push_screen(TicketScreen(ticket, delivered=len(deliveries.files_of(self.hub.state_dir, ticket_id))), acted)
+        from ..core import deliveries, lote
+        self.push_screen(TicketScreen(ticket, delivered=len(deliveries.files_of(self.hub.state_dir, ticket_id)),
+                                      waiting=lote.count(self.profile, self.hub.mailbox.list())), acted)
+
+    async def _ask_integrate(self, ticket_id: str, confirmed) -> None:
+        """The question before integrating one ticket, with what it should know first (core/lote.py): it never stops
+        anything. Git runs out of the interface's thread."""
+        from ..core import lote
+
+        target = self.profile.integrate.branch or "la rama del proyecto"
+        lines = await asyncio.to_thread(lote.warnings_for, self.profile, self.hub.mailbox.list(), ticket_id)
+        warned = "".join(f"\nAviso: {line}." for line in lines)
+        self.push_screen(ConfirmScreen(f"¿Integrar {ticket_id} en {target}? Un commit, sus compuertas y sin push."
+                                       + warned, yes="Sí, integrar", no="No"), confirmed)
+
+    def _integrate_all(self) -> None:
+        self._spawn(self._integrate_all_async())
+
+    async def _integrate_all_async(self) -> None:
+        """«Integrar todos»: the plan in the question, and on a yes the batch asked for as `orq ticket integrate --todos`
+        does (core/lote.py). If the plan changed while the question was open (another ticket, another order or another
+        commit), nothing is asked for. The plan is worked out of the interface's thread."""
+        from ..core import integrate, lote
+        from ..core.scheduler import claimed_elsewhere
+
+        mine = set(self.scheduler.active)
+
+        def settled_plan() -> lote.Plan:
+            # a batch that already stopped lets go of its tickets first, as the scheduler's next look would
+            lote.settle(self.hub, mine | claimed_elsewhere(self.profile.state_dir))
+            return lote.plan(self.profile, self.hub.mailbox.list())
+
+        shown = await asyncio.to_thread(settled_plan)
+        text = "\n".join(shown.lines())
+        if shown.problem or not shown.places:
+            self.notify(text, severity="warning", markup=False, timeout=15)
+            return
+
+        async def ask(now: lote.Plan) -> None:
+            if not lote.same_plan(shown, now):
+                self.notify("El plan cambió mientras lo leías: no se pidió nada. Ábrelo otra vez.\n" + "\n".join(now.lines()),
+                            severity="warning", markup=False, timeout=15)
+                return
+            try:
+                batch, asked, stopped = lote.request_all(self.profile, self.hub.mailbox, now)
+            except (integrate.Stop, MailboxError) as exc:
+                self.notify(str(exc), severity="warning", markup=False, timeout=12)
+                return
+            if asked:
+                self.hub.note(f"{batch}: integración pedida de {', '.join(asked)}, en ese orden y de una en una; si una "
+                              f"no se integra, las que quedan no se intentan.")
+            if stopped:
+                self.notify(f"No se pidió el resto: {stopped}", severity="warning", markup=False, timeout=12)
+
+        async def again() -> None:
+            await ask(await asyncio.to_thread(lote.plan, self.profile, self.hub.mailbox.list()))
+
+        def confirmed(yes: bool | None) -> None:
+            if yes:
+                self._spawn(again())
+
+        self.push_screen(ConfirmScreen(f"¿Integrar todos en este orden? Cada uno, un commit con sus compuertas; si uno "
+                                       f"no se integra, los que quedan no se intentan.\n\n{text}",
+                                       yes=f"Sí, integrar los {len(shown.places)}", no="No"), confirmed)
 
     def action_stop_agent(self) -> None:
         target = self.selected

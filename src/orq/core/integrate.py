@@ -5,7 +5,9 @@ mechanical part, and pushes only if the project says ``push = true``:
 
 1. the commit the person was shown is squashed onto the tip of the target branch in a folder of its
    own, so the project folder is not touched while anything can still fail;
-2. the integration gates (``[integrate] gates``) run there;
+2. the integration gates (``[integrate] gates``) run there; with ``[integrate] reuse_gates``, one that already passed
+   on exactly that tree a moment ago (the ticket's own gates, when its branch was up to date) is not run again and
+   its step says so (core/reuso.py);
 3. only then the target branch moves, fast-forward, in the project folder;
 4. the closing steps (``[integrate] after``) run in the project folder: a full pass, a build,
    installing it on a device;
@@ -32,7 +34,7 @@ from typing import TYPE_CHECKING
 
 from ..adapters.base import MODE_AUTHOR
 from ..config import MaestroSpec, Profile
-from . import gitops, models as M, review, worktrees
+from . import gitops, models as M, reuso, review, worktrees
 from .events import shorten
 from .mailbox import Mailbox, MailboxError, atomic_write_text
 from .models import AgentReq
@@ -48,47 +50,75 @@ class Stop(Exception):
     """The integration cannot go on; the message is for the person."""
 
 
+class PlenoOver(Stop):
+    """The full power the Maestro asked for this integration with ended while it ran: it is not merged."""
+
+
+#: the history line of an escalated ticket the Maestro accepts as it is with full power (``request``)
+ACCEPTED_WITH_PLENO = "el Maestro lo acepta como está, con el poder pleno"
+
+
 def branch_of(ticket: M.Ticket) -> str:
     return ticket.scope.branch or f"orq/{ticket.id.lower()}"
+
+
+def _unmet(profile: Profile, ticket: M.Ticket, accept_changes: bool) -> list[tuple[str, str]]:
+    """The conditions of the Maestro integrating on its own that this ticket does not meet, in the order they are
+    told: ``(what, message for the person)``. Empty when the Maestro may integrate it by itself."""
+    spec = profile.integrate
+    mine = "eso lo integra la persona (desde la interfaz, el teléfono o `orq ticket integrate`). Déjale una decisión"
+    out: list[tuple[str, str]] = []
+    if ticket.state != M.AWAITING_HUMAN:
+        out.append((f"sin aprobación (está {ticket.state_label()})",
+                    f"{ticket.id} está en {ticket.state_label()}, no aprobado por su revisor: {mine}."))
+    if accept_changes:
+        out.append(("--accept-changes: commits que el revisor no vio",
+                    f"aceptar cambios que el revisor no vio es cosa de la persona: {mine}."))
+    last = [v for v in ticket.verdicts if v.get("round") == ticket.round and v.get("mode") != "asset"]
+    approvals = {str(v.get("reviewer")) for v in last if v.get("verdict") == "APPROVE"}
+    if not approvals or any(v.get("verdict") != "APPROVE" for v in last):
+        out.append(("sin la aprobación de su revisor en esta ronda",
+                    f"{ticket.id} no tiene la aprobación de su revisor en esta ronda: {mine}."))
+    held = [i for v in last for i in review.blocking(v)]
+    if held:
+        which = ", ".join(f"{i['n']} ({i['severity']})" for i in held if i.get("n")) or str(len(held))
+        out.append((f"hallazgos que bloquean: {which}",
+                    f"la revisión de {ticket.id} dejó hallazgos que bloquean, aunque aprobara: {which}. Un minor lo "
+                    f"puedes dar por resuelto con `orq ticket resolve {ticket.id} <n> --why`; estos, {mine}."))
+    if not spec.reserved and not spec.risky:
+        return out
+    target = spec.branch or worktrees.current_branch(profile.root) or "HEAD"
+    code, diff = worktrees._git(profile.root, "diff", "--name-only", f"{target}...{branch_of(ticket)}")
+    if code != 0:
+        out.append(("no se pudo ver qué archivos toca", f"no se pudo ver qué archivos toca {ticket.id}: {mine}."))
+        return out
+    files = [line.strip().replace("\\", "/") for line in diff.splitlines() if line.strip()]
+    kept = sorted({f for f in files for pattern in spec.reserved if _glob(f, pattern)})
+    if kept:
+        some = f"{', '.join(kept[:4])}{'…' if len(kept) > 4 else ''}"
+        out.append((f"toca lo reservado a la persona ({some})",
+                    f"{ticket.id} toca lo que la persona se reservó ({some}): {mine}."))
+    risky = sorted({f for f in files for pattern in spec.risky if _glob(f, pattern)})
+    if risky and len(approvals) < max(1, spec.risky_reviewers):
+        some = f"{', '.join(risky[:4])}{'…' if len(risky) > 4 else ''}"
+        out.append((f"área de riesgo ({some}) con {len(approvals)} revisor de {spec.risky_reviewers}",
+                    f"{ticket.id} toca un área de riesgo ({some}) y la aprobó {len(approvals)} revisor de "
+                    f"{spec.risky_reviewers}: encarga la validación que falta, o {mine}."))
+    return out
 
 
 def _own_decision(profile: Profile, ticket: M.Ticket, accept_changes: bool) -> None:
     """The Maestro integrating on its own (``[integrate] by = "maestro"``): only what a reviewer approved
     without leaving anything open, and nothing the person kept for themselves. Raises ``Stop`` with what
     to tell the person otherwise; the same request made by the person goes through."""
-    spec = profile.integrate
-    mine = "eso lo integra la persona (desde la interfaz, el teléfono o `orq ticket integrate`). Déjale una decisión"
-    if ticket.state != M.AWAITING_HUMAN:
-        raise Stop(f"{ticket.id} está en {ticket.state_label()}, no aprobado por su revisor: {mine}.")
-    if accept_changes:
-        raise Stop(f"aceptar cambios que el revisor no vio es cosa de la persona: {mine}.")
-    last = [v for v in ticket.verdicts if v.get("round") == ticket.round and v.get("mode") != "asset"]
-    approvals = {str(v.get("reviewer")) for v in last if v.get("verdict") == "APPROVE"}
-    if not approvals or any(v.get("verdict") != "APPROVE" for v in last):
-        raise Stop(f"{ticket.id} no tiene la aprobación de su revisor en esta ronda: {mine}.")
-    held = [i for v in last for i in review.blocking(v)]
-    if held:
-        which = ", ".join(f"{i['n']} ({i['severity']})" for i in held if i.get("n")) or str(len(held))
-        raise Stop(f"la revisión de {ticket.id} dejó hallazgos que bloquean, aunque aprobara: {which}. Un minor lo "
-                   f"puedes dar por resuelto con `orq ticket resolve {ticket.id} <n> --why`; estos, {mine}.")
-    if not spec.reserved and not spec.risky:
-        return
-    target = spec.branch or worktrees.current_branch(profile.root) or "HEAD"
-    code, out = worktrees._git(profile.root, "diff", "--name-only", f"{target}...{branch_of(ticket)}")
-    if code != 0:
-        raise Stop(f"no se pudo ver qué archivos toca {ticket.id}: {mine}.")
-    files = [line.strip().replace("\\", "/") for line in out.splitlines() if line.strip()]
-    kept = sorted({f for f in files for pattern in spec.reserved if _glob(f, pattern)})
-    if kept:
-        raise Stop(f"{ticket.id} toca lo que la persona se reservó ({', '.join(kept[:4])}{'…' if len(kept) > 4 else ''}): {mine}.")
-    risky = sorted({f for f in files for pattern in spec.risky if _glob(f, pattern)})
-    if risky and len(approvals) < max(1, spec.risky_reviewers):
-        raise Stop(f"{ticket.id} toca un área de riesgo ({', '.join(risky[:4])}{'…' if len(risky) > 4 else ''}) y la aprobó "
-                   f"{len(approvals)} revisor de {spec.risky_reviewers}: encarga la validación que falta, o {mine}.")
+    unmet = _unmet(profile, ticket, accept_changes)
+    if unmet:
+        raise Stop(unmet[0][1])
 
 
 def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = "", by: str = "humano",
-            accept_changes: bool = False, caller: str = "humano") -> str:
+            accept_changes: bool = False, caller: str = "humano", publish: bool = False, motivo: str = "",
+            pleno=None, batch: tuple[str, int, int] | None = None) -> str:
     """Record that the person wants this ticket integrated. Returns the branch it will go to, for the
     answer. Raises ``Stop`` when it is not something to integrate.
 
@@ -97,14 +127,69 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
     asked for, unless the person accepts the new tip.
 
     ``caller`` is who really runs the command (``core.caller``), whatever ``by`` says: when it is the
-    Maestro and the project lets it integrate on its own, the conditions of that are checked here."""
+    Maestro and the project lets it integrate on its own, the conditions of that are checked here.
+
+    ``pleno``: the Maestro's full power (core/pleno.py ``power``). Then it integrates whatever ``[integrate] by``
+    says, and may go past any of those conditions with a ``motivo``; what it went past, the reason and the push are
+    written in the trail first, and if the trail cannot be written nothing is asked for. ``publish``: push the
+    target branch at the end even if the profile says ``push = false`` (never forced); the Maestro only with full
+    power.
+
+    ``batch``: ``(id, place, of)`` when it is asked for as part of «Integrar todos» (core/lote.py). One that is still
+    asked for in a batch is not asked for again on its own (it would leave the batch, and the batch would go on
+    without it); one of a batch whose integration did not end integrated first stops the rest of its batch."""
+    from . import pleno as P
+
     ticket = box.get(ticket_id)
     if ticket.kind not in ("implement", "spike"):
         raise Stop(f"{ticket.id} es un ticket {ticket.kind}: solo se integra lo que un autor escribió en su rama")
-    if caller == "maestro" and profile.integrate.by == "maestro":
+    # still in a batch it would leave: refused while that batch is healthy; the batch is closed only once
+    # everything below has said yes (a request refused changes nothing)
+    old_batch = ticket.merge_batch if ticket.merge_batch and (batch is None or batch[0] != ticket.merge_batch) else ""
+    if old_batch:
+        if ticket.merge_requested and ticket.state == M.AWAITING_HUMAN:
+            raise Stop(f"{ticket.id} ya está pedido en el lote {old_batch} (puesto {ticket.merge_batch_pos}): "
+                       f"orq lo integra cuando le toque, después de los anteriores. Si ya no lo quieres ahí, devuélvelo "
+                       f"a la cola o cancélalo")
+        if ticket.state == M.MERGING:
+            raise Stop(f"{ticket.id} se está integrando ahora, en el lote {old_batch}: espera a que acabe")
+        if ticket.state == M.DONE or ticket.merged_commit:
+            raise Stop(f"{ticket.id} ya está integrado (lote {old_batch}): no hay nada que pedir")
+        busy = [t.id for t in box.list() if t.merge_batch == old_batch and t.id != ticket.id and t.state == M.MERGING]
+        if busy:
+            raise Stop(f"en el lote {old_batch} de {ticket.id} se está integrando {busy[0]}: espera a que acabe y "
+                       f"vuelve a pedirlo")
+    motivo = " ".join((motivo or "").split())
+    skipped: list[str] = []
+    if caller == "maestro" and pleno is not None:
+        unmet = _unmet(profile, ticket, accept_changes)
+        skipped = [what for what, _ in unmet]
+        if skipped and not motivo:
+            raise Stop(f"con el poder pleno puedes integrar {ticket.id} aunque " + "; ".join(skipped) + ". Es saltarse "
+                       "una condición: di por qué con --motivo \"<por qué>\" (queda en el rastro que lee la persona).")
+        by = P.BY
+    elif caller == "maestro" and publish:
+        raise Stop("pedir el push al integrar (--publicar) es de la persona; el Maestro, solo con el poder pleno")
+    elif caller == "maestro" and profile.integrate.by == "maestro":
         _own_decision(profile, ticket, accept_changes)
+    if pleno is not None and caller == "maestro":
+        # what would stop it below is said before anything is written: the trail holds what was asked for
+        if ticket.state not in (M.ESCALATED, M.AWAITING_HUMAN):
+            raise Stop(f"{ticket.id} está en {ticket.state_label()}: se integra cuando espera a la persona (aprobado por "
+                       "su revisor o escalado)")
+        code, tip = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{branch_of(ticket)}^{{commit}}")
+        if code == 0 and tip and ticket.delivered_commit and tip != ticket.delivered_commit and not accept_changes:
+            raise Stop(f"la rama {branch_of(ticket)} cambió después de lo que se entregó (era {ticket.delivered_commit[:7]}, "
+                       f"ahora está en {tip[:7]}): eso no pasó por el revisor. Para integrarlo igualmente: "
+                       f"orq ticket integrate {ticket.id} --accept-changes --motivo \"…\"")
+        try:
+            P.record(profile.state_dir, pleno, "integrar", f"{ticket.id} {ticket.title}"[:200], motivo=motivo,
+                     skipped=skipped, ticket=ticket.id, push=bool(publish) or None)
+        except P.TrailError as exc:
+            raise Stop(str(exc)) from exc
     if ticket.state == M.ESCALATED:
-        box.transition(ticket.id, M.AWAITING_HUMAN, "la persona lo acepta como está", by=by)
+        box.transition(ticket.id, M.AWAITING_HUMAN, ACCEPTED_WITH_PLENO
+                       + (f": {motivo}" if motivo else "") if by == P.BY else "la persona lo acepta como está", by=by)
         ticket = box.get(ticket.id)
     if ticket.state != M.AWAITING_HUMAN:
         raise Stop(f"{ticket.id} está en {ticket.state_label()}: se integra cuando te espera (aprobado por su revisor "
@@ -121,11 +206,29 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
         ticket.delivered_commit = tip
     elif tip and not shown:
         ticket.delivered_commit = tip
+    if old_batch:
+        from . import lote
+
+        commit = ticket.delivered_commit
+        lote.close(profile, box, old_batch)        # the rest of its batch is not tried after it
+        ticket = box.get(ticket.id)
+        ticket.delivered_commit = commit
     ticket.merge_requested = True
     ticket.merge_requested_at = time.time()
     if message:
         ticket.merge_message = message
-    ticket.history.append(M.HistoryItem(state=ticket.state, note="integración pedida", by=by))
+    ticket.merge_publish = bool(publish)
+    # tied to the full power (not done if it is over when orq comes to it) only what the Maestro could not ask for
+    # without it: with `[integrate] by = "maestro"`, what is approved, clean and not published is its own anyway
+    needed = bool(skipped) or bool(publish) or profile.integrate.by != "maestro"
+    ticket.merge_pleno = pleno.id if (pleno is not None and caller == "maestro" and needed) else None
+    ticket.merge_batch, ticket.merge_batch_pos = (batch[0], batch[1]) if batch else ("", 0)
+    note = "integración pedida" + (" con push (--publicar)" if publish else "")
+    if batch:
+        note += f" (lote {batch[0]}, {batch[1]} de {batch[2]})"
+    if by == P.BY:
+        note += " con el poder pleno" + (f"; saltó: {'; '.join(skipped)}. Motivo: {motivo}" if skipped else "")
+    ticket.history.append(M.HistoryItem(state=ticket.state, note=note, by=by))
     box.save(ticket)
     return profile.integrate.branch or "la rama que tenga la carpeta del proyecto"
 
@@ -235,14 +338,24 @@ async def _run_gates(sched: "Scheduler", ticket_id: str, names: list[str], where
             if steps is not None:
                 steps.mark(f"{prefix}:{name}", "skip", "no toca lo que mira")
             continue
-        if steps is not None:
-            steps.run(f"{prefix}:{name}")
         command = gate.cmd.replace("{base}", base)
         key = f"{prefix}:{name}"
+        found, seen = None, None
+        if prefix == "gate":
+            # not the closing steps: they build and install, which is not a check a same tree makes needless
+            found, seen = await sched._reusable(name, gate, command, where)
+        if found is not None:
+            if steps is not None:
+                steps.mark(key, "skip", reuso.said(found))
+            sched._said_reused(ticket_id, name, found)
+            continue
+        if steps is not None:
+            steps.run(key)
         wait = (lambda why, key=key: steps.mark(key, "run", f"espera: {why}" if why else "con su cerrojo")) if steps is not None else None
         code, tail = await sched._run_gate(ticket_id, name, command, where, gate.timeout_min * 60, on_wait=wait)
         if code not in gate.ok_exit:
             raise Stop(f"{label} «{name}» falló (código {code}). Últimas líneas:\n{tail[-1500:]}")
+        await sched._remember_pass(ticket_id, name, seen, where, "integración")
 
 
 def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: str, target: str) -> str:
@@ -267,11 +380,58 @@ def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: 
     return ""
 
 
+def _accepted_with_pleno(ticket: M.Ticket) -> bool:
+    """Whether the ticket waits for the person only because the Maestro accepted it as it was, escalated, with full
+    power (``request``): no reviewer approved it. Read back in its history to where it last came to wait."""
+    from . import pleno as P
+
+    for item in reversed(ticket.history):
+        if item.state == M.AWAITING_HUMAN and item.by == P.BY and item.note.startswith(ACCEPTED_WITH_PLENO):
+            return True
+        if item.state not in (M.AWAITING_HUMAN, M.MERGING):
+            return False
+    return False
+
+
+def _pleno_over(hub, ticket: M.Ticket, publish: bool, when: str) -> None:
+    """An integration the Maestro asked for with a full power that is over (switched off, past its deadline, another
+    one since) is not done, nor its push: said in the ticket's history and in the trail. An escalated ticket it had
+    accepted as it was goes back to escalated, so that it does not look approved. Never raises."""
+    from . import pleno as P
+
+    grant_id = ticket.merge_pleno or "?"
+    ticket.merge_requested, ticket.merge_publish, ticket.merge_pleno = False, False, None
+    note = (f"no se integra{' ni se publica' if publish else ''}: lo pidió el Maestro con el poder pleno {grant_id}, "
+            f"que {when}. Si lo quieres, pídelo tú (orq ticket integrate {ticket.id})")
+    if ticket.state not in M.TERMINAL_STATES:
+        if _accepted_with_pleno(ticket):
+            # not a move of the transitions table: it undoes the Maestro's acceptance, which only that power allowed
+            ticket.state = M.ESCALATED
+            note += (". Vuelve a escalado: venía escalado y lo aceptó como estaba el Maestro con ese poder, sin la "
+                     "aprobación de un revisor")
+        elif ticket.state == M.MERGING:
+            ticket.state = M.AWAITING_HUMAN
+        ticket.history.append(M.HistoryItem(state=ticket.state, note=note, by="orq"))
+    try:
+        hub.mailbox.save(ticket)
+    except (MailboxError, OSError):
+        pass
+    P.not_done(hub.state_dir, grant_id, f"integrar {ticket.id}" + (" y publicar" if publish else ""), ticket=ticket.id)
+    hub.note(f"{ticket.id}: {note}")
+
+
 async def integrate(sched: "Scheduler", ticket_id: str) -> None:
     hub = sched.hub
     profile, spec, root = hub.profile, hub.profile.integrate, hub.profile.root
     ticket = hub.mailbox.get(ticket_id)
     ticket.merge_requested = False              # whatever happens, it is not tried again on its own
+    if ticket.merge_pleno:
+        from . import pleno as P
+
+        if not P.still_on(hub.state_dir, ticket.merge_pleno):
+            # asked for with a full power that is over: what the Maestro could only ask for with it is not done now
+            _pleno_over(hub, ticket, spec.push or ticket.merge_publish, "ya no está activo")
+            return
     hub.mailbox.save(ticket)
     branch = branch_of(ticket)
     sched._move(ticket_id, M.MERGING, "integrando")
@@ -299,7 +459,8 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
             plan.append(("agent", "Agente de cierre"))
         if spec.cleanup:
             plan.append(("cleanup", "Borrar la rama y la carpeta del ticket"))
-        if spec.push:
+        push = spec.push or bool(ticket.merge_publish)
+        if push:
             plan.append(("publish", f"Publicar en {spec.remote or 'origin'}"))
         steps.plan(plan)
         skipped = [key for key, _ in plan if key in ("squash", "advance") or key.startswith("gate:")]
@@ -332,6 +493,13 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                            f"{tip[:7]}). Para integrarlo igualmente: orq ticket integrate {ticket_id} --accept-changes; "
                            f"para que se revise: orq ticket requeue {ticket_id}")
             wanted = shown or tip
+            from . import lote
+
+            # a branch built on one that went in as a single commit: a plain merge loses what it undoes of it
+            lost_to, lost = await asyncio.to_thread(lote.stacked_losses, root, hub.mailbox.list(), ticket_id, before,
+                                                    wanted)
+            if lost_to:
+                raise Stop(lote.loss_text(ticket_id, lost_to, lost, target))
             if await asyncio.to_thread(worktrees.is_merged, root, wanted, target):
                 for key in skipped:
                     steps.mark(key, "skip", f"ya está en {target}")
@@ -351,9 +519,10 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 code, out, err = await gitops.git(folder, "merge", "--squash", wanted, timeout=300)
                 if code != 0:
                     _, clash, _ = await gitops.git(folder, "diff", "--name-only", "--diff-filter=U")
-                    raise Stop(f"{branch} choca con {target} en: {', '.join(clash.split()) or (err or out).strip()[:300]}. "
-                               f"Devuélvelo a su autor para que lo rehaga sobre {target}: "
-                               f"orq ticket note {ticket_id} \"fusiona {target} en tu rama y resuelve\" y orq ticket requeue {ticket_id}")
+                    from .lote import clash_text
+
+                    where = ', '.join(clash.split()) or (err or out).strip()[:300]
+                    raise Stop(f"{branch} choca con {target} en: {where}. {clash_text(ticket_id, target, where)}")
                 message = await squash_message(root, target, wanted, ticket.merge_message)
                 with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
                     fh.write(message)
@@ -379,6 +548,12 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 if now_branch != target or now_tip != before:
                     raise Stop(f"mientras corrían las compuertas la carpeta del proyecto cambió (ahora en la rama {now_branch}, "
                                f"{target} en {(now_tip or '?')[:7]}): no se movió nada. Repite la integración")
+                if ticket.merge_pleno:
+                    from . import pleno as P
+
+                    if not P.still_on(hub.state_dir, ticket.merge_pleno):
+                        # the full power it was asked with ended while the gates ran: the branch does not move
+                        raise PlenoOver("se acabó mientras corrían las compuertas de integración: la rama no se movió")
                 code, out, err = await gitops.git(root, "merge", "--ff-only", commit or "", timeout=300)
                 if code != 0:
                     raise Stop(f"{target} no pudo avanzar (¿cambió mientras tanto?): {(err or out).strip()[:400]}")
@@ -409,9 +584,9 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
             kept = await asyncio.to_thread(_cleanup, root, hub.state_dir, hub.mailbox, ticket_id, branch, target)
             if kept:
                 steps.mark("cleanup", "ok", kept)
-        if spec.push:
+        if push:
             steps.run("publish")
-        published = await _publish(root, spec, target, hub)
+        published = await _publish(root, spec, target, hub, push=push, pleno_id=ticket.merge_pleno, ticket_id=ticket_id)
         steps.finish()
         sched._move(ticket_id, M.DONE, f"integrado en {target} como {short}{closing}. {published}"
                                        + (f". Aviso: {kept}" if kept else ""))
@@ -421,6 +596,12 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
         await asyncio.to_thread(drop, root, hub.state_dir, folder, temp_branch)
         if isinstance(exc, TicketStopped):
             raise
+        if isinstance(exc, PlenoOver):
+            steps.finish(failed=f"el poder pleno con el que se pidió {exc}")
+            now = hub.mailbox.get(ticket_id)
+            now.merge_pleno = now.merge_pleno or ticket.merge_pleno
+            _pleno_over(hub, now, push, str(exc))
+            return
         text = str(exc) if isinstance(exc, (Stop, gitops.GitError, OSError)) else f"error interno: {type(exc).__name__}: {exc}"
         if merged and not text.startswith("integrado en"):
             text = f"integrado en {target} como {merged[:7]}, pero después falló: {text}"
@@ -445,12 +626,29 @@ def _filled(brief: str, ticket_id: str, commit: str) -> str:
     return brief.strip().replace("{ticket}", ticket_id).replace("{commit}", commit)
 
 
-async def _publish(root: Path, spec, target: str, hub) -> str:
-    """Push the target branch if the project asks for it. Returns what to tell the person. Never forces, and
-    never fails the integration: the work is already in the branch."""
-    if not spec.push:
+async def _publish(root: Path, spec, target: str, hub, push: bool | None = None, pleno_id: str | None = None,
+                   ticket_id: str = "") -> str:
+    """Push the target branch if the project asks for it (or the integration was asked with ``--publicar``).
+    Returns what to tell the person. Never forces, and never fails the integration: the work is already in the
+    branch. A push asked for with full power is written in its trail first; if it cannot be, there is no push."""
+    if not (spec.push if push is None else push):
         return "orq no hace push: publícalo con `git push` cuando quieras"
     remote = spec.remote or "origin"
+    if pleno_id:
+        from . import pleno as P
+
+        if not spec.push and not P.still_on(hub.state_dir, pleno_id):
+            # only --publicar asked for it, with a full power that ended while the integration ran
+            P.not_done(hub.state_dir, pleno_id, f"publicar {target} en {remote}", ticket=ticket_id)
+            hub.note(f"no se publicó {target}: el poder pleno con el que se pidió ya no está activo")
+            return (f"NO se publicó: el push lo pidió el Maestro con el poder pleno {pleno_id}, que ya no está activo. "
+                    f"Si lo quieres: `git push {remote} {target}`")
+        try:
+            P.write(hub.state_dir, "accion", id=pleno_id, by=P.BY, action="push", what=f"{target} a {remote}",
+                    ticket=ticket_id)
+        except P.TrailError as exc:
+            hub.note(f"no se publicó {target}: {exc}")
+            return f"NO se publicó: {exc}. Hazlo con `git push {remote} {target}`"
     try:
         code, out, err = await gitops.git(root, "push", remote, f"refs/heads/{target}:refs/heads/{target}", timeout=300)
     except (gitops.GitError, OSError) as exc:

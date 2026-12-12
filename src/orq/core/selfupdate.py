@@ -243,7 +243,10 @@ def describe(plan: Plan) -> str:
     if lost:
         lines.append("No se sabe en qué carpeta reabrir: " + ", ".join(lost) + " (se dejan como están)")
     app = app_to_publish(Path(plan.repo)) if plan.app else None
-    if app:
+    if app and asked_by_someone_else():
+        lines.append(f"La app {app[1].get('name')} (versión {app[1].get('code')}) no se publica: es de la persona "
+                     f"(orq rc app android/build/orq.apk).")
+    elif app:
         lines.append(f"Se publica la app {app[1].get('name')} (versión {app[1].get('code')}; "
                      f"la publicada es la {published_code() or 'ninguna'}).")
     return "\n".join(lines)
@@ -380,13 +383,26 @@ def installed_version() -> str:
         return "?"
 
 
+#: who an orq process says it is (core/caller.py ``stamp``): the Maestro's, an agent's or a gate's
+IDENTITY = ("ORQ_MODE", "ORQ_ROLE", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL", "ORQ_PROJECT")
+
+
+def asked_by_someone_else() -> bool:
+    """Whether the ``orq self-update`` that started this worker was run by the Maestro or an agent, not the person."""
+    return bool(os.environ.get("ORQ_MODE"))
+
+
 def reopen(session: Session) -> bool:
+    """Open again a session this worker closed. Without the identity of whoever asked for the update: reopening
+    what was open is not a new decision, and ``orq rc`` refuses the Maestro (the session of ``orq remote`` is it),
+    so with it the sessions would stay closed."""
     orq = installed_orq()
     if not orq:
         return False
     args = [orq, "rc", *(["home"] if session.home else []), "--background"]
+    env = {k: v for k, v in clean_env().items() if k not in IDENTITY}
     done = subprocess.run(args, cwd=session.root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=120, creationflags=_NO_WINDOW, env=clean_env())
+                          timeout=120, creationflags=_NO_WINDOW, env=env)
     _say(f"{session.name}: {(done.stdout + done.stderr).strip()}")
     return done.returncode == 0
 
@@ -446,7 +462,13 @@ def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
         status["notes"].append(f"No se reabrieron: {', '.join(missing)}. Ábrelas con orq rc --background desde su carpeta.")
     if plan.app:
         app = app_to_publish(repo)
-        if app:
+        if app and asked_by_someone_else():
+            # publishing the app the phones install stays the person's (core/caller.py RC_KEPT), with full power too
+            note = (f"La app {app[1].get('name')} (versión {app[1].get('code')}) queda pendiente: publicarla es de la "
+                    f"persona, y esta actualización no la pidió ella. Publícala con orq rc app android/build/orq.apk")
+            status["notes"].append(note)
+            _say(note)
+        elif app:
             if publish_app(app[0]):
                 status["notes"].append(f"Publicada la app {app[1].get('name')} (versión {app[1].get('code')}).")
             else:

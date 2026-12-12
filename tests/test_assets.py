@@ -201,7 +201,10 @@ async def test_a_failed_generation_fails_the_ticket_and_still_frees_the_card(sta
     assert calls == ["start", "stop"] and gpu.read_lease() is None
 
 
-def test_creating_asset_tickets_from_the_command_line(repo, capsys):
+def test_creating_asset_tickets_from_the_command_line(repo, capsys, monkeypatch):
+    from orq.core import catalog
+
+    monkeypatch.setattr(catalog, "ollama_choices", lambda: [])     # never what this computer's Ollama has installed
     where = ["-C", str(repo)]
     assert cli.main(["ticket", "new", "--kind", "asset", "--title", "Columna", "--asset-type", "prop",
                      "--name", "SM_Env_Column_A", "--image", "concepto.png", "--faces", "3000", "--height", "4",

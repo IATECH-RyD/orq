@@ -26,10 +26,10 @@ public final class WebAssets {
     /** The folder inside the APK's assets where `relay/web/` is copied. */
     public static final String ROOT = "web";
 
-    /** The same policy the relay sends with its static client (`STATIC_CSP` in relay/src/http.ts). */
+    /** The same policy the relay sends with its static client (`staticCsp` in relay/src/http.ts). */
     public static final String CSP =
         "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; "
-        + "connect-src 'self' wss:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+        + "connect-src 'self' wss:; worker-src 'self'; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
     public static final int NETWORK = 1;      // let the request go to the relay
     public static final int NOT_FOUND = 2;    // 404, answered here

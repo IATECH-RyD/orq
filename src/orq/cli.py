@@ -22,6 +22,7 @@ from .core.fleet import fmt_tokens
 from .core.labs import badge
 from .core.models import AgentReq, AssetSpec, Decision, ReviewReq, Scope, Ticket
 from .core.quota import POOL_LABEL, QuotaBoard, fmt_remaining
+from .core.review import NOT_INDEPENDENT, SAME_LAB_KINDS
 
 
 def _utf8() -> None:
@@ -82,23 +83,95 @@ def _caller(args: argparse.Namespace) -> str:
         return caller.who()
 
 
+def _command_name(args: argparse.Namespace) -> str:
+    """The command as ``core.caller`` names it: ``ticket approve``, ``rc pair``, ``piloto pleno off``..."""
+    command = str(getattr(args, "command", "") or "")
+    action = str(getattr(args, "action", "") or "")
+    if command == "rc":
+        return f"rc {action or 'start'}"
+    if command == "piloto":
+        state = getattr(args, "state", None)
+        if state == "pleno":
+            return "piloto pleno" + (f" {args.pleno_action}" if getattr(args, "pleno_action", None) else "")
+        return "piloto"
+    return f"{command} {action}".strip()
+
+
 def _person_only(args: argparse.Namespace) -> str | None:
     """What closes, approves, integrates or deletes is the person's: why this caller may not, or None."""
     from .core import caller
 
-    command = str(getattr(args, "command", "") or "")
-    action = str(getattr(args, "action", "") or "")
-    name = command if command in ("rc", "piloto") else f"{command} {action}".strip()
+    name = _command_name(args)
     if name == "piloto" and not getattr(args, "state", None):
         return None                 # only reading it
-    if name not in caller.PERSON_ONLY:
+    if name == "piloto pleno resumen":
+        return None                 # only reading what was done
+    if caller._base(name) not in caller.PERSON_ONLY:
         return None
     from .adapters.base import MAESTRO_ONLY
 
     who = _caller(args)
     if name in MAESTRO_ONLY and who == caller.MAESTRO:
         return None                 # the Maestro's, with its own conditions (core/autopilot.may_accept)
-    return caller.refusal(name, who)
+    return caller.refusal(name, who, pleno=_pleno_for(args, who) is not None)
+
+
+def _pleno_for(args: argparse.Namespace, who: str | None = None):
+    """The full power (core/pleno.py) when this command's caller is the Maestro and it is on; None otherwise."""
+    from .core import caller, pleno
+
+    who = who or _caller(args)
+    if who != caller.MAESTRO:
+        return None
+    try:
+        if _other_project(args):
+            return None             # the Maestro of another project (-C): this project's full power is not its own
+        return pleno.power(_profile(args), who)
+    except Exception:
+        return None
+
+
+def _other_project(args: argparse.Namespace) -> bool:
+    """Whether this command is about a project other than the one of the Maestro that runs it (``-C``): its
+    ``ORQ_PROJECT`` (core/caller.py ``stamp``) has another state folder. False without one."""
+    own = os.environ.get("ORQ_PROJECT")
+    if not own:
+        return False
+    return Path(load_profile(Path(own)).state_dir).resolve() != Path(_profile(args).state_dir).resolve()
+
+
+def _by(args: argparse.Namespace) -> str:
+    """Who a ticket's history says acted: the caller, or ``maestro (poder pleno)`` when it acts with full power."""
+    from .core import pleno
+
+    who = _caller(args)
+    return pleno.BY if _pleno_for(args, who) is not None else who
+
+
+#: commands that write their own, more detailed, line in the trail of full power
+_OWN_TRAIL = ("ticket integrate", "decision answer", "ticket budget")
+
+
+def _pleno_trail(args: argparse.Namespace) -> str | None:
+    """Every command of ``PERSON_ONLY`` the Maestro runs with full power is written in its trail before it runs.
+    Returns why it may not run (the trail could not be written), or None."""
+    from .core import caller, pleno
+
+    name = _command_name(args)
+    if caller._base(name) not in caller.PERSON_ONLY or name in _OWN_TRAIL or name.startswith("piloto"):
+        return None
+    who = _caller(args)
+    grant = _pleno_for(args, who)
+    if grant is None:
+        return None
+    shown = " ".join(str(a) for a in (getattr(args, "_argv", None) or [name]))
+    try:
+        pleno.record(_profile(args).state_dir, grant, "orden", f"orq {shown}"[:300],
+                     motivo=str(getattr(args, "reason", "") or getattr(args, "note", "") or getattr(args, "motivo", "") or ""),
+                     ticket=str(getattr(args, "id", "") or "").upper())
+    except pleno.TrailError as exc:
+        return str(exc)
+    return None
 
 
 def _agent_for_role(role) -> str:
@@ -134,15 +207,59 @@ def _engine_installed(engine: str) -> bool:
         return False
 
 
+def _agents_of(ticket) -> list:
+    """(what it does, the agent) for the author and the reviewers of a ticket."""
+    named = [("el autor", ticket.author)] if ticket.author is not None else []
+    return named + [("el revisor", review) for review in ticket.reviews]
+
+
+def _cheaper_rung_line(ticket, profile: Profile) -> str | None:
+    """The reminder for an S or M implement or validator asked with the most capable model of its laboratory's
+    ladder, at any effort, away from the reserved and risky paths: the first rung of a cheaper model, what each
+    costs per success when ``orq ranking`` knows both, and the command to change it. It only informs: nothing about
+    the ticket changes."""
+    from .core import evaluacion, exploracion
+
+    if ticket.kind not in exploracion.KINDS or ticket.difficulty not in exploracion.DIFFICULTIES or not ticket.author:
+        return None
+    asked = ticket.author.label()
+    below = exploracion.below_top(profile.evaluacion.escalones, asked)
+    if below is None or exploracion.forbidden_by(ticket, profile):
+        return None
+    below = MaestroSpec.parse(below).label()
+    try:
+        costs = evaluacion.cost_per_success(profile, ticket.kind, [asked, below])
+    except Exception:       # a line of information never gets in the way of a ticket already created
+        costs = None
+    figures = f" Aquí, según orq ranking: {asked}, {costs[0]}; {below}, {costs[1]}." if costs else ""
+    return (f"Coste: en un {ticket.difficulty} fuera de rutas reservadas o de riesgo se empieza por {below}, el primer "
+            f"escalón de un modelo más barato que el de {asked}.{figures} Para cambiarlo antes de que empiece: "
+            f"orq ticket reasignar {ticket.id} --agent {below}")
+
+
+def _warn_signed_out(ticket, no_session: set[str], before=None) -> None:
+    """Say which of the ticket's agents run on an engine with no session; with ``before``, only those it did not
+    have then. It never blocks: there is time to sign in before the ticket runs."""
+    from .core.catalog import SIGN_IN
+
+    had = {(what, agent.label()) for what, agent in _agents_of(before)} if before is not None else set()
+    for what, agent in _agents_of(ticket):
+        if agent.engine in no_session and (what, agent.label()) not in had:
+            print(f"Aviso: {agent.engine} está sin sesión en este ordenador y {what} ({agent.label()}) fallará así: "
+                  f"inicia sesión con {SIGN_IN[agent.engine]}.", file=sys.stderr)
+
+
 #: engines with a quota that no default ladder lists, tried after the ladders (Codex: OpenAI, the account's model)
 FALLBACK_REVIEWERS = ("codex:codex@high",)
 
 
-def _default_reviewer(profile: Profile, author_model: str) -> str | None:
+def _default_reviewer(profile: Profile, author_model: str, no_session: set[str] = frozenset(),
+                      passed_over: set[str] | None = None) -> str | None:
     """The reviewer a ticket that writes code gets when nobody named one: walking each ladder
     (``[evaluacion] escalones``) from the dearest rung down, the first whose laboratory is not the author's (the
     same rule ``--review`` is checked with, core/review.lab_rule_violation), whose engine this computer has and
-    whose model its catalogue knows; then the engines no ladder lists (FALLBACK_REVIEWERS). None when there is none."""
+    whose model its catalogue knows; then the engines no ladder lists (FALLBACK_REVIEWERS). None when there is none.
+    An engine in ``no_session`` is not chosen; the ones that would have been are added to ``passed_over``."""
     from .core.review import lab_rule_violation
 
     for ladder in [*profile.evaluacion.escalones, list(FALLBACK_REVIEWERS)]:
@@ -156,7 +273,10 @@ def _default_reviewer(profile: Profile, author_model: str) -> str | None:
             from .core.catalog import model_problem
 
             if _engine_installed(spec.engine) and model_problem(spec.engine, spec.model) is None:
-                return label
+                if spec.engine not in no_session:
+                    return label
+                if passed_over is not None:
+                    passed_over.add(spec.engine)
     return None
 
 
@@ -201,7 +321,8 @@ def print_tickets(tickets: list[Ticket], show_all: bool = False) -> None:
     if not shown:
         print("  (ningún ticket abierto)")
     for t in shown:
-        print(f"  {t.id:<8} {t.state_label():<15} r{t.round} {t.labs_line():<10} {t.kind:<12} {t.title}")
+        print(f"  {t.id:<8} {t.state_label():<15} r{t.round} {t.labs_line():<10} {t.kind:<12} {t.title}"
+              + (f"  · auditoría {NOT_INDEPENDENT}" if t.same_lab_audit else ""))
 
 
 class ConsolePrinter:
@@ -326,16 +447,20 @@ def cmd_permiso_answer(args: argparse.Namespace) -> int:
     if who not in (caller.PERSON, caller.MAESTRO):
         print("Un agente de un ticket no contesta permisos: los contesta el Maestro o la persona.", file=sys.stderr)
         return 1
-    if who == caller.MAESTRO and not profile.maestro_answers_permissions:
+    grant = _pleno_for(args, who)
+    if who == caller.MAESTRO and not profile.maestro_answers_permissions and grant is None:
         print("Este proyecto no deja al Maestro contestar permisos ([maestro] answer_permissions). Lo contesta la persona.",
               file=sys.stderr)
         return 1
     hold = locks.holder_of("phone")
+    from .core import pleno
+
     try:
         print(maestro_permits.answer(DecisionStore(profile.state_dir / "decisions"), args.id.upper(), args.verdict,
                                      args.motivo, by="maestro" if who == caller.MAESTRO else "",
-                                     phone_holder=hold.holder if hold else None))
-    except (ValueError, MailboxError) as exc:
+                                     phone_holder=hold.holder if hold else None, pleno=grant,
+                                     state_dir=profile.state_dir))
+    except (ValueError, MailboxError, pleno.TrailError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0
@@ -388,7 +513,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         from .core import salud
 
         profile = _profile(args)
-        print(salud.render(salud.outside_checks(profile.state_dir, profile.name)), end="")
+        print(salud.render(salud.outside_checks(profile.state_dir, profile.name, gates=profile.gates)), end="")
         return 0
     if getattr(args, "costes", False):
         return cmd_costes(args)
@@ -460,13 +585,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
-    from .core.catalog import all_choices
+    from .core.catalog import SIGN_IN, all_choices, signed_out
 
     choices = asyncio.run(all_choices(refresh=args.refresh))
+    no_session = signed_out(choice.engine for choice in choices)
     print("Modelos disponibles (úsalos como motor:modelo@esfuerzo):")
     for choice in choices:
         efforts = ", ".join(choice.efforts) if choice.efforts else "sin niveles"
-        print(f"  {badge(choice.lab)} {choice.engine + ':' + choice.model:<34} {choice.label:<26} esfuerzo: {efforts}")
+        mark = f"  · sin sesión: {SIGN_IN[choice.engine]}" if choice.engine in no_session else ""
+        print(f"  {badge(choice.lab)} {choice.engine + ':' + choice.model:<34} {choice.label:<26} esfuerzo: {efforts}{mark}")
     print("Laboratorios: [A] Anthropic, [G] Google, [O] OpenAI, [Q] Alibaba (Qwen). "
           "Quien revisa debe ser de otro laboratorio que quien escribe.")
     print("Los modelos de ollama corren en este ordenador: sin cuota y sin que el código salga de aquí.")
@@ -487,17 +614,98 @@ def cmd_agy_update(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def cmd_piloto(args: argparse.Namespace) -> int:
-    """``orq piloto [on|off]``: whether this project's agents decide the routine by themselves."""
-    from .core.autopilot import KEY
+def _pleno_settled(profile: Profile) -> None:
+    """A full power past its deadline (or not matching its trail) is closed here, and the person and the Maestro hear."""
+    from .core import pleno
+
+    ended = pleno.settle(profile.state_dir)
+    if ended is not None:
+        pleno.announce_end(profile, ended)
+
+
+def cmd_pleno(args: argparse.Namespace) -> int:
+    """``orq piloto pleno [--horas N] [--objetivo "…"] | off | resumen``: full power (core/pleno.py)."""
+    from .core import caller, eventos, pleno
 
     profile = _profile(args)
+    _pleno_settled(profile)
+    action = getattr(args, "pleno_action", None)
+    if action == "resumen":
+        print(pleno.summary(profile.state_dir, args.id), end="")
+        return 0
+    who = _caller(args)
+    if action == "off":
+        by = "humano" if who == caller.PERSON else (pleno.BY if who == caller.MAESTRO else who)
+        ended = pleno.turn_off(profile.state_dir, by=by, why=args.motivo or "")
+        if ended is None:
+            print("El poder pleno ya estaba apagado.")
+            return 0
+        if ended.get("sin_rastro"):
+            print(f"Aviso: {ended['sin_rastro']}. Se apaga igualmente.", file=sys.stderr)
+        pleno.announce_end(profile, ended, tell_maestro=who != caller.MAESTRO)
+        print("Poder pleno apagado. " + _autopilot_text(profile))
+        print(pleno.summary(profile.state_dir, ended.get("id")), end="")
+        return 0
+    if who != caller.PERSON:
+        raise SystemExit("encender el poder pleno, alargarlo o cambiar su objetivo es solo de la persona")
+    try:
+        grant, kind = pleno.turn_on(profile.state_dir, by="humano", hours=args.horas, objective=args.objetivo)
+    except pleno.PlenoError as exc:
+        raise SystemExit(str(exc)) from exc
+    except pleno.TrailError as exc:
+        raise SystemExit(f"{exc}: el poder pleno no se enciende sin su rastro") from exc
+    said = {"encendido": "encendido", "alargado": "alargado", "objetivo": "con objetivo nuevo"}[kind]
+    print(f"Poder pleno {said} hasta el {pleno.when(grant.until)}"
+          + (f". Objetivo: {grant.objective}" if grant.objective else ". Sin objetivo escrito") + ".")
+    print(f"Hasta esa hora el Maestro puede con orq todo lo que puedes tú, menos encenderlo, alargarlo o cambiar su "
+          f"objetivo: integra, publica, contesta preguntas y permisos, aprueba y cierra. Todo queda en el rastro: "
+          f"orq piloto pleno resumen. Para apagarlo antes: orq piloto pleno off.")
+    try:
+        eventos.post(profile.state_dir, "[poder pleno] " + pleno.maestro_text(grant), "orq")
+    except OSError as exc:
+        print(f"Aviso: no se pudo avisar al Maestro de la sesión abierta ({exc}); lo leerá en sus instrucciones.",
+              file=sys.stderr)
+    return 0
+
+
+def _autopilot_text(profile: Profile) -> str:
+    from .core.autopilot import autopilot_of
+
+    on = autopilot_of(profile)
+    return "Piloto automático: " + ("encendido. Los agentes trabajan en el modo automático de su motor: lo rutinario "
+                                    "corre solo y lo delicado se rechaza con su motivo." if on else
+                                    "apagado. Lo que las reglas de un agente no permiten te lo pregunta a ti.")
+
+
+def cmd_piloto(args: argparse.Namespace) -> int:
+    """``orq piloto [on|off]``: whether this project's agents decide the routine by themselves."""
+    from .core import caller, pleno
+    from .core.autopilot import KEY
+
+    if args.state == "pleno":
+        return cmd_pleno(args)
+    if getattr(args, "pleno_action", None) or args.horas is not None or args.objetivo is not None:
+        raise SystemExit("--horas, --objetivo, off y resumen van con `orq piloto pleno`")
+    profile = _profile(args)
+    _pleno_settled(profile)
     if args.state:
+        grant = _pleno_for(args)
+        if grant is not None:
+            try:
+                pleno.record(profile.state_dir, grant, "orden", f"orq piloto {args.state}",
+                             lasting="piloto automático encendido" if args.state == "on" else "")
+            except pleno.TrailError as exc:
+                raise SystemExit(str(exc)) from exc
         profile.save_session(**{KEY: args.state == "on"})
-    on = bool(profile.load_session().get(KEY))
-    print("Piloto automático: " + ("encendido. Los agentes trabajan en el modo automático de su motor: lo rutinario "
-                                   "corre solo y lo delicado se rechaza con su motivo." if on else
-                                   "apagado. Lo que las reglas de un agente no permiten te lo pregunta a ti."))
+        if args.state == "off":
+            who = _caller(args)
+            ended = pleno.turn_off(profile.state_dir, by="humano" if who == caller.PERSON else pleno.BY,
+                                   why="se apagó el piloto automático")
+            if ended is not None:
+                pleno.announce_end(profile, ended, tell_maestro=who != caller.MAESTRO)
+                print("Poder pleno apagado también.")
+    print(_autopilot_text(profile))
+    print(pleno.status_line(profile.state_dir))
     if args.state:
         print("Vale para los agentes que arranquen desde ahora; los que ya trabajan siguen como empezaron.")
     return 0
@@ -674,9 +882,30 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 1
         from .core.scheduler import claim_tickets
         claim = claim_tickets(profile.state_dir, ids)
+        held = list(ids)
+
+        def let_go(ticket_id: str) -> None:
+            # one skipped here is not this orq's any more: an interface or `orq work` may take it
+            if ticket_id in held:
+                held.remove(ticket_id)
+                claim_tickets(profile.state_dir, held)
+        # nobody calls tick() here: the authors launched in the automatic mode because full power was on go back when
+        # it ends, as in the interface (core/scheduler.py _pleno_ended)
+        watcher = asyncio.create_task(scheduler.watch_pleno())
         try:
-            from .core import locks
+            from .core import locks, lote
             for ticket_id in ids:
+                # a batch of «Integrar todos» (core/lote.py): one before it that did not end integrated stops the rest,
+                # and one of it goes only in its turn
+                lote.settle(hub, set())
+                now = hub.mailbox.get(ticket_id)
+                if now.merge_batch and scheduler.wants_integration(now):
+                    why = lote.turn_wait(now, hub.mailbox.list(), set())
+                    if why:
+                        print(f"{ticket_id} espera su turno en el lote {now.merge_batch}: {why}. Ejecuta los del lote en "
+                              f"su orden (o deja que los lance la interfaz u `orq work`).")
+                        let_go(ticket_id)
+                        continue
                 # A ticket that needs a lock someone else holds (Unity, the phone) waits for it here
                 # instead of being skipped: `orq run T-1 T-2` then runs them one after the other.
                 said = ""
@@ -696,10 +925,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                         print(f"{ticket_id} espera: {said}", flush=True)
                     await asyncio.sleep(float(os.environ.get("ORQ_LOCK_POLL", "20")))
                 if not runnable():
+                    let_go(ticket_id)
                     continue
                 await scheduler._guard(ticket_id)
+            lote.settle(hub, set())             # a batch that ended here tells the person now
             await scheduler.drain()             # reviews still running while the batch generated
         finally:
+            watcher.cancel()
             await hub.stop_all()
             claim.unlink(missing_ok=True)
         finals = [hub.mailbox.get(ticket_id) for ticket_id in ids]
@@ -764,6 +996,8 @@ def cmd_work(args: argparse.Namespace) -> int:
                 owner_gone = bool(args.while_pid) and (owner_started is None or started(args.while_pid) != owner_started)
                 if not owner_gone:
                     scheduler.tick()
+                else:
+                    scheduler.look_at_pleno()   # what is under way still goes back from full power when it ends
                 await asyncio.sleep(2)
                 if owner_gone and not scheduler.active and not scheduler.background:
                     left = [t.id for t in hub.mailbox.list() if t.state in (M.QUEUED, M.WAITING_LOCK, M.PAUSED_QUOTA)]
@@ -777,6 +1011,10 @@ def cmd_work(args: argparse.Namespace) -> int:
                     print("Se acabó el tiempo pedido; lo que quede sigue en la cola.")
                     break
             await scheduler.drain()
+            from .core import lote
+
+            # the last integration may have ended during the last wait: its batch is told before leaving
+            lote.settle(hub, set(scheduler.active))
         finally:
             for task in list(scheduler.active.values()):
                 task.cancel()
@@ -803,6 +1041,9 @@ def _holder_kind(profile: Profile) -> str:
     holder = InstanceLock(profile.state_dir / "orq.lock").holder()
     return "work" if kind == "work" and pid.isdigit() and holder is not None and int(pid) == holder else "tui"
 
+
+#: ``ORQ_MODE`` of the small Claude session that relays to a Maestro of another laboratory (``orq remote``)
+REMOTE_RELAY_MODE = "relay"
 
 RELAY = """\
 Eres un relé entre una persona, que te escribe desde su teléfono, y el Maestro de un orquestador llamado orq, que es
@@ -859,6 +1100,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     import subprocess
 
     from .adapters import get_adapter
+    from .adapters.base import MODE_MAESTRO
     from .core.lock import InstanceLock
 
     profile = _profile(args)
@@ -900,6 +1142,18 @@ def cmd_remote(args: argparse.Namespace) -> int:
     print(f"Maestro: {who}. Abre la app de Claude en el celular y entra en la sesión «{args.name or 'orq · ' + profile.name}».")
     print("Esta ventana tiene que seguir abierta; al cerrarla se acaba el control remoto.\n", flush=True)
     env = get_adapter("claude").environment(dict(os.environ))
+    # that session is not the person, even if it runs in the project's folder: what it runs with `orq` is checked as
+    # the Maestro's (core/caller.py), so it cannot switch full power on, extend it or change its goal (core/pleno.py).
+    # The relay is not the Maestro either: with ORQ_MODE=relay it counts as an agent (`agente:relé del teléfono`), so
+    # what is the person's or the Maestro's (PERSON_ONLY, MAESTRO_ONLY) is refused to it as to any agent, and what any
+    # agent may run stays open to it (`orq status`, `orq say`, which keeps signing as the person, `orq ticket note`,
+    # `requeue`, `new`). Its instructions (RELAY) keep it to `orq say` and `orq status`
+    for key in ("ORQ_ROLE", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL"):
+        env.pop(key, None)
+    env["ORQ_MODE"] = REMOTE_RELAY_MODE if relay else MODE_MAESTRO
+    if relay:
+        env["ORQ_ROLE"] = "relé del teléfono"
+    env["ORQ_PROJECT"] = os.fspath(profile.root)
     try:
         code = subprocess.call(argv, cwd=os.fspath(profile.root), env=env)
     except KeyboardInterrupt:
@@ -1264,8 +1518,16 @@ def cmd_rc(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     from .core.mailbox import DecisionStore, Mailbox
 
+    from .core import pendientes
+
     profile = _profile(args)
     state = profile.state_dir
+    # what the person has to do goes first, before everything else (core/pendientes.py): nothing when it is all done
+    todo = pendientes.load(state)
+    for line in pendientes.lines(todo):
+        print(line)
+    if todo.note:
+        print(f"Nota: {todo.note}.")
     print(f"Proyecto {profile.name} ({profile.root})")
     fleet_file = state / "fleet.json"
     try:
@@ -1287,11 +1549,67 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("Decisiones pendientes de la persona:")
         for d in pending:
             print(f"  {d.id}: {d.question}" + (f" (mientras tanto: {d.interim})" if d.interim else ""))
+    from .core import pleno
+
+    _pleno_settled(profile)
+    print(pleno.status_line(profile.state_dir))
     print("Cuotas (último dato conocido):")
     print_quota(QuotaBoard())
     for line in session_limit_lines(profile):
         print(line)
     return 0
+
+
+def cmd_pendientes(args: argparse.Namespace) -> int:
+    """``orq pendientes``: the list of what the person has to do (core/pendientes.py)."""
+    from .core import caller, pendientes
+
+    action = args.action or "ver"
+    who = _caller(args)
+    refused = caller.pendientes_refusal(action, who)
+    if refused:
+        print(f"Error: {refused}", file=sys.stderr)
+        return 2
+    state = _profile(args).state_dir
+    try:
+        if action == "ver":
+            lista = pendientes.load(state)
+            if lista.note:
+                print(f"Nota: {lista.note}.")
+            for line in pendientes.listing(lista):
+                print(line)
+            return 0
+        if action in ("poner", "limpiar"):
+            texts = [] if action == "limpiar" else list(args.items)
+            if action == "limpiar" and args.items:
+                raise pendientes.PendientesError("limpiar no lleva pasos: `orq pendientes poner \"<paso>\" …` los cambia.")
+            lista = pendientes.put(state, texts, by=who)
+            if not lista.steps:
+                print("Lista de pendientes vacía: no hay nada que la persona tenga que hacer.")
+                return 0
+            print(f"Lista de pendientes puesta ({len(lista.steps)} paso{'s' if len(lista.steps) > 1 else ''}); la persona la "
+                  f"ve fijada en `orq status` y en la interfaz:")
+            for line in pendientes.listing(lista):
+                print(f"  {line}")
+            return 0
+        numbers = []
+        for item in args.items:
+            try:
+                numbers.append(int(item))
+            except ValueError:
+                raise pendientes.PendientesError(f"«{item}» no es un número de paso: orq pendientes {action} <n> "
+                                                 f"(los números son los de `orq pendientes ver`).") from None
+        if action == "deshacer" and len(numbers) != 1:
+            raise pendientes.PendientesError("orq pendientes deshacer <n>: de uno en uno.")
+        changed = pendientes.mark(state, numbers, by=who, done=action == "hecho")
+        for step in changed:
+            print(f"Paso {step.n} {'hecho' if step.done else 'otra vez pendiente'}: {step.text}")
+        if not changed:
+            print("Ya estaba así: no cambió nada.")
+        return 0
+    except pendientes.PendientesError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
 
 def session_limit_lines(profile) -> list[str]:
@@ -1329,10 +1647,62 @@ def _expand_ids(box, specs: list[str]) -> set[str] | None:
     return out
 
 
+def _integrate_all(args: argparse.Namespace, profile: Profile, box) -> int:
+    """``orq ticket integrate --todos [--plan]``: the plan of everything that waits (core/lote.py); without
+    ``--plan``, every ticket of it asked for in its order, as one batch."""
+    from .core import integrate, lote
+
+    if args.plan and not args.todos:
+        raise SystemExit("--plan va con --todos: orq ticket integrate --todos --plan")
+    if args.id:
+        raise SystemExit(f"--todos no lleva ticket: integra {args.id.upper()} suelto (orq ticket integrate "
+                         f"{args.id.upper()}) o todos (orq ticket integrate --todos)")
+    extra = [name for name, given in (("--message", args.message), ("--accept-changes", args.accept_changes),
+                                      ("--publicar", args.publicar), ("--motivo", args.motivo)) if given]
+    if extra:
+        raise SystemExit(f"{', '.join(extra)} no va con --todos: cada ticket del lote lleva su mensaje como cuando se "
+                         f"integra suelto, y aceptar commits sin revisar, publicar o saltarse una condición se pide de "
+                         f"uno en uno (orq ticket integrate <id> …)")
+    from .core.scheduler import claimed_elsewhere
+
+    who = _caller(args)
+    grant = _pleno_for(args, who)
+    # a batch that already stopped lets go of its tickets first (what any orq does on its next look), so that
+    # the plan sees them as they are and none is taken out of a batch that would go on
+    for text in lote.settle_box(profile, box, claimed_elsewhere(profile.state_dir)):
+        print(text)
+    the_plan = lote.plan(profile, box.list(), caller=who, pleno=grant)
+    for line in the_plan.lines():
+        print(line)
+    if the_plan.problem:
+        return 2
+    if args.plan:
+        return 0
+    if not the_plan.places:
+        print("No se pide nada.")
+        return 0
+    try:
+        batch, asked, stopped = lote.request_all(profile, box, the_plan, by=args.by or who, caller=who,
+                                                 pleno=grant)
+    except integrate.Stop as exc:
+        raise SystemExit(str(exc)) from exc
+    if asked:
+        pushes = profile.integrate.push
+        print(f"Lote {batch}: integración pedida de {', '.join(asked)}, en ese orden y de una en una. Cada una se fusiona "
+              f"en un solo commit y pasa sus compuertas de integración; " + ("después se publica la rama (nunca forzado). "
+                                                                           if pushes else "orq nunca hace push. ")
+              + "Si una no se integra, las que quedan no se intentan y recibes un aviso con el resumen.")
+        print("La hace la interfaz de orq (u `orq work`) si está abierta.")
+    if stopped:
+        print(f"No se pidió el resto: {stopped}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def cmd_ticket(args: argparse.Namespace) -> int:
     from .core.labs import labs_signing
     from .core.mailbox import Mailbox, MailboxError
-    from .core.review import authorship, commit_text, lab_rule_violation
+    from .core.review import audit_independence, commit_text, lab_rule_violation
 
     profile = _profile(args)
     box = Mailbox(profile.state_dir / "mailbox")
@@ -1351,6 +1721,9 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(f"  autor:   {badge(t.author.lab)} {t.author.label()} ({t.author.role})")
             for r in t.reviews:
                 print(f"  revisor: {badge(r.lab)} {r.label()} ({r.mode})")
+            if t.same_lab_audit:
+                print(f"  independencia: {NOT_INDEPENDENT}. Auditoría pedida con --mismo-laboratorio: no cuenta como "
+                      f"revisión de otro laboratorio ni como aprobación")
             if not t.reviews and t.kind in REVIEWED_KINDS:
                 why = _no_review_why(t)
                 print("  revisor: sin revisión" + (f" ({why})" if why else ""))
@@ -1438,7 +1811,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                       f"{explored['from']}) y vuelve a la cola con {explored['from']}. El fallo cuenta para "
                       f"{explored['to']} en orq ranking. Si de verdad ya no hace falta, cancélalo otra vez.")
                 return 0
-            ticket = box.transition(args.id, M.CANCELLED, "cancelado" + (f" ({reason})" if reason else ""), by=_caller(args))
+            ticket = box.transition(args.id, M.CANCELLED, "cancelado" + (f" ({reason})" if reason else ""), by=_by(args))
             if reason:
                 ticket.cancel_reason = reason
                 box.save(ticket)
@@ -1473,14 +1846,26 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if who not in (callers.PERSON, callers.MAESTRO):
                 print("Error: un agente de un ticket no reasigna tickets: lo hacen el Maestro o la persona.", file=sys.stderr)
                 return 2
+            from .core import catalog
+
+            no_session = catalog.signed_out(catalog.SIGN_IN)
+            # the reviewer orq picks by itself, when the old one no longer will do, has to have a session
+            usable = set(catalog.installed_quota_engines()) - no_session if no_session else None
+            before = box.get(args.id.strip().upper())
             try:
-                done = R.reassign(profile, box, args.id, args.agent, reviews=args.review, motivo=args.motivo or "", by=who)
+                done = R.reassign(profile, box, args.id, args.agent, reviews=args.review, motivo=args.motivo or "",
+                                  by=_by(args), installed_engines=usable)
             except R.ReassignError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                why = ""
+                if no_session and "con --review <" in str(exc):     # orq found no reviewer to pick
+                    why = (" orq no elige de revisor a un motor sin sesión en este ordenador: "
+                           + ", ".join(f"{e} ({catalog.SIGN_IN[e]})" for e in sorted(no_session)) + ".")
+                print(f"Error: {exc}{why}", file=sys.stderr)
                 return 2
             if done.warning:
                 print(done.warning, file=sys.stderr)
             print(done.summary)
+            _warn_signed_out(done.ticket, no_session, before=before)
             return 0
         if args.action == "note":
             from .core.scheduler import leave_note
@@ -1525,7 +1910,24 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                                      "o lo paraste), vuelve a ponerlo en cola con --force.")
                 box.transition(args.id, M.INTERRUPTED, "el proceso de orq que lo trabajaba ya no está", by="humano")
             box.transition(args.id, M.QUEUED, "vuelve a la cola", by="humano")
+            queued = box.get(args.id)
+            if queued.gates_again:
+                # it was waiting to repeat only its gates (orq ticket compuertas): a requeue is its author's turn again
+                queued.gates_again = False
+                box.save(queued)
             print(f"{args.id} en cola")
+            return 0
+        if args.action == "compuertas":
+            # only its gates again, on its branch as it is, without its author (core/compuertas.py)
+            from .core import compuertas
+            from .core.scheduler import claimed_elsewhere
+
+            try:
+                print(compuertas.request(profile, box, args.id.upper(), caller=_caller(args), by=_by(args),
+                                         busy=claimed_elsewhere(profile.state_dir)))
+            except MailboxError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
             return 0
         if args.action == "budget":
             # by difficulty; the Maestro raises it within its ceiling, with --motivo (core/presupuesto.py)
@@ -1535,7 +1937,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(presupuesto.show(box.get(args.id), profile.limits, _caller(args)))
                 return 0
             print(presupuesto.change(box, profile, args.id, usd=args.usd, tokens=args.tokens, by=_caller(args),
-                                     reason=args.motivo or ""))
+                                     reason=args.motivo or "", pleno=_pleno_for(args)))
             return 0
         if args.action == "resolve":
             from .core import caller as callers, review
@@ -1544,9 +1946,23 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if who not in (callers.PERSON, callers.MAESTRO):
                 raise SystemExit("Un agente de un ticket no da hallazgos por resueltos: lo hacen el Maestro o la persona.")
             ticket = box.get(args.id)
+            grant = _pleno_for(args, who)
+            if grant is not None:
+                # full power: the Maestro sets aside a blocker or a major as the person may, on the trail first
+                from .core import pleno
+
+                if len(" ".join((args.why or "").split())) < 8:
+                    raise SystemExit(f"{ticket.id}: di por qué no hace falta arreglarlo (--why), con algo que otro pueda "
+                                     f"comprobar")
+                try:
+                    pleno.record(profile.state_dir, grant, "orden", f"orq ticket resolve {ticket.id} {args.n}",
+                                 motivo=args.why, ticket=ticket.id)
+                except pleno.TrailError as exc:
+                    raise SystemExit(str(exc)) from exc
+                who = pleno.BY
             try:
                 item = review.resolve(ticket.verdicts, args.n, args.why, by=who, round_no=args.round,
-                                      may_block=who == callers.PERSON)
+                                      may_block=who == callers.PERSON or grant is not None)
             except review.ResolveError as exc:
                 raise SystemExit(f"{ticket.id}: {exc}") from exc
             ticket.history.append(M.HistoryItem(state=ticket.state, by=who,
@@ -1565,7 +1981,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                       f"como está: `orq ticket integrate {ticket.id}`; para cerrarlo sin integrar: "
                       f"`orq ticket close {ticket.id}`.", file=sys.stderr)
                 return 2
-            box.transition(ticket.id, M.DONE, args.note or "aprobado", by=_caller(args))
+            box.transition(ticket.id, M.DONE, args.note or "aprobado", by=_by(args))
             print(f"{args.id} cerrado")
             return 0
         if args.action == "aceptar":
@@ -1577,30 +1993,43 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             motivo = " ".join((args.motivo or "").split())
             if not motivo:
                 raise SystemExit("di con --motivo por qué basta el informe")
-            refused = autopilot.may_accept(profile, ticket, who)
+            try:
+                foreign = who == "maestro" and _other_project(args)
+            except Exception:
+                foreign = True              # not knowing whose it is: only the person's autopilot counts
+            refused = autopilot.may_accept(profile, ticket, who, own_project=not foreign)
             if refused:
                 print(f"Error: {refused}", file=sys.stderr)
                 return 2
             whom = "el Maestro" if who == "maestro" else "la persona"
-            ticket = box.transition(ticket.id, M.DONE, f"cerrado por {whom}: {shorten(motivo, 400)}", by=who)
+            ticket = box.transition(ticket.id, M.DONE, f"cerrado por {whom}: {shorten(motivo, 400)}", by=_by(args))
             if who == "maestro":
                 # the phone hears of it as of any change of state (rc/bridge.py); [notify] too, in the Maestro's words
                 notify.send(profile, "done", f"Cerrado por el Maestro: {shorten(ticket.title, 60)}",
                             f"{shorten(motivo, 200)} · {ticket.id}", ticket=ticket.id, wait=True)
             print(f"{ticket.id} cerrado como hecho. Motivo en su historial; su informe sigue en {ticket.delivery}.")
             return 0
+        if args.action == "integrate" and (args.todos or args.plan):
+            return _integrate_all(args, profile, box)
         if args.action == "integrate":
-            from .core import integrate
+            from .core import integrate, lote
 
+            if not args.id:
+                raise SystemExit("di qué ticket integrar (orq ticket integrate T-001), o todos los que te esperan: "
+                                 "orq ticket integrate --todos (con --plan, solo enseña el orden)")
+            for line in lote.warnings_for(profile, box.list(), args.id):
+                print(f"Aviso: {line}.")
             try:
                 who = _caller(args)
                 target = integrate.request(profile, box, args.id, message=args.message or "", by=args.by or who,
-                                           accept_changes=args.accept_changes, caller=who)
+                                           accept_changes=args.accept_changes, caller=who, publish=args.publicar,
+                                           motivo=args.motivo or "", pleno=_pleno_for(args, who))
             except integrate.Stop as exc:
                 raise SystemExit(str(exc)) from exc
             ticket_id = args.id.upper()
+            pushes = args.publicar or profile.integrate.push
             print(f"{ticket_id}: integración pedida en {target}. orq fusiona en un solo commit, pasa las compuertas de "
-                  f"integración y nunca hace push.")
+                  f"integración y " + ("después publica la rama (nunca forzado)." if pushes else "nunca hace push."))
             print(f"La hace la interfaz de orq (u `orq work`) si está abierta; si no, ejecútala con: orq run {ticket_id}")
             return 0
         if args.action == "close":
@@ -1613,6 +2042,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if wanted is None and not args.kind and not states:
                 raise SystemExit("di qué cerrar: ids (T-001 T-005..T-020), --kind o --state")
             done = cancelled = skipped = 0
+            closer = "humano" if _caller(args) == "humano" else _by(args)
             for t in box.list():
                 if wanted is not None and t.id not in wanted:
                     continue
@@ -1628,7 +2058,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     continue
                 to = M.DONE if t.state in (M.AWAITING_HUMAN, M.ESCALATED) else M.CANCELLED
                 if not args.dry_run:
-                    box.transition(t.id, to, args.note or "cerrado en bloque", by="humano")
+                    box.transition(t.id, to, args.note or "cerrado en bloque", by=closer)
                 done += to == M.DONE
                 cancelled += to == M.CANCELLED
             verb = "se cerrarían" if args.dry_run else "cerrados"
@@ -1642,11 +2072,23 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             elif args.brief_file:
                 brief = Path(args.brief_file).read_text(encoding="utf-8")
             kind = args.kind
+            if args.same_lab and kind not in SAME_LAB_KINDS:
+                raise SystemExit(f"--mismo-laboratorio es solo para --kind audit_only o spec_review, y no para un "
+                                 f"ticket {kind}: el --review de un implement o un spike sigue siendo de otro laboratorio")
+            same_lab_by = ""
+            if args.same_lab:
+                same_lab_by = _caller(args)
+                if same_lab_by not in ("humano", "maestro"):
+                    raise SystemExit(f"--mismo-laboratorio lo piden solo la persona o el Maestro, no {same_lab_by}: una "
+                                     f"auditoría que no es independiente es una decisión suya, no del agente de un ticket")
+                if args.fixes:
+                    raise SystemExit("--fixes no va con --mismo-laboratorio: una auditoría que no es independiente no "
+                                     "corrige la cuenta de nadie en orq ranking")
             ticket = Ticket(
                 id=args.id or box.next_id(args.prefix), kind=kind, title=args.title, brief=brief,
                 state=M.DRAFT if args.draft else M.QUEUED, base=args.base, target=args.target,
                 reviewed_model=args.reviewed_model, gates=args.gate or [], skip_gates=args.skip_gate or [],
-                context_files=args.context or [],
+                same_lab_audit=bool(args.same_lab), context_files=args.context or [],
                 acceptance_criteria=args.criteria or [], max_rounds=args.max_rounds,
                 budget_usd=args.budget or 0.0, budget_tokens=args.budget_tokens or 0,
                 validates=(args.validates or "").upper() or None,
@@ -1731,10 +2173,30 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 spec = kind == "spec_review"
                 signed = {} if args.reviewed_model else labs_signing(commit_text(
                     profile.root, None if spec else args.target, args.base, args.target if spec else None))
-                problem, independence = authorship(args.reviewed_model, base.model, signed)
+                problem, independence = audit_independence(ticket.same_lab_audit, args.reviewed_model, base.model, signed)
                 if problem:
                     raise SystemExit("Ticket rechazado: " + problem)
-                if not independence.startswith("comprobada"):
+                if ticket.same_lab_audit:
+                    # said where everyone looks: its first history line, and to whoever created it. Who really ran the
+                    # command (not --by), and whether another lab could have audited it then (the default reviewer's
+                    # search): it is not refused for that, only said
+                    from .core.catalog import SIGN_IN, signed_out
+                    from .core.labs import UNKNOWN, lab_of
+
+                    known = args.reviewed_model if args.reviewed_model and lab_of(args.reviewed_model) != UNKNOWN else ""
+                    passed_over: set[str] = set()
+                    other = _default_reviewer(profile, known or base.model, signed_out(SIGN_IN), passed_over)
+                    if other:
+                        others = f"había otro laboratorio instalado y con sesión que podía auditar ({other})"
+                    else:
+                        others = ("no había otro laboratorio instalado y con sesión que pudiera auditar"
+                                  + (f" ({', '.join(sorted(passed_over))} sin sesión)" if passed_over else ""))
+                    ticket.created_by = same_lab_by
+                    ticket.history.append(M.HistoryItem(state=ticket.state, by=same_lab_by,
+                                                        note=f"creado como auditoría {independence}; {others}"))
+                    print(f"Auditoría {independence}; {others}. No cuenta como revisión de otro laboratorio ni como "
+                          f"aprobación, y no puntúa en orq ranking: díselo a la persona.", file=sys.stderr)
+                elif not independence.startswith("comprobada"):
                     print(f"Independencia entre laboratorios {independence}.", file=sys.stderr)
             else:
                 ticket.author = _agent(args.agent, args.role or ("investigador" if kind == "research" else "autor"))
@@ -1744,6 +2206,9 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     if problem:
                         raise SystemExit("Ticket rechazado: " + problem)
                     ticket.reviews.append(ReviewReq(**review.model_dump()))
+            from .core.catalog import SIGN_IN, signed_out
+
+            no_session = signed_out(SIGN_IN)        # asked once: for the default reviewer and for the warning
             no_review = default_review = ""
             if args.sin_revision and (args.review or kind not in REVIEWED_KINDS):
                 raise SystemExit("--sin-revision es para un implement o un spike sin --review"
@@ -1753,14 +2218,19 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 if args.sin_revision:
                     no_review = NO_REVIEW_NOTE
                 else:
-                    chosen = _default_reviewer(profile, ticket.author.model)
+                    passed_over: set[str] = set()
+                    chosen = _default_reviewer(profile, ticket.author.model, no_session, passed_over)
                     if chosen:
                         ticket.reviews.append(ReviewReq(**_agent(chosen, "auditor").model_dump()))
                         default_review = chosen
                     else:
-                        no_review = "creado sin revisión: no hay ningún motor de otro laboratorio instalado"
-                        print(f"Aviso: no hay ningún motor de otro laboratorio instalado que revise lo que escriba "
-                              f"{ticket.author.label()}: el ticket se crea sin revisión.", file=sys.stderr)
+                        lacking, why = "instalado", ""
+                        if passed_over:
+                            lacking = "con sesión"
+                            why = " (" + "; ".join(f"{e} está sin sesión: {SIGN_IN[e]}" for e in sorted(passed_over)) + ")"
+                        no_review = f"creado sin revisión: no hay ningún motor de otro laboratorio {lacking}{why}"
+                        print(f"Aviso: no hay ningún motor de otro laboratorio {lacking} que revise lo que escriba "
+                              f"{ticket.author.label()}{why}: el ticket se crea sin revisión.", file=sys.stderr)
                 if no_review:
                     ticket.history.append(M.HistoryItem(state=ticket.state, by=args.by, note=no_review))
             if role_def is not None:
@@ -1806,6 +2276,10 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(why_line(ticket.explored)[0].upper() + why_line(ticket.explored)[1:] + ".")
                 if ticket.explored.get("to"):
                     print(f"Si este ticket no debe explorarse: orq ticket no-explorar {ticket.id} (o --no-explorar al crearlo)")
+            elif not args.no_explorar:
+                reminder = _cheaper_rung_line(ticket, profile)
+                if reminder:
+                    print(reminder)
             if default_review:
                 print(f"Revisor por defecto: {default_review}, de otro laboratorio. Si este ticket no necesita "
                       f"revisión, créalo con --sin-revision.")
@@ -1816,6 +2290,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                       f"sirve para medir revisores más baratos (orq ranking).")
             if ticket.state == M.QUEUED:
                 print("Lo lanza la interfaz de orq si está abierta; si no, ejecútalo con: orq run " + ticket.id)
+            _warn_signed_out(ticket, no_session)
             return 0
     except MailboxError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1891,9 +2366,37 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         pending = (decision.request or {}).get("perfil") if decision.kind == "perfil" else None
         if not pending:
             raise SystemExit(f"{decision.id} no es un cambio de perfil.")
+        try:
+            # what is the person's alone is never applied by the Maestro, whoever answered (core/perfil.py PERSON_ONLY)
+            P.refuse_unless_person(P.Change(**pending), who)
+        except P.PerfilError as exc:
+            raise SystemExit(str(exc)) from exc
+        grant = _pleno_for(args, who)
+        if decision.state == "asked" and grant is not None:
+            # with full power the Maestro applies what was waiting for the person, on the trail first
+            from .core import pleno
+
+            try:
+                P.check(profile, P.Change(**pending))   # what would refuse it, before the trail says it is in force
+            except P.PerfilError as exc:
+                raise SystemExit(f"{decision.id}: {exc}") from exc
+            try:
+                pleno.record(profile.state_dir, grant, "perfil", f"aplica {decision.id}: {pending.get('key')} "
+                             f"({pending.get('op')} {P.value_text(pending.get('value'))})"[:300],
+                             motivo=str(pending.get("why") or ""), decision=decision.id,
+                             lasting=(f"perfil: {pending.get('key')} ({pending.get('op')} {P.value_text(pending.get('value'))})"
+                                      if P.sensitive(P.Change(**pending)) else ""))
+            except pleno.TrailError as exc:
+                raise SystemExit(str(exc)) from exc
+            record = P.change(profile, P.Change(**pending), by=pleno.BY)
+            decision.answer, decision.answered_by, decision.state = "Aplicar", pleno.BY, "applied"
+            decision.answer_note = "aplicado con el poder pleno"
+            store.save(decision)
+            print(f"Aplicado con el poder pleno: {P.describe(record)}")
+            return 0
         if decision.state == "asked" or not decision.answer:
             raise SystemExit(f"{decision.id} sigue esperando a la persona.")
-        if not decision.answer.lower().startswith("aplicar") or decision.answered_by == "maestro":
+        if not decision.answer.lower().startswith("aplicar") or str(decision.answered_by or "").startswith("maestro"):
             store_note = f"{decision.id}: la persona contestó «{decision.answer}»; no se aplica."
             decision.state = "applied"
             store.save(decision)
@@ -1904,9 +2407,26 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         store.save(decision)
         print(f"Aplicado (lo aprobó la persona): {P.describe(record)}")
         return 0
+    grant = _pleno_for(args, who)
     if action == "revertir":
+        if grant is not None:
+            from .core import pleno
+
+            try:
+                undo = P.undo_of(profile, args.n, args.por or "")
+                P.refuse_unless_person(undo, who)
+                P.check(profile, undo)      # what would refuse it, before the trail says it stays in force
+            except P.PerfilError as exc:
+                raise SystemExit(str(exc)) from exc
+            shown = (f"{undo.key} = {P.value_text(undo.value)}" if undo.op == "set" else f"quitar {undo.key}")
+            try:
+                # what it leaves in force is the undo's key and value, listed as any sensitive change made with it
+                pleno.record(profile.state_dir, grant, "perfil", f"revierte el cambio {args.n}: {shown}"[:300],
+                             motivo=args.por or "", lasting=f"perfil: {shown}"[:300] if P.sensitive(undo) else "")
+            except pleno.TrailError as exc:
+                raise SystemExit(str(exc)) from exc
         try:
-            record = P.revert(profile, args.n, by=who, why=args.por or "")
+            record = P.revert(profile, args.n, by=pleno.BY if grant is not None else who, why=args.por or "")
         except P.PerfilError as exc:
             raise SystemExit(str(exc)) from exc
         print(f"Revertido: {P.describe(record)}")
@@ -1917,9 +2437,33 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         raise SystemExit("di el valor: orq perfil cambiar <clave> <valor> --por \"<motivo>\"")
     wanted = P.Change(op, args.clave, value, why=args.por or "")
     try:
+        P.refuse_unless_person(wanted, who)     # before any trail or decision: not the Maestro's, not even with full power
         P.validate(P.apply_to(P.profile_file(profile).read_text(encoding="utf-8"), wanted)[0], profile)
     except P.PerfilError as exc:
         raise SystemExit(str(exc)) from exc
+    if grant is not None:
+        # full power: what the person would have been asked is applied, on the trail first (core/pleno.py)
+        from .core import pleno
+
+        try:
+            P.check(profile, wanted)        # also «no cambia nada», before the trail says it stays in force
+        except P.PerfilError as exc:
+            raise SystemExit(str(exc)) from exc
+        shown = {"set": f"{wanted.key} = {P.value_text(value)}", "remove": f"quitar {wanted.key}",
+                 "add": f"añadir {P.value_text(value)} a {wanted.key}",
+                 "drop": f"quitar {P.value_text(value)} de {wanted.key}"}[op]
+        try:
+            pleno.record(profile.state_dir, grant, "perfil", shown[:300], motivo=wanted.why,
+                         lasting=f"perfil: {shown}"[:300] if P.sensitive(wanted) else "")
+        except pleno.TrailError as exc:
+            raise SystemExit(str(exc)) from exc
+        try:
+            record = P.change(profile, wanted, by=pleno.BY)
+        except P.PerfilError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Hecho con el poder pleno: {P.describe(record)}")
+        print(f"Copia de antes: {record['backup']}. Para deshacerlo: orq perfil revertir {record['n']}")
+        return 0
     if who == callers.MAESTRO and P.sensitive(wanted):
         store = DecisionStore(profile.state_dir / "decisions")
         text = {"set": f"{wanted.key} = {P.value_text(value)}", "remove": f"quitar {wanted.key}",
@@ -2042,8 +2586,10 @@ def cmd_rsi(args: argparse.Namespace) -> int:
             print(rsi.discard(profile, args.id))
             return 0
         try:
-            print(rsi.apply(profile, args.id, by=who))
-        except perfil.PerfilError as exc:
+            from .core import pleno
+
+            print(rsi.apply(profile, args.id, by=who, pleno=_pleno_for(args, who)))
+        except (perfil.PerfilError, pleno.TrailError) as exc:
             raise SystemExit(str(exc)) from exc
         return 0
     if action == "historial":
@@ -2164,21 +2710,76 @@ def cmd_decision(args: argparse.Namespace) -> int:
                 print(f"  {d.id} {state:<11} {d.question}")
                 if d.options:
                     print("      opciones: " + " | ".join(d.options) + (f"   recomendada: {d.recommended}" if d.recommended else ""))
+                if d.artifacts:
+                    print("      artefactos: " + ", ".join(d.artifacts))
                 if d.answer:
                     print(f"      respuesta: {d.answer}")
             return 0
         if args.action == "ask":
+            linked = []
+            if args.artefacto:
+                from .core import artefactos
+
+                try:
+                    linked = list(dict.fromkeys(artefactos.find(_profile(args).state_dir, a).id for a in args.artefacto))
+                except artefactos.ArtefactError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 2
             d = Decision(id=store.next_id("D"), question=args.question, options=args.option or [],
                          recommended=args.recommended, interim=args.interim or args.recommended,
-                         tickets=args.ticket or [], asked_by=args.by)
+                         tickets=args.ticket or [], asked_by=args.by, artifacts=linked)
+            grant = _pleno_for(args)
+            if grant is not None and args.recommended:
+                # full power: answered with its recommended option as it is made; the person is not told
+                from .core import pleno
+
+                try:
+                    pleno.record(_profile(args).state_dir, grant, "pregunta",
+                                 f"{d.id} «{d.question[:200]}» → «{args.recommended}» (la recomendada)",
+                                 motivo="opción recomendada, contestada al crearse", decision=d.id)
+                    d.answer, d.state, d.answered_by = args.recommended, "answered", pleno.BY
+                    d.answer_note = "contestada con la opción recomendada, por el poder pleno"
+                    store.save(d)
+                    print(f"{d.id} contestada con la recomendada («{d.answer}») por el poder pleno: no se avisa a la "
+                          f"persona y queda en el rastro (orq piloto pleno resumen). Sigue con ella.")
+                    return 0
+                except pleno.TrailError as exc:
+                    print(f"Aviso: {exc}. La pregunta queda para la persona.", file=sys.stderr)
             store.save(d)
             from .core import notices, notify
             told = notices.for_decision(d)
             notify.send(_profile(args), "decision", told.title, told.text, wait=True)
-            print(f"{d.id} registrada. La persona la verá en su bandeja; sigue con: {d.interim or 'tu mejor criterio'}")
+            print(f"{d.id} registrada. La persona la verá en su bandeja; sigue con: {d.interim or 'tu mejor criterio'}"
+                  + (f". Enlazada a {', '.join(d.artifacts)}: la persona los abre desde la pregunta." if d.artifacts else ""))
             return 0
         if args.action == "answer":
             d = store.get(args.id)
+            grant = _pleno_for(args)
+            if grant is not None:
+                from .core import pleno
+
+                motivo = " ".join((args.motivo or "").split())
+                if d.kind == "permiso":
+                    raise SystemExit(f"{d.id} es una petición de permiso: contéstala con orq permiso answer {d.id} "
+                                     f"permitir|siempre|rechazar --motivo \"…\"")
+                if d.kind == "perfil":
+                    # applying it is what counts, and it goes on the trail as still in force: orq perfil aplicar
+                    raise SystemExit(f"{d.id} es un cambio del perfil: aplícalo con orq perfil aplicar {d.id}, o déjalo")
+                if d.kind == "rsi":
+                    proposal = str((d.request or {}).get("rsi") or "P-…")
+                    raise SystemExit(f"{d.id} es una propuesta de orq rsi: aplícala con orq rsi aplicar {proposal}, o "
+                                     f"descártala con orq rsi descartar {proposal}")
+                if d.state != "asked":
+                    raise SystemExit(f"{d.id} ya está contestada ({d.answer}).")
+                if not motivo:
+                    raise SystemExit("con el poder pleno contestas en lugar de la persona: di por qué con --motivo \"…\"")
+                try:
+                    pleno.record(_profile(args).state_dir, grant, "pregunta",
+                                 f"{d.id} «{d.question[:200]}» → «{args.answer}»", motivo=motivo, decision=d.id,
+                                 ticket=",".join(d.tickets))
+                except pleno.TrailError as exc:
+                    raise SystemExit(str(exc)) from exc
+                d.answered_by, d.answer_note = pleno.BY, motivo[:500]
             d.answer, d.state = args.answer, "answered"
             store.save(d)
             print(f"{d.id} contestada: {d.answer}")
@@ -2193,6 +2794,122 @@ def cmd_decision(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 2
+
+
+def _artefact_line(a) -> str:
+    """``A-003  Plan de implementación v02  · el Maestro, 11/12 10:20 · 2 archivos, 48 kB``"""
+    from .core import caller
+
+    size = sum(int(f.get("bytes") or 0) for f in a.files)
+    amount = f"{size / 1024:.0f} kB" if size >= 1024 else f"{size} B"
+    whom = "el Maestro" if a.by == caller.MAESTRO else "la persona"
+    count = "1 archivo" if len(a.files) == 1 else f"{len(a.files)} archivos"
+    return f"{a.id}  {a.label}  · {whom}, {time.strftime('%d/%m %H:%M', time.localtime(a.created))} · {count}, {amount}"
+
+
+def cmd_artefacto(args: argparse.Namespace) -> int:
+    """What is left for the person to read or look at: publish, list, open, take away (core/artefactos.py)."""
+    from .core import artefactos, caller, deliveries
+    from .core.mailbox import Mailbox
+
+    profile = _profile(args)
+    state = profile.state_dir
+    try:
+        if args.action == "add":
+            who = _caller(args)
+            if who not in (caller.PERSON, caller.MAESTRO):        # main() already refused it; never by another door
+                print(f"Error: {caller.refusal('artefacto add', who)}", file=sys.stderr)
+                return 2
+            if who == caller.MAESTRO and _other_project(args):
+                print("Error: el Maestro de otro proyecto no publica aquí (-C): cada Maestro deja artefactos en su "
+                      "propio proyecto.", file=sys.stderr)
+                return 2
+            from .core.conversations import ConversationStore
+
+            talks = ConversationStore(state / "conversations")
+            current = talks.current() if who == caller.MAESTRO else None
+            a = artefactos.publish(state, profile.root, args.paths, args.titulo, note=args.nota or "", by=who,
+                                   conversation=current.id if current else "", never_read=profile.never_read)
+            said = f"Artefacto publicado: «{a.label}» ({a.id})"
+            if current is not None:
+                # in the conversation, where the person sees it come and opens it with a touch (relay/web)
+                talks.mark(current.id, said, artifact={"id": a.id, "title": a.title, "version": a.version, "name": a.main})
+            from .core import notices, notify
+
+            told = notices.for_artifact(a)
+            notify.send(profile, "artifact", told.title, told.text)
+            print(f"{a.id} publicado como «{a.label}» ({len(a.files)} archivo{'s' if len(a.files) != 1 else ''}, una "
+                  f"copia: lo que la persona lee no cambia aunque cambie el original).")
+            print(f"Nómbralo así: «{a.label}». Si necesitas su respuesta: orq decision ask --question \"…\" "
+                  f"--artefacto {a.id}")
+            return 0
+        if args.action == "lista":
+            rows = artefactos.index(state, Mailbox(state / "mailbox").list())
+            if args.buscar:
+                rows = artefactos.search(rows, args.buscar)
+            if not rows:
+                print("  (ningún artefacto" + (f" con «{args.buscar}»" if args.buscar else "") + ")")
+                return 0
+            seen: set[str] = set()
+            for row in rows[: args.limite]:
+                origin = row["origin"]
+                when = time.strftime("%d/%m %H:%M", time.localtime(row["at"])) if row["at"] else ""
+                size = row["bytes"]
+                amount = f"{size / 1024:.0f} kB" if size >= 1024 else f"{size} B"
+                if origin["kind"] == "maestro":
+                    if origin["id"] not in seen:
+                        seen.add(origin["id"])
+                        whom = "el Maestro" if origin.get("by") == caller.MAESTRO else "la persona"
+                        print(f"  {origin['id']:<6} {row['title']} v{row['version']:02d}  · {whom}, {when}")
+                    print(f"         {row['name']}  ({amount})")
+                else:
+                    print(f"  {origin['id']:<6} {row['title']}  · {row['name']} ({amount}, {when})")
+            if len(rows) > args.limite:
+                print(f"  … y {len(rows) - args.limite} más (--limite N para ver más, --buscar para acotar)")
+            return 0
+        if args.action == "ver":
+            try:
+                a = artefactos.find(state, args.which)
+            except artefactos.ArtefactError:
+                # a ticket's delivery, by its name (T-012-autor-r0.md) or its words
+                rows = [r for r in artefactos.search(artefactos.index(state, Mailbox(state / "mailbox").list()), args.which)
+                        if r["origin"]["kind"] == "ticket"]
+                if not rows:
+                    raise
+                path = deliveries.folder(state) / rows[0]["name"]
+                print(f"{rows[0]['origin']['id']} · {rows[0]['title']}\n  {path}")
+                return _open_artefact(args, path)
+            print(_artefact_line(a))
+            if a.note:
+                print(f"  nota: {a.note}")
+            paths = artefactos.files_of(state, a)
+            for path in paths:
+                print(f"  {path}")
+            older = [x for x in artefactos.published(state) if artefactos.fold(x.title) == artefactos.fold(a.title) and x.id != a.id]
+            if older:
+                print("  otras versiones: " + ", ".join(f"{x.label} ({x.id})" for x in sorted(older, key=lambda x: x.version)))
+            return _open_artefact(args, paths[0]) if paths else 0
+        if args.action == "quitar":
+            a = artefactos.remove(state, args.id)
+            print(f"{a.id} («{a.label}») quitado.")
+            return 0
+    except artefactos.ArtefactError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    return 2
+
+
+def _open_artefact(args: argparse.Namespace, path: Path) -> int:
+    """Open it as the interface opens a delivery: what is only looked at, with the system's viewer; anything
+    else, selected in its folder. Only for the person: the Maestro is told where it is and that is all."""
+    from .core import caller, deliveries
+
+    if args.no_abrir or _caller(args) != caller.PERSON:
+        return 0
+    error = deliveries.open_with_system(path) if deliveries.opens_by_itself(path) else deliveries.reveal(path)
+    if error:
+        print(f"No se pudo abrir: {error}", file=sys.stderr)
+    return 0
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -2416,7 +3133,7 @@ def cmd_worktree(args: argparse.Namespace) -> int:
             worktrees._git(profile.root, "branch", "-D", branch)
             if ticket is not None:
                 if ticket.state in (M.AWAITING_HUMAN, M.ESCALATED):
-                    box.transition(ticket.id, M.DONE, f"su contenido ya está en {target}", by="humano")
+                    box.transition(ticket.id, M.DONE, f"su contenido ya está en {target}", by=_by(args))
                 ticket = box.get(ticket.id)
                 if ticket.worktree and Path(ticket.worktree).name.upper() == folder.name.upper():
                     ticket.worktree = None
@@ -2750,7 +3467,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("piloto", parents=[common],
                         help="piloto automático: los agentes deciden solos lo rutinario (on/off; sin nada, el estado)")
-    pl.add_argument("state", nargs="?", choices=["on", "off"])
+    pl.add_argument("state", nargs="?", choices=["on", "off", "pleno"],
+                    help="pleno: el Maestro puede todo lo que puedes tú con orq, por un tiempo (máximo 24 horas)")
+    pl.add_argument("pleno_action", nargs="?", choices=["off", "resumen"],
+                    help="con pleno: off lo apaga; resumen enseña lo que se hizo con él")
+    pl.add_argument("--horas", type=float, help="con pleno: cuánto dura desde ahora (por defecto 8, como mucho 24)")
+    pl.add_argument("--objetivo", help="con pleno: qué debe cumplir el Maestro")
+    pl.add_argument("--motivo", default="", help="con pleno off: por qué se apaga")
+    pl.add_argument("--id", help="con pleno resumen: un poder pleno anterior (P-...)")
     pl.set_defaults(func=cmd_piloto)
 
     a = sub.add_parser("ask", parents=[common], help="lanza un agente con un mensaje y muestra lo que hace")
@@ -2877,6 +3601,9 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--target", help="commit, rango o ruta a revisar")
     tn.add_argument("--base", help="commit de partida o de comparación")
     tn.add_argument("--reviewed-model", help="modelo que escribió lo que se revisa")
+    tn.add_argument("--mismo-laboratorio", dest="same_lab", action="store_true",
+                    help="audit_only o spec_review: el auditor puede ser del laboratorio del autor (cuando no queda "
+                         "otro). Queda marcada siempre como NO independiente: no cuenta como aprobación ni puntúa")
     tn.add_argument("--criteria", action="append")
     tn.add_argument("--context", action="append")
     tn.add_argument("--gate", action="append")
@@ -2910,6 +3637,11 @@ def build_parser() -> argparse.ArgumentParser:
             tx.add_argument("--reason", choices=list(M.CANCEL_REASONS),
                             help="por qué: calidad (lo entregado no valía), alcance (cambió el plan), proceso (orq, "
                                  "permisos o la máquina lo impidieron), duplicado. Solo calidad cuenta contra su autor")
+    tco = tsub.add_parser("compuertas", parents=[common],
+                          help="repite solo las compuertas de un implement o spike sobre su rama tal como está, sin "
+                               "turno del autor ni ronda (uno que te espera, escalado por una compuerta o en corrección "
+                               "por una compuerta). Si pasan y su revisor pide cambios, entonces sí trabaja el autor")
+    tco.add_argument("id")
     tne = tsub.add_parser("no-explorar", parents=[common],
                           help="un ticket explorado que aún no empezó vuelve al agente que pediste (queda contado)")
     tne.add_argument("id")
@@ -2938,12 +3670,20 @@ def build_parser() -> argparse.ArgumentParser:
     tac.add_argument("id")
     tac.add_argument("--motivo", required=True, help="por qué basta el informe: qué responde y por qué lo bloqueado era secundario")
     ti = tsub.add_parser("integrate", parents=[common],
-                         help="lleva un ticket aprobado a la rama del proyecto: un commit, compuertas, sin push")
-    ti.add_argument("id")
+                         help="lleva un ticket aprobado a la rama del proyecto: un commit, compuertas, sin push; "
+                              "con --todos, todos los que te esperan en el orden que calcula orq")
+    ti.add_argument("id", nargs="?")
+    ti.add_argument("--todos", action="store_true",
+                    help="todos los que te esperan: orq calcula el orden, lo enseña y los integra de uno en uno; "
+                         "si uno falla, no intenta los que quedan")
+    ti.add_argument("--plan", action="store_true", help="con --todos: solo enseña el orden, sin pedir nada")
     ti.add_argument("--message", help="mensaje del commit de integración (si no, el del primer commit de la rama)")
     ti.add_argument("--by", help="quién lo pide")
     ti.add_argument("--accept-changes", action="store_true",
                     help="integra también los commits que llegaron a la rama después de lo que se te entregó")
+    ti.add_argument("--publicar", action="store_true",
+                    help="publica la rama al terminar (git push, nunca forzado) aunque el perfil diga push = false")
+    ti.add_argument("--motivo", help="con el poder pleno: por qué el Maestro se salta una condición de integrar")
     tc = tsub.add_parser("close", parents=[common], help="cierra varios tickets de una vez")
     tc.add_argument("ids", nargs="*", help="ids y rangos: T-001 T-005..T-020")
     tc.add_argument("--kind", help="solo los de este tipo (asset, research...)")
@@ -3056,7 +3796,8 @@ def build_parser() -> argparse.ArgumentParser:
     pa = psub.add_parser("answer", parents=[common],
                          help="contesta una petición de permiso de un agente (el Maestro, con [maestro] answer_permissions)")
     pa.add_argument("id", help="D-NNN")
-    pa.add_argument("verdict", choices=["permitir", "rechazar"])
+    pa.add_argument("verdict", choices=["permitir", "siempre", "rechazar"],
+                    help="siempre: «Permitir siempre» (la persona, o el Maestro con el poder pleno)")
     pa.add_argument("--motivo", default="", help="por qué (lo lee el agente y queda en el registro)")
     pa.set_defaults(func=cmd_permiso_answer)
 
@@ -3068,14 +3809,42 @@ def build_parser() -> argparse.ArgumentParser:
     da.add_argument("--recommended")
     da.add_argument("--interim")
     da.add_argument("--ticket", action="append")
+    da.add_argument("--artefacto", action="append", metavar="ID_O_TITULO",
+                    help="el artefacto que la persona debe leer para contestar (repetible): orq artefacto lista")
     da.add_argument("--by", default="maestro")
     dsub.add_parser("list", parents=[common])
     dn = dsub.add_parser("answer", parents=[common])
     dn.add_argument("id")
     dn.add_argument("answer")
+    dn.add_argument("--motivo", help="el Maestro con el poder pleno: por qué contesta esto")
     dp = dsub.add_parser("applied", parents=[common])
     dp.add_argument("id")
     d.set_defaults(func=cmd_decision)
+
+    ar = sub.add_parser("artefacto", parents=[common],
+                        help="lo que se deja a la persona para leer o mirar: publicarlo, buscarlo, abrirlo")
+    arsub = ar.add_subparsers(dest="action", required=True)
+    aa = arsub.add_parser("add", parents=[common], help="publica una copia de archivos o carpetas para la persona")
+    aa.add_argument("paths", nargs="+", metavar="ruta")
+    aa.add_argument("--titulo", required=True, help="el nombre con que la persona lo busca, sin versión: orq pone v01, v02…")
+    aa.add_argument("--nota", default="", help="para qué es y qué se espera de la persona")
+    al = arsub.add_parser("lista", parents=[common], help="todo lo entregado (tickets y Maestro), lo más reciente primero")
+    al.add_argument("--buscar", default="", help="por nombre de archivo, título o ticket, sin acentos ni mayúsculas")
+    al.add_argument("--limite", type=int, default=60)
+    av = arsub.add_parser("ver", parents=[common], help="dice dónde está y lo abre")
+    av.add_argument("which", metavar="id_o_titulo")
+    av.add_argument("--no-abrir", action="store_true", help="solo decir dónde está")
+    aq = arsub.add_parser("quitar", parents=[common], help="quita un artefacto publicado (solo la persona)")
+    aq.add_argument("id")
+    ar.set_defaults(func=cmd_artefacto)
+
+    pn = sub.add_parser("pendientes", parents=[common],
+                        help="lo que la persona tiene que hacer: la lista fijada en `orq status` y en la interfaz")
+    pn.add_argument("action", nargs="?", choices=["poner", "ver", "hecho", "deshacer", "limpiar"],
+                    help="poner \"<paso>\" …: reemplaza la lista (el Maestro) · ver · hecho <n> … y deshacer <n> (la persona) · "
+                         "limpiar: la vacía (el Maestro)")
+    pn.add_argument("items", nargs="*", help="poner: un paso por argumento, en orden · hecho/deshacer: el número del paso")
+    pn.set_defaults(func=cmd_pendientes)
 
     ss = sub.add_parser("sessions", parents=[common], help="conversaciones con el Maestro en este proyecto")
     ssub = ss.add_subparsers(dest="action")
@@ -3184,6 +3953,11 @@ def main(argv: list[str] | None = None) -> int:
         refused = _person_only(args)
         if refused:
             print(f"Error: {refused}", file=sys.stderr)
+            return 2
+        args._argv = [a for a in (argv if argv is not None else sys.argv[1:])]
+        unwritten = _pleno_trail(args)
+        if unwritten:
+            print(f"Error: {unwritten}", file=sys.stderr)
             return 2
         return func(args)
     except ValueError as exc:

@@ -250,6 +250,8 @@ def column_head(ticket: Ticket, width: int = 50) -> Text:
     text.append(KIND_LABEL.get(ticket.kind, ticket.kind), style="grey62")
     if ticket.kind in ("audit_only", "spec_review") and ticket.target:
         text.append(f" de {shorten(ticket.target, 24)}", style="grey62")
+    if ticket.same_lab_audit:
+        text.append(" · NO independiente", style="bold #ffd75f")
     if ticket.round:
         text.append(f" · ronda {ticket.round} de {ticket.max_rounds}", style="#ffd75f")
     return text
@@ -277,8 +279,11 @@ def column_foot(ticket: Ticket, views: list[AgentView], all_views: list[AgentVie
     if ticket.gates:
         rows.append(("compuertas", Text(", ".join(ticket.gates), style="grey70")))
     for verdict in ticket.verdicts[-2:]:
-        good = verdict.get("verdict") == "APPROVE"
+        # a same-lab audit's approval is no approval: never green, and said on its own line
+        good = verdict.get("verdict") == "APPROVE" and not ticket.same_lab_audit
         line = Text(str(verdict.get("verdict")), style="bold " + ("#5fd787" if good else "#ffd75f"))
+        if ticket.same_lab_audit:
+            line.append(" NO independiente", style="bold #ffd75f")
         line.append(f"  {verdict.get('verified')}/{verdict.get('findings')} citas ok", style="grey70")
         rows.append(("veredicto", line))
     if ticket.delivery:
@@ -401,6 +406,7 @@ WELCOME_KEYS = [
     ("F3", "lo que te espera: decisiones y entregas por aprobar"),
     ("F4", "amplía la conversación con el Maestro"),
     ("F6", "cambia entre esta vista de esquema y la tabla"),
+    ("F7", "«Te toca»: lo que tienes que hacer; marca lo hecho"),
     ("Tab y flechas", "recorren tickets y agentes; Enter abre su detalle"),
     ("Ctrl+K", "detiene el agente seleccionado"),
     ("F5", "vuelve a medir las cuotas"),

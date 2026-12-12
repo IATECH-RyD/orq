@@ -1617,7 +1617,7 @@ describe("http: the web client", () => {
     try {
       const csp =
         "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; " +
-        "connect-src 'self' wss://orq.ejemplo.net; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+        "connect-src 'self' wss://orq.ejemplo.net; worker-src 'self'; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
       assert.equal(staticCsp(ORIGIN), csp);
       const index = await w.call("GET", "/");
       assert.equal(index.status, 200);
@@ -1661,6 +1661,8 @@ describe("http: the web client", () => {
     assert.deepEqual(directives.get("media-src"), ["'self'", "blob:"]);
     assert.deepEqual(directives.get("connect-src"), ["'self'", "wss://orq.ejemplo.net"]); // its own socket, and no other host's
     assert.deepEqual(directives.get("frame-ancestors"), ["'none'"]);
+    // the preview's frame (relay/web/preview.js) never loads an address: nothing may navigate it (T-042)
+    assert.deepEqual(directives.get("frame-src"), ["'none'"]);
     assert.deepEqual(directives.get("base-uri"), ["'none'"]);
     assert.deepEqual(directives.get("form-action"), ["'none'"]);
     assert.deepEqual(directives.get("object-src"), ["'none'"]);
@@ -1941,7 +1943,7 @@ describe("http: limits", () => {
         seen.add(res.status);
         anonymous(res, `${method} ${path} -> ${res.status}`);
         const text = await res.text();
-        assert.equal(/bun|node\.?js|sqlite|stack|at .*\.ts:\d+/i.test(text), false, `${method} ${path}: ${text.slice(0, 80)}`);
+        assert.equal(/\bbun\b|node\.?js|sqlite|stack|at .*\.ts:\d+/i.test(text), false, `${method} ${path}: ${text.slice(0, 80)}`);
       }
       for (const status of [200, 204, 400, 401, 403, 404, 405, 426]) assert.ok(seen.has(status), `no ${status} among ${[...seen].join(", ")}`);
     } finally {

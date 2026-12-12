@@ -184,3 +184,44 @@ def test_the_worker_reopens_sessions_with_the_installed_orq_not_the_repositorys(
     monkeypatch.setenv("PATH", os.pathsep.join([str(venv / "Scripts"), str(tmp_path / "bin"), str(tmp_path / "otro" / ".venv" / "bin")]))
     env = selfupdate.clean_env()
     assert "VIRTUAL_ENV" not in env and env["PATH"].split(os.pathsep) == [str(tmp_path / "bin")]
+
+
+IDENTITY = ("ORQ_MODE", "ORQ_ROLE", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL", "ORQ_PROJECT")
+
+
+def test_sessions_are_reopened_as_the_person_also_when_the_maestro_asked_for_the_update(monkeypatch, tmp_path):
+    """T-034 N1: `orq self-update` run by the Maestro (the session of `orq remote`) hands its identity to the worker;
+    `orq rc` refuses the Maestro, so the sessions it closed would stay closed."""
+    import subprocess
+    from types import SimpleNamespace
+
+    seen: list = []
+
+    def fake_run(args, **kw):
+        seen.append((args, kw.get("env")))
+        return SimpleNamespace(returncode=0, stdout="abierta", stderr="")
+
+    monkeypatch.setattr(selfupdate, "installed_orq", lambda: "orq")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    for key in IDENTITY:
+        monkeypatch.setenv(key, "maestro" if key == "ORQ_MODE" else "x")
+    assert selfupdate.reopen(_session(tmp_path))
+    [(args, env)] = seen
+    assert args[1] == "rc" and env is not None
+    assert not [key for key in IDENTITY if key in env], env
+
+
+def test_the_app_is_left_for_the_person_when_the_maestro_asked_for_the_update(tmp_path, monkeypatch):
+    """T-034 N1: publishing the app stays the person's (`orq rc app`); the record says it is pending."""
+    log: list = []
+    _fake_worker(monkeypatch, log)
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    s = _session(tmp_path)
+    repo = tmp_path / "repo"
+    build = paths.ensure(repo / "android" / "build")
+    (build / "orq.apk").write_bytes(b"apk")
+    (build / "orq.apk.json").write_text(json.dumps({"code": 18, "name": "0.5.6"}), encoding="utf-8")
+    status = selfupdate.run_worker(selfupdate.Plan(repo=str(repo), sessions=[s]), sleep=lambda _: None)
+    assert [entry[0] for entry in log] == ["stop", "reinstall", "reopen"]          # no "app"
+    pending = [n for n in status["notes"] if "0.5.6" in n]
+    assert pending and "pendiente" in pending[0] and "orq rc app" in pending[0], status["notes"]

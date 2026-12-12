@@ -1,7 +1,7 @@
 // Service worker: keeps the app shell so the app opens without network, and turns the relay's
 // empty pushes into notices by asking the relay what is waiting (protocol §7).
 
-const VERSION = 'orq-shell-v21';
+const VERSION = 'orq-shell-v23';
 const SHELL = [
   './',
   'index.html',
@@ -18,11 +18,17 @@ const SHELL = [
   'native.js',
   'net.js',
   'md.js',
+  'code.js',
+  'preview.js',
+  'artefactos.js',
+  'tabla.js',
+  'audit.js',
   'ui.js',
   'prefs.js',
   'voice.js',
   'push.js',
   'demo.js',
+  'demo-artefactos.js',
   'guia.js',
   'selftest.js',
   'views/inicio.js',
@@ -35,10 +41,15 @@ const SHELL = [
   'views/agente.js',
   'views/esperan.js',
   'views/entregas.js',
+  'views/artefactos.js',
+  'views/reasignar.js',
   'views/cuotas.js',
   'views/sesiones.js',
   'views/estado.js',
   'views/proyectos.js',
+  'views/pleno.js',
+  'views/lote.js',
+  'views/tetoca.js',
   'espacio/novaia-espacio.js',
   'manifest.webmanifest',
   'icons/icon.svg',

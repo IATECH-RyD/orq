@@ -12,3 +12,7 @@ import "./door.test.ts";
 import "./http.test.ts";
 import "./server.test.ts";
 import "./wake.test.ts";
+import "./web-artefactos.test.ts";
+import "./web-md.test.ts";
+import "./web-auditoria.test.ts";
+import "./web-telefono.test.ts";

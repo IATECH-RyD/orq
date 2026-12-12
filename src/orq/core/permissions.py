@@ -422,7 +422,9 @@ class Permissions:
         decision = Decision(id=self.decisions.next_id("D"), question=question,
                             options=OPTIONS if lasting else [ALLOW, DENY], kind="permiso",
                             asked_by=spec.agent_id, tickets=[spec.ticket_id] if spec.ticket_id else [],
-                            request={"tool": tool, "input": data, "cwd": str(spec.cwd), "ticket": spec.ticket_id})
+                            request={"tool": tool, "input": data, "cwd": str(spec.cwd), "ticket": spec.ticket_id,
+                                     # the rule «Permitir siempre» grants (self.grant below), for whoever writes it down
+                                     **({"rule": lasting} if lasting else {})})
         self.decisions.save(decision)
         note(f"{decision.id}: {who} pide permiso para {tool} {what}")
         if self.tell is not None:
@@ -432,7 +434,7 @@ class Permissions:
                 pass                        # the person still sees it
         answer = await self._wait(decision.id)
         by, why_answer = self._who_answered(decision.id)
-        if by == "maestro":
+        if by.startswith("maestro"):
             verb = "permitido" if answer in (ALLOW, ALWAYS) else "rechazado"
             note(f"{decision.id}: {verb} por el Maestro: {who} usa {tool} {what}"
                  + (f" ({why_answer})" if why_answer else ""))
@@ -445,7 +447,7 @@ class Permissions:
         if answer is None:
             message = ("Nadie contestó a tiempo a tu petición de permiso. No lo reintentes: entrega lo que tengas y "
                        f"empieza tu respuesta con `{PERMISSION_MARK} {tool} {describe(tool, data)[:120]}`.")
-        elif by == "maestro":
+        elif by.startswith("maestro"):
             message = (f"El Maestro rechazó este permiso{': ' + why_answer if why_answer else ''}. No lo reintentes ni "
                        f"busques un rodeo; si sin él no puedes terminar, dilo al empezar tu respuesta con "
                        f"`{PERMISSION_MARK} ...`.")

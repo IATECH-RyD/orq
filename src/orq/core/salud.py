@@ -6,7 +6,8 @@ stopwatch. These checks look for that kind of thing, without any model:
 
 - a lock held by a ticket of this project that is not doing anything that needs it;
 - a lock held much longer than usual;
-- a ticket integrating for much longer than its steps usually take;
+- an integration step running past what it can take (a gate: its ``timeout_min`` plus a margin; another
+  step: what that step usually takes here);
 - an agent process still alive long after it delivered its result;
 - a Maestro whose turn counter says «busy» while its process says it is waiting.
 
@@ -28,6 +29,10 @@ LOCK_LONG_S = 90 * 60
 MERGE_DEFAULT_S = 45 * 60
 #: an agent alive this long after its final result is stuck (orq reaps one at 20 s)
 AFTER_RESULT_S = 120
+#: a gate is cut by orq at its ``timeout_min``: past it by this much, something did not cut it
+GATE_MARGIN_S = 5 * 60
+#: a step that is not a gate is never pointed out before this, however fast it usually is
+STEP_FLOOR_S = 10 * 60
 
 
 @dataclass
@@ -36,23 +41,41 @@ class Problem:
     text: str
 
 
-def _usual_merge_s(state_dir: Path) -> float:
-    """Twice the median time of the integrations this project finished, or the default."""
+def _usual_step_s(state_dir: Path) -> dict[str, float]:
+    """Per step key: twice the median of the seconds that step took in the integrations this project
+    finished (at least 3 samples, never under ``STEP_FLOOR_S``). Steps without enough history are absent."""
     from .retro import cards
 
-    times = []
+    samples: dict[str, list[float]] = {}
     for card in cards(state_dir):
-        steps = [s.get("seconds") for s in card.get("merge_steps") or [] if s.get("seconds")]
-        if steps and card.get("merged"):
-            times.append(sum(steps))
-    if len(times) < 3:
-        return MERGE_DEFAULT_S
-    times.sort()
-    return max(2 * times[len(times) // 2], 10 * 60)
+        if not card.get("merged"):
+            continue
+        for step in card.get("merge_steps") or []:
+            if step.get("seconds") and step.get("step") and step.get("state") == "ok":
+                samples.setdefault(str(step["step"]), []).append(float(step["seconds"]))
+    usual = {}
+    for key, times in samples.items():
+        if len(times) >= 3:
+            times.sort()
+            usual[key] = max(2 * times[len(times) // 2], STEP_FLOOR_S)
+    return usual
 
 
-def outside_checks(state_dir: Path, project: str, now: float | None = None) -> list[Problem]:
-    """What can be seen from the files: locks and integrations."""
+def _step_limit(key: str, usual: dict[str, float], gates: dict | None) -> tuple[float, str]:
+    """How long a running integration step may last before it is pointed out, and what that comes from."""
+    name = key.split(":", 1)[1] if key.startswith(("gate:", "after:")) else None
+    gate = (gates or {}).get(name) if name else None
+    if gate is not None:
+        limit = gate.timeout_min * 60 + GATE_MARGIN_S
+        return limit, f"el límite de la compuerta, {gate.timeout_min:g} min, más {GATE_MARGIN_S // 60} min de margen"
+    if key in usual:
+        return usual[key], "el doble de lo que suele tardar este paso aquí"
+    return MERGE_DEFAULT_S, "el valor por defecto, sin historial de este paso"
+
+
+def outside_checks(state_dir: Path, project: str, now: float | None = None, gates: dict | None = None) -> list[Problem]:
+    """What can be seen from the files: locks and integrations. ``gates`` are the profile's (name -> GateSpec):
+    a gate step is judged by its own ``timeout_min``; without them every step is judged by its history."""
     from . import locks
     from .mailbox import Mailbox
 
@@ -76,23 +99,30 @@ def outside_checks(state_dir: Path, project: str, now: float | None = None) -> l
             out.append(Problem(f"lock-long:{name}:{holder}:{int(since)}",
                                f"El cerrojo «{name}» lleva {int((now - since) / 60)} min tomado por {holder}"
                                + (f" ({raw.get('purpose')})" if raw.get("purpose") else "") + "."))
-    usual = _usual_merge_s(state_dir)
+    usual = None
     for ticket in tickets.values():
         if ticket.state != M.MERGING:
             continue
         started = next((h.ts for h in reversed(ticket.history) if h.state == M.MERGING), now)
-        if now - started > usual:
-            running = next((s.get("label") or s.get("key") for s in ticket.merge_steps if s.get("state") == "run"), "?")
-            out.append(Problem(f"merge-long:{ticket.id}:{int(started)}",
-                               f"{ticket.id} lleva {int((now - started) / 60)} min integrándose (lo normal aquí es menos de "
-                               f"{int(usual / 60)} min); está en «{running}»."))
+        step = next((s for s in ticket.merge_steps if s.get("state") == "run"), None)
+        if step is None:
+            limit, why, since, label, tag = MERGE_DEFAULT_S, "el valor por defecto, sin un paso en curso", started, "?", ""
+        else:
+            usual = _usual_step_s(state_dir) if usual is None else usual
+            limit, why = _step_limit(str(step.get("key") or ""), usual, gates)
+            since = float(step.get("start") or started)
+            label, tag = step.get("label") or step.get("key") or "?", f":{step.get('key')}"
+        if now - since > limit:
+            out.append(Problem(f"merge-long:{ticket.id}:{int(started)}{tag}",
+                               f"{ticket.id} lleva {int((now - since) / 60)} min en el paso «{label}» de su integración "
+                               f"(cota: {int(limit / 60)} min, {why})."))
     return out
 
 
 def session_checks(hub, maestro=None, now: float | None = None) -> list[Problem]:
     """What only the session can see: its own processes and its Maestro."""
     now = now or time.time()
-    out = outside_checks(hub.state_dir, hub.profile.name, now)
+    out = outside_checks(hub.state_dir, hub.profile.name, now, hub.profile.gates)
     for agent_id, run in list(hub.runs.items()):
         outcome = getattr(run, "outcome", None)
         if outcome is None or not outcome.results or not getattr(run, "running", False):

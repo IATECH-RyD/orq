@@ -177,8 +177,12 @@ def record_raise(state_dir: Path, ticket: M.Ticket, before: Budget, after: Budge
     return entry
 
 
-def change(box, profile, ticket_id: str, *, usd: float | None, tokens: int | None, by: str, reason: str = "") -> str:
-    """``orq ticket budget <id> --usd N [--tokens N] [--motivo …]``: what to print. Raises SystemExit when it may not."""
+def change(box, profile, ticket_id: str, *, usd: float | None, tokens: int | None, by: str, reason: str = "",
+           pleno=None) -> str:
+    """``orq ticket budget <id> --usd N [--tokens N] [--motivo …]``: what to print. Raises SystemExit when it may not.
+
+    ``pleno``: the Maestro's full power (core/pleno.py): it sets the budget as the person may, past its ceiling, always
+    with ``--motivo``, written in the trail first."""
     from . import caller
 
     ticket = box.get(ticket_id)
@@ -192,8 +196,19 @@ def change(box, profile, ticket_id: str, *, usd: float | None, tokens: int | Non
         raise SystemExit("el presupuesto no puede ser negativo")
     new_usd = before.usd if usd is None else (float(usd) or before.default_usd)
     new_tokens = before.tokens if tokens is None else (int(tokens) or before.default_tokens)
-    if by == caller.MAESTRO:
+    if by == caller.MAESTRO and pleno is None:
         _maestro_may(ticket, before, usd, tokens, new_usd, new_tokens, reason)
+    elif by == caller.MAESTRO:
+        from . import pleno as P
+
+        if not reason:
+            raise SystemExit("di por qué con --motivo \"…\": queda en el historial del ticket y en el rastro del poder pleno")
+        try:
+            P.record(profile.state_dir, pleno, "presupuesto", f"{ticket.id}: {usd if usd is not None else '-'} $ / "
+                     f"{tokens if tokens is not None else '-'} tokens", motivo=reason, ticket=ticket.id,
+                     skipped=_maestro_unmet(before, usd, tokens, new_usd, new_tokens))
+        except P.TrailError as exc:
+            raise SystemExit(str(exc)) from exc
     if usd is not None:
         ticket.budget_usd = float(usd)
     if tokens is not None:
@@ -202,14 +217,37 @@ def change(box, profile, ticket_id: str, *, usd: float | None, tokens: int | Non
     if by == caller.MAESTRO:
         what = " y ".join(x for x in (_money(after.usd) if usd is not None else "",
                                        _tokens(after.tokens) if tokens is not None else "") if x)
-        note = f"el Maestro subió el presupuesto a {what}: {reason}"
+        note = f"el Maestro {'cambió (poder pleno)' if pleno is not None else 'subió'} el presupuesto a {what}: {reason}"
     else:
         note = f"presupuesto: {after.line()}" + (f". Motivo: {reason}" if reason else "")
-    ticket.history.append(M.HistoryItem(state=ticket.state, by=by, note=note))
+    if pleno is not None and by == caller.MAESTRO:
+        from .pleno import BY
+        by_note = BY
+    else:
+        by_note = by
+    ticket.history.append(M.HistoryItem(state=ticket.state, by=by_note, note=note))
     box.save(ticket)
     record_raise(profile.state_dir, ticket, before, after, by, reason)
     return (f"{ticket.id}: presupuesto {after.line()}."
             + (" Para que siga: orq ticket requeue " + ticket.id if ticket.state == M.ESCALATED else ""))
+
+
+def _maestro_unmet(before: Budget, usd, tokens, new_usd: float, new_tokens: int) -> list[str]:
+    """What ``_maestro_may`` would refuse (but the reason): the conditions the Maestro goes past with full power."""
+    out = []
+    if usd is not None:
+        if new_usd <= before.usd:
+            out.append("baja el presupuesto en dólares o lo deja igual (el Maestro solo lo sube)")
+        elif not before.ceiling_usd:
+            out.append("sin presupuesto por defecto del que partir (subirlo es de la persona)")
+        elif new_usd > before.ceiling_usd + 1e-9:
+            out.append("pasa del techo del Maestro")
+    if tokens is not None:
+        if new_tokens <= before.tokens:
+            out.append("baja los tokens o los deja igual (el Maestro solo los sube)")
+        elif not before.ceiling_tokens or new_tokens > before.ceiling_tokens:
+            out.append("pasa del techo de tokens del Maestro")
+    return out
 
 
 def _maestro_may(ticket: M.Ticket, before: Budget, usd, tokens, new_usd: float, new_tokens: int, reason: str) -> None:

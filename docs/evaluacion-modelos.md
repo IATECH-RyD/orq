@@ -108,6 +108,13 @@ autores eran Opus alto). La v3 hace que orq reparta una parte de los tickets a l
 barata, por un hash, y que lo deshaga solo si sale mal (fase 3.1). El código está en
 `src/orq/core/exploracion.py`.
 
+**Lo que pide el Maestro.** Desde T-052, en `implement` y `validator` S o M fuera de rutas reservadas o de
+riesgo sus instrucciones le piden el primer escalón de un modelo más barato que el del primero de la escalera
+(Sonnet alto, Neon alto); el modelo más capaz queda para L, esas rutas o un intento barato que falló.
+`orq ticket new` se lo recuerda si pide ese modelo, con cualquier esfuerzo (con el coste por éxito de ambos cuando
+la tabla los tiene), sin cambiar nada. La exploración sigue igual: parte de lo que se pidió y baja un escalón; el
+rescate vuelve a lo pedido.
+
 **Cuándo se explora un ticket.** Al crearlo, si se cumple todo:
 
 - `sha256("<proyecto>|<id>")` cae en la parte `explorar` de 10 000 cubetas (25 % por defecto; el mismo ticket da
@@ -288,6 +295,14 @@ Es un **error** si se da alguno de estos casos:
 En cualquier otro caso es un **acierto**. Solo se juzgan las revisiones de código y de pruebas: en una auditoría
 o en una revisión de documentos no hay una verdad posterior contra la que medir, así que esas casillas son
 descriptivas.
+
+Una **auditoría del mismo laboratorio** (`--mismo-laboratorio`, `Ticket.same_lab_audit`) no es una revisión
+independiente: no entra en la tabla ni en el total de tickets, ni a favor ni en contra de su auditor o de quien
+escribió lo auditado (tampoco por `--fixes`, que `orq ticket new` no acepta con ella), no lleva revisor sombra
+y no cuenta como examen. La marca solo vale en `audit_only` y `spec_review`: en otro tipo se ignora al leer el
+ticket, así que no saca a nadie de la tabla. `orq ranking` solo dice cuántas hubo, en
+una línea aparte. No cambia nada para los tickets que ya había (ninguno lleva la marca), así que el método y su
+huella siguen siendo los mismos.
 
 ### Madurez
 

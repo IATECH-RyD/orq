@@ -113,6 +113,9 @@ def render(items: list[dict], skipped: list[str]) -> str:
     for item in items:
         mark = "pasó" if item["ok"] else f"FALLÓ (código {item['code']})"
         lines.append(f"## {item['gate']}: {mark}, {item['seconds']:g} s")
+        if item.get("reused"):
+            # core/reuso.py: it passed on this same tree a moment ago, and that pass is what it shows
+            lines.append(f"- No se repitió: {item['reused']}. Lo de abajo es lo que probó entonces.")
         if item.get("totals"):
             lines.append("- Totales en su salida: " + ", ".join(f"{k} {v}" for k, v in item["totals"].items()))
         for xml in item.get("xml") or []:

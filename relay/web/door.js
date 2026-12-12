@@ -46,6 +46,53 @@ function refused(err) {
 }
 
 /**
+ * The fingerprint again, here and now, before an order that gives a lot away (switching full power on or
+ * extending it): the same key as the door, asked to sign a challenge this phone makes up. What it proves is
+ * only that whoever holds the phone just passed its fingerprint or lock; NOBODY BUT THIS CLIENT CHECKS IT: the
+ * relay sees an order it cannot read, and the computer does not have the door's public key. A modified client
+ * could skip it (protocol §10, «Huella antes de una orden»).
+ *
+ * `info`: `{rp, registered: [{id, kind}]}` as the relay last listed this device's keys (net.js keeps it).
+ * Resolves when the fingerprint was given; throws `DoorError` (`closed` when this phone has no door key:
+ * the relay's door is off, or it never registered one).
+ */
+export async function presence(info) {
+  const rp = String((info && info.rp) || location.hostname);
+  const registered = info && Array.isArray(info.registered) ? info.registered : [];
+  const challenge = bytesToB64url(crypto.getRandomValues(new Uint8Array(32)));
+  const none = () => new DoorError('closed', 'Este teléfono no tiene llave de huella para este relé (su puerta está apagada o no '
+    + 'guardó ninguna), así que no puede confirmar que eres tú. Hazlo desde el ordenador.');
+  if (native.present) {
+    try {
+      await native.door('assert', rp, challenge);
+    } catch (err) {
+      const said = (err && err.message) || '';
+      if (/llave/i.test(said)) throw none();
+      throw new DoorError('cancelled', said || 'No se confirmó la huella: no se mandó nada.');
+    }
+    return true;
+  }
+  const mine = registered.filter((r) => r && r.kind === 'webauthn' && typeof r.id === 'string');
+  if (!mine.length) throw none();
+  if (!(await supported())) throw new DoorError('unsupported', 'Este navegador no puede pedir la huella. Usa la app de Android o el ordenador.');
+  let cred;
+  try {
+    cred = await navigator.credentials.get({ publicKey: {
+      challenge: b64urlToBytes(challenge), rpId: rp, timeout: 60000, userVerification: 'required',
+      allowCredentials: mine.map((r) => ({ type: 'public-key', id: b64urlToBytes(r.id), transports: ['internal'] })),
+    } });
+  } catch (err) {
+    const name = err && err.name;
+    if (name === 'NotAllowedError' || name === 'AbortError') throw new DoorError('cancelled', 'No se confirmó la huella: no se mandó nada.');
+    throw refused(err);
+  }
+  // the authenticator says whether it verified the person (flag UV, bit 2 of the byte after the rp's hash)
+  const data = cred && cred.response && cred.response.authenticatorData ? new Uint8Array(cred.response.authenticatorData) : null;
+  if (!data || data.length < 33 || !(data[32] & 0x04)) throw new DoorError('failed', 'El teléfono no confirmó la huella ni el bloqueo: no se mandó nada.');
+  return true;
+}
+
+/**
  * Answer the relay's `door` frame. Returns the frame to send back. Throws `DoorError`.
  * `door`: `{challenge, rp, registered: [{id, kind}], may_register}`; `dev`: this device's id.
  */

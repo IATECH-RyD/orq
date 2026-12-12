@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Protocol
 
 from ..config import MaestroSpec
-from ..core import deliveries, events as E, models as M, notices, worktrees
+from ..core import artefactos, deliveries, events as E, models as M, notices, worktrees
 from ..core.events import Ev
 from ..core.hub import Hub, LaunchRefused
 from ..core.labs import lab_name, lab_of
@@ -52,6 +52,30 @@ FILE_TYPES = {
     ".mp3": ("audio", "audio/mpeg"), ".wav": ("audio", "audio/wav"), ".ogg": ("audio", "audio/ogg"),
     ".pdf": ("pdf", "application/pdf"),
 }
+#: ``artifact.list``: rows per page, and the most the index holds (the most recent ones; ``total`` says how many
+#: there are). 2000 files are four pages of a few dozen kB each, asked one after the other by the phone.
+INDEX_PAGE = 500
+INDEX_MAX = 5000
+#: how long the index built for one page serves the next ones
+INDEX_KEEP_S = 8.0
+#: ``pleno.on``: whole hours, from 1 to the code's own maximum (core/pleno.py MAX_HOURS)
+PLENO_MIN_HOURS = 1
+#: the goal of full power, as the phone may write it (core/pleno.py keeps up to 1000 characters)
+PLENO_GOAL_CHARS = 1000
+#: ``batch.run``: the plan the phone saw, at most this many tickets
+BATCH_MAX = 60
+#: ``batch.run``: the most tickets of a plan the phone may send back (the plan itself is never cut: B4 of T-049)
+BATCH_SHOWN_MAX = 1000
+#: ``pleno.summary``: how much of the summary travels; what stays in force after it is always kept whole
+PLENO_SUMMARY_CHARS = 20000
+#: a batch's end is shown on the phone for this long after it ended
+BATCH_END_S = 24 * 3600
+
+
+def _id_number(artefact_id: str) -> int:
+    """``A-1000`` → 1000: ids compare by their number (``A-999`` < ``A-1000``)."""
+    digits = artefact_id[2:]
+    return int(digits) if digits.isdigit() else -1
 #: sent as plain text whatever they are: a page or a drawing an agent left is never served as such
 TEXT_SUFFIXES = deliveries.TEXT_SUFFIXES + (".diff", ".patch", ".html", ".htm", ".svg", ".xml", ".py", ".cs", ".js", ".ts",
                                             ".css", ".sh", ".ps1", ".ini", ".cfg", ".shader", ".tsv")
@@ -171,6 +195,8 @@ def ticket_summary(ticket: M.Ticket, state_dir: Path, files: int | None = None, 
         "active": ticket.state in M.ACTIVE_STATES, "closed": ticket.state in M.TERMINAL_STATES, "round": ticket.round,
         "author": who(author.model, author.engine, author.effort) if author else who(ticket.reviewed_model),
         "reviewers": [who(r.model, r.engine, r.effort) for r in ticket.reviews],
+        # an audit by the author's own laboratory (--mismo-laboratorio): never independent, never an approval
+        "same_lab_audit": ticket.same_lab_audit,
         "cost": round(sum(r.cost_usd for r in ticket.runs), 4),
         "files": len(deliveries.files_of(state_dir, ticket.id)) if files is None else files,
         "merged": ticket.merged_commit[:7] if ticket.merged_commit else None,
@@ -208,6 +234,11 @@ def file_view(path: Path, state_dir: Path) -> dict:
         size = 0
     return {"name": file_name(path, state_dir), "type": file_kind(path)[0], "bytes": size,
             "attachment": path.parent != deliveries.folder(state_dir)}
+
+
+def artifact_ref(artefact: artefactos.Artefact) -> dict:
+    """An artefact of the Maestro's as a decision or a notice names it: enough to open its main file."""
+    return {"id": artefact.id, "title": slim(artefact.title, 200), "version": artefact.version, "name": artefact.main}
 
 
 def _text(value, limit: int) -> str:
@@ -309,6 +340,66 @@ def evaluation_view(ticket: M.Ticket) -> dict | None:
     return out if (out["explored"] or out["shadow"] or out["difficulty"] or out["prior"] or out["exam"]) else None
 
 
+def pleno_view(state_dir: Path, now: float | None = None, may_on: bool = False) -> dict:
+    """Full power as the phone shows it (core/pleno.py ``view``), without what changes every second: the phone counts
+    down from ``until``. ``may_on``: whether this project lets a phone switch it on (``[pleno] phone_on``, off by
+    default); ``trail``: whether it was ever switched on here (there is a summary to read)."""
+    from ..core import pleno
+
+    seen = pleno.view(state_dir, now)
+    out = {"active": bool(seen.get("active")), "may_on": bool(may_on), "max_hours": pleno.MAX_HOURS,
+           "trail": pleno.trail_file(state_dir).exists()}
+    if out["active"]:
+        out.update({"id": str(seen.get("id") or ""), "by": str(seen.get("by") or ""), "start": seen.get("start"),
+                    "until": seen.get("until"), "objective": slim(str(seen.get("objective") or ""), PLENO_GOAL_CHARS)})
+    return out
+
+
+def todo_view(lista) -> dict:
+    """The list «Te toca» (core/pendientes.py) as the phone shows it: every step, done or not, and its revision."""
+    return {"rev": lista.rev, "updated": round(lista.updated, 1), "note": slim(lista.note, 300),
+            "steps": [{"n": s.n, "text": s.text, "done": s.done, "done_by": s.done_by,
+                       "done_at": round(s.done_at, 1) if s.done_at else None} for s in lista.steps]}
+
+
+def plan_view(plan, publishes: bool = False) -> dict:
+    """The plan of «Integrar todos» (core/lote.py ``Plan``) as the phone shows it before asking for it. ``commit`` is
+    what ``batch.run`` gives back to say which plan the person saw: ``places`` is never cut, or it could never be
+    confirmed. ``publishes``: the branch is pushed after each one (``[integrate] push``), as the terminal says it.
+    ``left_total``: how many are left out, of which ``left`` lists at most BATCH_MAX."""
+    return {"target": plan.target, "problem": slim(plan.problem, 600), "rehearsed": plan.rehearsed,
+            "publishes": bool(publishes), "ahead": list(plan.ahead)[:BATCH_MAX],
+            "places": [{"id": p.id, "title": slim(p.title, 200), "reason": slim(p.reason, 400), "commit": p.commit}
+                       for p in plan.places],
+            "left": [{"id": item.id, "title": slim(item.title, 200), "reason": slim(item.reason, 600),
+                      "files": [slim(f, 200) for f in item.files[:10]], "clashes_with": list(item.clashes_with)[:10]}
+                     for item in plan.left[:BATCH_MAX]],
+            "left_total": len(plan.left)}
+
+
+def fit_summary(text: str, limit: int = PLENO_SUMMARY_CHARS) -> str:
+    """The summary of full power within ``limit``: its head and what stays in force after it are kept whole, and what is
+    cut is the middle (the list of actions), said where it was cut (M4 of T-049)."""
+    if len(text) <= limit:
+        return text
+    mark = "\nSigue vigente después de apagarse"
+    at = text.find(mark)
+    tail = text[at:] if at >= 0 else ""
+    if len(tail) > limit // 2:
+        tail = tail[:limit // 2].rstrip() + "\n  … (sigue en orq piloto pleno resumen)\n"
+    body = text[:at] if at >= 0 else text
+    room = max(0, limit - len(tail) - 80)
+    cut = len(body) - room
+    return body[:room].rstrip() + f"\n  … ({cut} caracteres de acciones más: orq piloto pleno resumen)\n" + tail
+
+
+def batch_candidates(tickets: list[M.Ticket]) -> int:
+    """How many tickets «Integrar todos» would look at, without git (core/lote.py ``candidates`` reads the branches):
+    the phone offers the button from two on, and the plan says the rest."""
+    return sum(1 for t in tickets if t.kind == "implement" and t.state == M.AWAITING_HUMAN and not t.merge_requested
+               and t.delivered_commit)
+
+
 def quota_view(board) -> list[dict]:
     out = []
     for key, pool in board.pools.items():
@@ -351,6 +442,11 @@ class Bridge:
         self._conversation = ""
         self._ticket_states: dict[str, str] = {}
         self._decisions: set[str] = set()
+        self._artifacts: set[str] = set()
+        self._index_kept: tuple[tuple, float, list[dict]] | None = None      # (_index_rows)
+        self._todo_kept: tuple[object, dict] | None = None                    # (_todo)
+        self._pleno_kept: tuple[object, dict] | None = None                   # (_pleno)
+        self._batch_kept: tuple[int, dict | None] | None = None               # (_batch)
         self._spend: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._jobs: set[asyncio.Task] = set()
         self._baseline()
@@ -441,9 +537,39 @@ class Bridge:
         waits = self._waits()
         queue = [t.id for t, _ in sorted((p for p in tickets if p[0].state == M.AWAITING_HUMAN and p[0].merge_requested),
                                          key=lambda p: p[0].merge_requested_at or p[0].updated)]
-        return [ticket_summary(ticket, self.hub.state_dir, files, waits.get(ticket.id, ""),
-                               queue.index(ticket.id) + 1 if ticket.id in queue else 0,
-                               quota_alt=self._quota_alt(ticket)) for ticket, files in shown]
+        out = [ticket_summary(ticket, self.hub.state_dir, files, waits.get(ticket.id, ""),
+                              queue.index(ticket.id) + 1 if ticket.id in queue else 0,
+                              quota_alt=self._quota_alt(ticket)) for ticket, files in shown]
+        self._batch_places(out, [t for t, _ in shown], [t for t, _ in tickets])
+        return out
+
+    def _busy(self) -> set[str]:
+        """The tickets some orq works on now: this session's scheduler and any other orq of the project."""
+        from ..core.scheduler import claimed_elsewhere
+
+        active = getattr(getattr(self.host, "scheduler", None), "active", None)
+        return set(active or ()) | claimed_elsewhere(self.hub.state_dir)
+
+    def _batch_places(self, summaries: list[dict], shown: list[M.Ticket], everything: list[M.Ticket]) -> None:
+        """A ticket of a batch of «Integrar todos» says so (``batch``): its place, and whether it integrates now or
+        waits its turn (core/lote.py ``turn_wait``). Only those of a batch carry the key."""
+        from ..core import lote
+
+        if not any(t.merge_batch for t in shown):
+            return
+        busy = self._busy()
+        totals: dict[str, int] = {}
+        for t in everything:
+            if t.merge_batch:
+                totals[t.merge_batch] = max(totals.get(t.merge_batch, 0), t.merge_batch_pos)
+        for summary, ticket in zip(summaries, shown):
+            if not ticket.merge_batch:
+                continue
+            running = ticket.state == M.MERGING or (ticket.id in busy and ticket.merge_requested)
+            wait = "" if running or not ticket.merge_requested else lote.turn_wait(ticket, everything, busy)
+            summary["batch"] = {"id": ticket.merge_batch, "pos": ticket.merge_batch_pos,
+                                "total": totals.get(ticket.merge_batch, ticket.merge_batch_pos),
+                                "running": running, "wait": slim(wait, 240)}
 
     def _quota_alt(self, ticket: M.Ticket) -> dict | None:
         """With autopilot off, a PAUSED_QUOTA ticket waiting days with margin in another lab goes to Te esperan."""
@@ -466,11 +592,19 @@ class Bridge:
 
     def _pending_decisions(self) -> list[dict]:
         # kind tells a permission (an agent is stopped until it is answered) from a question of the Maestro's;
-        # created, how long it has been waiting
+        # created, how long it has been waiting; artifacts, what to read before answering (orq decision ask --artefacto)
         return [{"id": d.id, "kind": d.kind, "question": slim(d.question, 1000), "options": [slim(o, 300) for o in d.options],
                  "recommended": d.recommended, "interim": d.interim, "tickets": list(d.tickets),
+                 "artifacts": [artifact_ref(a) for a in (artefactos.get(self.hub.state_dir, i) for i in d.artifacts[:8]) if a],
                  "created": round(d.created, 1)}
                 for d in self.hub.decisions.pending()]
+
+    def _artifacts_mark(self) -> dict:
+        """What says the index changed, so that a phone looking at it asks again: how many files the tickets
+        delivered plus how many publications there are, and the latest of these."""
+        files = sum(seen[2] for seen in self._tickets_seen.values())      # as `_tickets` just counted them
+        ids = self._published_ids()
+        return {"count": files + len(ids), "last": max(ids, key=_id_number, default="")}
 
     def _spent(self, now: float) -> dict:
         if now - self._spend[0] > 30:
@@ -498,7 +632,55 @@ class Bridge:
         now = now or time.time()
         return {"maestro": self._maestro(now), "tickets": self._tickets(), "fleet": self._fleet(now),
                 "decisions": self._pending_decisions(), "quota": quota_view(self.hub.quota), "spend": self._spent(now),
-                "notice": slim(self._notice, 300), "auto": self._auto(now)}
+                "notice": slim(self._notice, 300), "auto": self._auto(now), "artifacts": self._artifacts_mark(),
+                "pleno": self._pleno(now), "todo": self._todo(), "batch": self._batch(now)}
+
+    def _pleno(self, now: float) -> dict:
+        """Full power, read again only when its files changed or its deadline passed (M6 of T-049: with it on, its
+        whole trail would be read on every tick)."""
+        from ..core import pleno
+
+        def stat(path: Path) -> tuple[int, int]:
+            try:
+                found = path.stat()
+            except OSError:
+                return (0, 0)
+            return (found.st_mtime_ns, found.st_size)
+
+        may_on = bool(self.hub.profile.pleno.phone_on)
+        stamp = (stat(self.hub.state_dir / "session.json"), stat(pleno.trail_file(self.hub.state_dir)), may_on)
+        kept = self._pleno_kept
+        if kept is None or kept[0] != stamp or (kept[1]["active"] and now >= float(kept[1].get("until") or 0)):
+            self._pleno_kept = kept = (stamp, pleno_view(self.hub.state_dir, now, may_on))
+        return kept[1]
+
+    def _todo(self) -> dict:
+        """«Te toca», read again only when its file changed (core/pendientes.py ``stamp``)."""
+        from ..core import pendientes
+
+        stamp = pendientes.stamp(self.hub.state_dir)
+        if self._todo_kept is None or self._todo_kept[0] != stamp:
+            self._todo_kept = (stamp, todo_view(pendientes.load(self.hub.state_dir)))
+        return self._todo_kept[1]
+
+    def _batch(self, now: float) -> dict:
+        """What the phone needs for «Integrar todos» besides the tickets: how many could go in (``candidates``) and how
+        the last batch ended, for a day (``last``: core/lote.py ``last_end``, re-read only when the folder changed)."""
+        from ..core import lote
+
+        folder = self.hub.state_dir / "lotes"
+        try:
+            stamp = folder.stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        if self._batch_kept is None or self._batch_kept[0] != stamp:
+            self._batch_kept = (stamp, lote.last_end(self.hub.state_dir) if stamp else None)
+        ended = self._batch_kept[1]
+        last = None
+        if ended is not None and now - ended["at"] < BATCH_END_S:
+            last = {**ended, "text": slim(ended["text"], 2000), "at": round(ended["at"], 1)}
+        tickets = [ticket for _, ticket, _ in self._tickets_seen.values()]       # as `_tickets` just read them
+        return {"candidates": batch_candidates(tickets), "last": last}
 
     def _auto(self, now: float) -> dict:
         """What orq does by itself about quota: whether it resumes, and what is held now and until when."""
@@ -512,8 +694,10 @@ class Bridge:
             until = self.hub.quota.blocked_until(engine, model, self.hub.profile.stop_for(engine), now)
             held.append({"name": POOL_LABEL.get(pool, pool), "until": until, "tickets": sorted(item["tickets"]),
                          "maestro": bool(item["maestro"])})
-        from ..core.autopilot import autopilot
-        return {"resume": auto_resume(self.hub), "held": held, "pilot": autopilot(self.hub), "limits": self._limits()}
+        from ..core.autopilot import person_autopilot
+        # full power counts as the autopilot on (core/autopilot.py): read from the kept view, not the trail every tick
+        pilot = person_autopilot(self.hub.profile) or bool(self._pleno(now)["active"])
+        return {"resume": auto_resume(self.hub), "held": held, "pilot": pilot, "limits": self._limits()}
 
     def _limits(self) -> dict:
         """How much this session works at a time and how far it spends each quota, as orq obeys it now; only the
@@ -547,6 +731,12 @@ class Bridge:
         """What is already waiting when the session opens is not news."""
         self._ticket_states = {t.id: t.state for t in self.hub.mailbox.list()}
         self._decisions = {d.id for d in self.hub.decisions.pending()}
+        self._artifacts = self._published_ids()
+
+    def _published_ids(self) -> set[str]:
+        """The ids of the Maestro's artefacts, read from the names of their records only (it runs every tick)."""
+        base = artefactos.folder(self.hub.state_dir)
+        return {p.stem for p in base.glob("A-*.json")} if base.is_dir() else set()
 
     def _tell(self, notice: notices.Notice, stamp: str = "") -> None:
         """One notice to every phone. ``group`` is what it replaces there (a ticket has one notice, which
@@ -557,6 +747,9 @@ class Bridge:
         if notice.decision:
             # the app puts buttons on it; the answer comes back as an ordinary signed `decision.answer`
             message.update(decision=notice.decision, answers=list(notice.answers), free=notice.free)
+        if notice.artifact:
+            # touching it opens the artefact, picked by its id and the name the index gives its main file
+            message.update(artifact=notice.artifact, name=notice.artifact_name)
         self._send("*", message)
 
     def _news(self) -> None:
@@ -574,6 +767,17 @@ class Bridge:
         for decision_id in pending.keys() - self._decisions:
             self._tell(notices.for_decision(pending[decision_id], int(self.hub.permissions.wait_s // 60)), stamp=decision_id)
         self._decisions = set(pending)
+        published = self._published_ids()
+        for artefact_id in sorted(published - self._artifacts):
+            artefact = artefactos.get(self.hub.state_dir, artefact_id)
+            if artefact is None:
+                continue
+            self._tell(notices.for_artifact(artefact), stamp=artefact.id)
+            if artefact.conversation:
+                # live in the conversation, as `orq artefacto add` already wrote it in its transcript
+                self.hub.emit(Ev(E.STATUS, f"Artefacto publicado: «{artefact.label}» ({artefact.id})",
+                                 {"orq": True, "artifact": artifact_ref(artefact)}, agent_id="orq"))
+        self._artifacts = published
 
     def tick(self, now: float | None = None) -> None:
         """Called about once a second by whoever runs the session."""
@@ -615,7 +819,8 @@ class Bridge:
         if to != "*":
             return          # one phone caught up; what the others have not been told yet is still owed to them
         self._sent = {key: json.dumps(shot[key], ensure_ascii=False, sort_keys=True)
-                      for key in ("maestro", "tickets", "fleet", "decisions", "quota", "spend", "notice", "auto")}
+                      for key in ("maestro", "tickets", "fleet", "decisions", "quota", "spend", "notice", "auto", "artifacts",
+                                  "pleno", "todo", "batch")}
         self._conversation = shot["conversation"]["id"] if shot["conversation"] else ""
         self._snapshot_at, self._dirty = now, False
 
@@ -992,20 +1197,27 @@ class Bridge:
     # files
 
     async def _op_file_get(self, order: dict, device: Device) -> dict | None:
-        ticket = self._ticket({"id": order.get("ticket")})
         name = self._text(order, "name", 400)
-        # only what the ticket delivered, picked by name from that list: nothing the phone says becomes a path
-        found = next((p for p in deliveries.files_of(self.hub.state_dir, ticket.id)
-                      if file_name(p, self.hub.state_dir) == name), None)
+        if order.get("artifact") is not None:
+            # an artefact of the Maestro's: by its id, and the file by name from its own list
+            artefact = artefactos.get(self.hub.state_dir, self._text(order, "artifact", 40))
+            if artefact is None:
+                raise Stop("Ese artefacto ya no está: puede que la persona lo quitara.")
+            origin, listed, where = artefact.id, artefactos.files_of(self.hub.state_dir, artefact), "del artefacto"
+        else:
+            ticket = self._ticket({"id": order.get("ticket")})
+            origin, listed, where = ticket.id, deliveries.files_of(self.hub.state_dir, ticket.id), "entre las entregas del ticket"
+        # only what was delivered, picked by name from that list: nothing the phone says becomes a path
+        found = next((p for p in listed if file_name(p, self.hub.state_dir) == name), None)
         base = deliveries.folder(self.hub.state_dir).resolve()
         if found is None or worktrees.is_link(found) or base not in found.resolve().parents:
-            raise Stop("Ese archivo no está entre las entregas del ticket.")
+            raise Stop(f"Ese archivo no está {where}.")
         try:
             stat = found.stat()
         except OSError as exc:
             raise Stop(f"No se pudo leer el archivo: {exc}") from exc
         kind, content_type = file_kind(found)
-        key = hashlib.sha256(f"{ticket.id}\n{name}\n{stat.st_size}\n{stat.st_mtime_ns}".encode("utf-8")).hexdigest()
+        key = hashlib.sha256(f"{origin}\n{name}\n{stat.st_size}\n{stat.st_mtime_ns}".encode("utf-8")).hexdigest()
         if self._put_file is None:
             raise Stop("Esta sesión no puede enviar archivos.")
         try:
@@ -1013,6 +1225,39 @@ class Bridge:
         except Exception as exc:
             raise Stop(f"No se pudo enviar el archivo: {exc}") from exc
         return {"file": {"key": key, "name": name, "type": kind, "mime": content_type, "bytes": stat.st_size}}
+
+    async def _index_rows(self) -> list[dict]:
+        """The whole index, built once for the pages that follow: kept ``INDEX_KEEP_S`` seconds while nothing
+        changed (the mark, and the deliveries folder), so that ten pages are one walk over the disk."""
+        mark = self._artifacts_mark()
+        try:
+            stamp = deliveries.folder(self.hub.state_dir).stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        key = (mark["count"], mark["last"], stamp)
+        kept = self._index_kept
+        if kept is not None and kept[0] == key and time.monotonic() - kept[1] < INDEX_KEEP_S:
+            return kept[2]
+        tickets = self.hub.mailbox.list()
+        rows = await asyncio.to_thread(artefactos.index, self.hub.state_dir, tickets)
+        self._index_kept = (key, time.monotonic(), rows)
+        return rows
+
+    async def _op_artifact_list(self, order: dict, device: Device) -> dict | None:
+        """The index of everything left for the person (core/artefactos.py ``index``), a page at a time."""
+        offset, limit = order.get("offset", 0), order.get("limit", INDEX_PAGE)
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise Stop("A la orden le falta un dato.")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise Stop("A la orden le falta un dato.")
+        limit = min(limit, INDEX_PAGE)
+        rows = await self._index_rows()
+        total = len(rows)
+        rows = rows[:INDEX_MAX]
+        page = [{**row, "title": slim(row["title"], 200)} for row in rows[offset:offset + limit]]
+        more = offset + limit < len(rows)
+        return {"artifacts": page, "total": total, "capped": total > INDEX_MAX,
+                "next": offset + limit if more else None, "mark": self._artifacts_mark()}
 
     # the rest
 
@@ -1083,6 +1328,182 @@ class Bridge:
                 "Piloto automático apagado: los agentes te preguntarán los permisos." + also)
         self.hub.note(f"Piloto automático {'encendido' if on else 'apagado'} desde {device.name or 'un teléfono'}.")
         return {"text": text}
+
+    # full power (core/pleno.py): the person sees it, reads what was done with it, switches it off and, when the
+    # project allows it (``[pleno] phone_on``, off by default and the person's alone), switches it on or extends it.
+    # Who gives the order is the person: the phone is hers. Its name goes on the trail, and she is told.
+
+    def _pleno_settled(self) -> None:
+        """A full power past its deadline is closed first, and told, as `orq piloto pleno` does."""
+        from ..core import pleno
+
+        ended = pleno.settle(self.hub.state_dir)
+        if ended is not None:
+            pleno.announce_end(self.hub.profile, ended, wait=False)
+
+    def _pleno_now(self) -> dict:
+        self._pleno_kept = None
+        return self._pleno(time.time())
+
+    async def _op_pleno_on(self, order: dict, device: Device) -> dict | None:
+        """Switch full power on (``hours`` and ``objective``) or, when it is on, extend it ``hours`` from now
+        (``objective`` optional: without it the goal stays). Extending never brings its end closer."""
+        from ..core import notices as N, pendientes, pleno
+
+        if not self.hub.profile.pleno.phone_on:
+            raise Stop("Este proyecto no deja encender el poder pleno desde el teléfono. Para permitirlo, en el ordenador: "
+                       "orq perfil cambiar pleno.phone_on true --por \"<motivo>\" (solo tú puedes). O enciéndelo allí con "
+                       "orq piloto pleno.")
+        hours = order.get("hours")
+        if isinstance(hours, bool) or not isinstance(hours, int) or not PLENO_MIN_HOURS <= hours <= pleno.MAX_HOURS:
+            raise Stop(f"Las horas del poder pleno son un número entero de {PLENO_MIN_HOURS} a {pleno.MAX_HOURS}.")
+        raw = order.get("objective")
+        if raw is not None and not isinstance(raw, str):
+            raise Stop("El objetivo llega en un formato que no entiendo.")
+        if isinstance(raw, str) and len(raw) > PLENO_GOAL_CHARS:
+            raise Stop(f"El objetivo es demasiado largo: como mucho {PLENO_GOAL_CHARS} caracteres.")
+        goal = pendientes.clean(raw or "")     # the same filter as a step of «Te toca»: nothing a terminal would act on
+        self._pleno_settled()
+        named = {"id": device.id, "name": device.name or ""}
+        try:
+            # whether it needs a goal, and whether it would end sooner, is decided where it is switched on (B1, M1)
+            seen = pleno.set_pleno(self.hub, True, by="humano", hours=hours, objective=goal or None, device=named,
+                                   goal_required=True, no_shorter=True)
+        except pleno.PlenoError as exc:
+            raise Stop(str(exc)) from exc
+        except pleno.TrailError as exc:
+            raise Stop(f"{exc}: el poder pleno no se enciende sin su rastro.") from exc
+        on = seen.get("done") == "alargado"
+        until = pleno.when(seen.get("until"))
+        who = device.name or "un teléfono"
+        self.hub.note(f"Poder pleno {'alargado' if on else 'encendido'} desde {who} hasta el {until}"
+                      + (f". Objetivo: {slim(seen.get('objective') or '', 300)}" if seen.get("objective") else "") + ".")
+        self._tell(N.for_pleno("alargado" if on else "encendido", who, until, str(seen.get("objective") or "")),
+                   stamp=str(int(time.time())))
+        self._state_at = 0.0
+        return {"text": (f"Poder pleno alargado hasta el {until} (alargar cuenta desde ahora)." if on
+                         else f"Poder pleno encendido hasta el {until}.")
+                + " El Maestro puede con orq lo que puedes tú, menos encenderlo o alargarlo. Todo queda en su resumen.",
+                "pleno": self._pleno_now()}
+
+    async def _op_pleno_off(self, order: dict, device: Device) -> dict | None:
+        from ..core import pleno
+
+        self._pleno_settled()
+        if pleno.active_in(self.hub.state_dir) is None:
+            return {"text": "El poder pleno ya estaba apagado.", "pleno": self._pleno_now()}
+        seen = pleno.set_pleno(self.hub, False, by="humano")
+        self.hub.note(f"Poder pleno apagado desde {device.name or 'un teléfono'}.")
+        self._state_at = 0.0
+        text = "Poder pleno apagado: el Maestro vuelve a dejarte lo que es tuyo. Su resumen dice qué hizo con él."
+        if seen.get("sin_rastro"):
+            # as the terminal says it (cli.py, `orq piloto pleno off`): switching off never waits for the trail
+            text += f" Aviso: {seen['sin_rastro']}. Se apaga igualmente."
+        return {"text": text, "pleno": self._pleno_now()}
+
+    async def _op_pleno_summary(self, order: dict, device: Device) -> dict | None:
+        """What the Maestro did with the last full power (``orq piloto pleno resumen``), also after it ended; when long,
+        what is cut is the middle, never what stays in force after it."""
+        from ..core import pleno
+
+        return {"text": fit_summary(pleno.summary(self.hub.state_dir))}
+
+    # «Integrar todos» (core/lote.py), as the terminal does it: the plan first, then the batch only if the plan is
+    # still the one the person saw. A batch that already stopped is settled first, on the loop's own thread (it
+    # writes tickets and notes, and reads what the scheduler runs): only git runs in a worker thread.
+
+    def _settle_batches(self, device: Device) -> None:
+        from ..core import lote
+
+        closed = lote.settle(self.hub, self._busy())
+        if closed:
+            self.hub.note(f"Antes de calcular el plan pedido desde {device.name or 'un teléfono'}, se cerró lo que quedaba "
+                          f"de un lote ya parado ({len(closed)}).")
+
+    def _plan_now(self, tickets: list[M.Ticket]):
+        from ..core import lote
+
+        return lote.plan(self.hub.profile, tickets, caller="humano")
+
+    def _plan_view(self, plan) -> dict:
+        return plan_view(plan, publishes=bool(self.hub.profile.integrate.push))
+
+    async def _op_batch_plan(self, order: dict, device: Device) -> dict | None:
+        self._settle_batches(device)
+        return {"plan": self._plan_view(await asyncio.to_thread(self._plan_now, self.hub.mailbox.list()))}
+
+    async def _op_batch_run(self, order: dict, device: Device) -> dict | None:
+        from ..core import integrate, lote
+
+        shown = order.get("shown")
+        if not isinstance(shown, list) or not shown or len(shown) > BATCH_SHOWN_MAX:
+            raise Stop("Falta el plan que viste: pídelo otra vez.")
+        places = []
+        for item in shown:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("commit"), str)
+                    or not re.fullmatch(r"[A-Za-z]{1,8}-\d{1,6}", item["id"]) or not re.fullmatch(r"[0-9a-f]{0,64}", item["commit"])):
+                raise Stop("El plan que viste llega en un formato que no entiendo: pídelo otra vez.")
+            places.append(lote.Place(item["id"].upper(), "", "", item["commit"]))
+        self._settle_batches(device)
+        tickets = self.hub.mailbox.list()
+
+        def check_and_ask():
+            # the plan of now and the request in one step of the same worker (B3 of T-049): nothing of this process
+            # runs in between; another orq process still could (the manual says what then)
+            now = self._plan_now(tickets)
+            if now.problem or not lote.same_plan(lote.Plan(target=now.target, places=places), now):
+                return now, None
+            return now, lote.request_all(self.hub.profile, self.hub.mailbox, now, by="humano", caller="humano")
+
+        try:
+            now, asked_for = await asyncio.to_thread(check_and_ask)
+        except integrate.Stop as exc:
+            raise Stop(str(exc)) from exc
+        if now.problem:
+            raise Stop(f"No hay plan: {now.problem}")
+        if asked_for is None:
+            return {"ok": False, "changed": True, "plan": self._plan_view(now),
+                    "error": "El plan cambió mientras lo mirabas: no se pidió nada. Mira el nuevo."}
+        batch, asked, stopped = asked_for
+        who = device.name or "un teléfono"
+        if asked:
+            self.hub.note(f"{batch}: integración pedida desde {who} de {', '.join(asked)}, en ese orden y de una en una; "
+                          f"si una no se integra, las que quedan no se intentan.")
+        self._state_at = 0.0
+        text = (f"Integración pedida de {', '.join(asked)}, en ese orden y de una en una. Si una no se integra, las que "
+                f"quedan no se intentan y te llega un aviso." if asked else "No se pidió nada.")
+        if stopped:
+            text += f" No se pidió el resto: {stopped}"
+        return {"text": text, "batch": batch if asked else "", "asked": asked, "stopped": slim(stopped, 600)}
+
+    # «Te toca» (core/pendientes.py): the person marks a step done or takes it back; putting and clearing the list is
+    # the Maestro's, and no order of the phone does it
+
+    async def _op_todo_mark(self, order: dict, device: Device) -> dict | None:
+        from ..core import pendientes
+
+        n, done, rev = order.get("n"), order.get("done"), order.get("rev")
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= pendientes.MAX_STEPS:
+            raise Stop(f"Di qué paso: un número de 1 a {pendientes.MAX_STEPS}.")
+        if not isinstance(done, bool):
+            raise Stop("Falta decir si el paso está hecho o se deshace.")
+        if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{1,40}", rev):
+            raise Stop("Falta la versión de la lista que viste: vuelve a abrirla.")
+        try:
+            changed = pendientes.mark(self.hub.state_dir, [n], by="humano", done=done, rev=rev)
+        except pendientes.PendientesError as exc:
+            self._todo_kept = None
+            msg = re.sub(r"\s*\(?`orq [^`]*`\)?", "", str(exc)).strip()       # a command is for the terminal
+            return {"ok": False, "changed": "cambió" in msg, "error": msg[:1].upper() + msg[1:],
+                    "todo": todo_view(pendientes.load(self.hub.state_dir))}
+        self._todo_kept = None
+        self._state_at = 0.0
+        step = changed[0] if changed else None
+        if step is not None:
+            self.hub.note(f"Te toca: paso {step.n} {'hecho' if done else 'por hacer otra vez'}, desde {device.name or 'un teléfono'}.")
+        lista = pendientes.load(self.hub.state_dir)
+        return {"text": (f"Paso {n} hecho." if done else f"Paso {n} otra vez por hacer.") if step else "Ya estaba así.",
+                "todo": todo_view(lista)}
 
     async def _op_snapshot(self, order: dict, device: Device) -> dict | None:
         self.send_snapshot(device.id)
@@ -1157,4 +1578,4 @@ class Bridge:
 
 #: orders that only read: they are not written to the project's log
 READS = frozenset({"maestro.choices", "conversation.list", "ticket.get", "agent.get", "file.get", "snapshot", "quota.refresh",
-                   "project.list"})
+                   "project.list", "artifact.list", "pleno.summary"})

@@ -49,6 +49,20 @@ class CodexAdapter:
                 return [node, os.fspath(script)]
         return [found or "codex"]
 
+    def login_argv(self, env: dict[str, str]) -> list[str] | None:
+        """The command that says whether Codex has a session, without touching the network. None when its answer
+        would not mean much: an API key left in the environment (ORQ_USE_API_KEY=1) works without a session."""
+        if env.get("CODEX_API_KEY") or env.get("OPENAI_API_KEY"):
+            return None
+        return [*self.command(), "login", "status"]
+
+    @staticmethod
+    def signed_in(code: int, said: str) -> bool | None:
+        """What ``codex login status`` answered: True, False, or None when it said something else."""
+        if code == 0:
+            return True
+        return False if "not logged in" in said.lower() else None
+
     def environment(self, base: dict[str, str]) -> dict[str, str]:
         env = dict(base)
         if env.get("ORQ_USE_API_KEY") != "1":

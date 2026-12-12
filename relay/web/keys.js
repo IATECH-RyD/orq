@@ -155,8 +155,37 @@ export async function confirmPending() {
 
 export const dropPending = () => idbDel('pending').catch(() => {});
 
-export async function forget() {
-  for (const key of ['device', 'pending', 'house', 'pass']) await idbDel(key).catch(() => {});
+export const idbKeys = () => tx('readonly', (store) => store.getAllKeys());
+
+/** Where what a session left on this phone is kept: IndexedDB here, and the page's localStorage. */
+const KEPT = { keys: idbKeys, del: idbDel, get storage() { return globalThis.localStorage; } };
+/** What a session left on this phone: its index of artefacts (views/artefactos.js) and what was opened of it. */
+const keptOf = (sid) => ({ index: (k) => typeof k === 'string' && k.startsWith('artefactos:') && (!sid || k === 'artefactos:' + sid),
+  seen: (k) => typeof k === 'string' && k.startsWith('orq.vistos.') && (!sid || k === 'orq.vistos.' + sid) });
+
+/** Take out what session `sid` left on this phone (every session's when `sid` is ''). `io` only in tests. */
+async function dropKept(sid, io) {
+  const which = keptOf(sid);
+  try {
+    for (const key of await io.keys()) if (which.index(key)) await io.del(key).catch(() => {});
+  } catch { /* nothing kept */ }
+  try {
+    const storage = io.storage;
+    const names = [];
+    for (let k = 0; storage && k < storage.length; k++) names.push(storage.key(k));
+    for (const name of names) if (which.seen(name)) storage.removeItem(name);
+  } catch { /* private mode: nothing kept */ }
+}
+
+/** A session taken out of the list: what it left here goes with it. Never every session's: `sid` is required. */
+export async function forgetSession(sid, io = KEPT) {
+  if (sid) await dropKept(String(sid), io);
+}
+
+/** Forget this phone: its keys, and what every session left on it. `io` only in tests. */
+export async function forget(io = KEPT) {
+  for (const key of ['device', 'pending', 'house', 'pass']) await io.del(key).catch(() => {});
+  await dropKept('', io);
   if (native.present) native.forget();
 }
 

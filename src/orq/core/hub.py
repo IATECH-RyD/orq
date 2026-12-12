@@ -225,7 +225,7 @@ class Hub:
         seen = self._profile_told
         records = perfil.history(self.profile)
         for record in records[seen:]:
-            if record.get("by") == "maestro":
+            if str(record.get("by") or "").startswith("maestro"):        # also «maestro (poder pleno)»
                 self.note(f"El Maestro cambió el perfil: {perfil.describe(record).split('  ', 1)[-1].strip()}. "
                           f"Para deshacerlo: orq perfil revertir {record.get('n')}")
         self._profile_told = len(records)

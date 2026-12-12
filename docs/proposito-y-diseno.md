@@ -42,6 +42,12 @@ o desde el teléfono.
   cifrados que no puede leer.
 - **Un agente autónomo.** Integrar, aprobar, borrar y publicar son decisiones de la persona. El piloto
   automático solo delega lo rutinario, y siempre dentro de límites escritos (sección 4).
+  La única excepción es el **poder pleno** (`orq piloto pleno`): una delegación total, escrita, con plazo
+  (como mucho 24 horas), que solo enciende la persona. Mientras dura, el Maestro **es** un agente autónomo:
+  puede todo lo que puede la persona con orq (integrar, publicar, aprobar, cerrar, borrar carpetas, contestar
+  preguntas y permisos, cambiar claves sensibles del perfil) menos encender el modo, alargarlo o cambiar su
+  objetivo. La persona lo decidió así por escrito: «sin ningún límite salvo encenderlo y alargarlo». Lo que le
+  queda es el rastro de todo lo hecho (`orq piloto pleno resumen`) y apagarlo cuando quiera.
 - **Algo atado a un proyecto.** Lo propio de cada proyecto (compuertas, rutas de riesgo, roles, cerrojos) vive
   en su perfil, no en el núcleo.
 
@@ -57,12 +63,12 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 | # | Garantía | Por qué | Dónde se cumple |
 |---|---|---|---|
 | G1 | **Binarios oficiales sin modificar.** orq no toca credenciales ni intermedia sesiones de ningún laboratorio, y nunca usa `--dangerously-skip-permissions`. | Términos de servicio de cada laboratorio. Seguridad. | `adapters/*.py`. La búsqueda `dangerously` en `src/` no encuentra nada. |
-| G2 | **El código que entra al proyecto lo revisa otro laboratorio.** Lo que cuenta es el laboratorio del modelo, no la CLI: agy también sirve modelos de Anthropic. | Puntos ciegos no correlacionados (problema 1). | `core/review.py` (`authorship`, `lab_rule_violation`), `core/labs.py`. |
+| G2 | **El código que entra al proyecto lo revisa otro laboratorio.** Lo que cuenta es el laboratorio del modelo, no la CLI: agy también sirve modelos de Anthropic. La auditoría del mismo laboratorio (`audit_only` o `spec_review` con `--mismo-laboratorio`, cuando no queda otro) no es una excepción a esto: queda marcada siempre como NO independiente y su veredicto nunca cuenta como aprobación ni puntúa. | Puntos ciegos no correlacionados (problema 1). | `core/review.py` (`authorship`, `lab_rule_violation`, `audit_independence`), `core/labs.py`, `core/integrate.py` (solo lee los veredictos del propio ticket), `core/evaluacion.py`. |
 | G3 | **El revisor trabaja a ciegas.** Ve el diff leído de objetos de git, los criterios y el resultado de las compuertas. Nunca ve el informe ni la justificación del autor. | Si lee el razonamiento del autor, se deja convencer por él. | `core/context.py` (`review_brief`), `core/scheduler.py` (copia del commit para el revisor). |
 | G4 | **Las citas de los hallazgos se comprueban sin ningún modelo.** Un hallazgo cuyo `archivo:línea` o cita literal no existe en el commit se descarta y se cuenta. | Un revisor también inventa. Sus hallazgos son material a verificar, no un veredicto. | `core/review.py` (`verify_findings`). |
-| G5 | **Compuerta antes que revisor.** Si fallan las pruebas, el alcance o la compilación, el trabajo vuelve al autor sin gastar tokens de revisión. | No pagar por revisar lo que una máquina ya rechaza. | `core/scheduler.py` (`_gates` antes de `_one_review`). |
+| G5 | **Compuerta antes que revisor.** Si fallan las pruebas, el alcance o la compilación, el trabajo vuelve al autor sin gastar tokens de revisión (si solo se repitieron las compuertas con `orq ticket compuertas`, se para para la persona). | No pagar por revisar lo que una máquina ya rechaza. | `core/scheduler.py` (`_gates` antes de `_one_review`). |
 | G6 | **Aislamiento.** Cada ticket trabaja en su propia carpeta y rama. El estado de orq vive fuera del repositorio. Los cerrojos con nombre ordenan lo que no se puede compartir (Unity, el teléfono, `main`). | Problema 4. Además, no ensuciar `git status` de ningún proyecto. | `core/worktrees.py`, `paths.py`, `core/locks.py`, `core/write_guard.py`. |
-| G7 | **Lo irreversible lo decide la persona.** Aprobar, integrar, cerrar, cancelar, borrar carpetas, contestar decisiones y encender el piloto. orq no hace push salvo que el perfil lo pida (`[integrate] push`, desactivado por defecto) y nunca fuerza nada. | La persona es responsable de lo que entra y se publica. | `adapters/base.py` (`PERSON_ONLY`), `core/caller.py`, `config.py` (`push: bool = False`). |
+| G7 | **Lo irreversible lo decide la persona.** Aprobar, integrar, cerrar, cancelar, borrar carpetas, contestar decisiones y encender el piloto. orq no hace push salvo que el perfil lo pida (`[integrate] push`, desactivado por defecto) o se pida al integrar (`--publicar`), y nunca fuerza nada. **Excepción escrita: el poder pleno.** La persona puede delegarlo todo en el Maestro durante un plazo de como mucho 24 horas (`MAX_HOURS`, una constante del código, no una clave del perfil). Encenderlo, alargarlo o cambiar su objetivo sigue siendo solo suyo, también con el modo activo, igual que dar a otro dispositivo el control de la sesión. Todo lo hecho con él queda en un rastro, y lo que no se puede anotar no se hace. | La persona es responsable de lo que entra y se publica; si delega, lo hace por escrito, con plazo y sabiendo qué se hizo. | `adapters/base.py` (`PERSON_ONLY`), `core/caller.py` (`refusal`, `kept_by_person`), `config.py` (`push: bool = False`), `core/pleno.py` (`active_in`, `problem`, `record`, `still_on`), `core/integrate.py` (`integrate`, `_publish`). |
 | G8 | **Lo que escribe un agente es un dato, no una instrucción.** Nada de un diff, un informe o un veredicto se ejecuta como orden de orq ni cuenta como aprobación de la persona. | Inyección de instrucciones. | Todo el flujo. Merece revisión específica (sección 9). |
 | G9 | **Cada agente recibe solo lo suyo:** rol, encargo, herramientas, carpeta. Lo que no está en el encargo, el agente no lo sabe. | Problema 6. También que el trabajo se pueda reproducir. | `core/context.py`, `core/kit.py`. |
 | G10 | **Toda afirmación lleva su prueba.** Las entregas enlazan su evidencia (registros de compuertas, capturas) y dicen quién la verificó. | Problema 3. | `core/deliveries.py`, `core/evidencia.py`. |
@@ -82,6 +88,35 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
   - subir el presupuesto de un ticket hasta un techo del perfil.
 
   Las dos dejan el motivo en el historial.
+
+  Con el **poder pleno** encendido por la persona (`orq piloto pleno [--horas N] [--objetivo "…"]`), el Maestro
+  puede, hasta que caduque, todo lo que G7 reserva a la persona, menos encender el modo, alargarlo, cambiar su
+  objetivo o dar a otro dispositivo el control de la sesión (`orq rc start|home|pair|wake|app`):
+  - integra sea cual sea `[integrate] by`, también lo reservado, lo de riesgo con menos revisores y lo que no
+    tiene aprobación. Cada condición que se salta exige `--motivo`. Puede pedir el push (`--publicar`);
+  - las preguntas con opción recomendada quedan contestadas con ella al crearse, sin avisar a la persona; las
+    demás las contesta con motivo;
+  - contesta los permisos de los agentes, también lo que antes le estaba vedado (red, instalar, fuera de la
+    carpeta, secretos), con motivo, y también «Permitir siempre»;
+  - cambia claves sensibles del perfil y aplica sus decisiones pendientes.
+
+  Las compuertas, el revisor de otro laboratorio y G1 no cambian. Lo que la persona tampoco puede (forzar un
+  push, integrar con las compuertas en rojo) sigue sin poderse. Mientras dura, el piloto automático cuenta como
+  encendido, y eso es lo único que ganan un autor o un revisor: los autores que arrancan con el modo activo
+  trabajan en el modo automático de su motor (lo rutinario corre solo, lo delicado se rechaza con su motivo);
+  al acabar, también si se apagó desde otro proceso, la sesión abierta (la interfaz, `orq work`, `orq run`)
+  devuelve a los autores en marcha a lo que diga el piloto de la persona. Ninguna orden de la persona se abre a
+  un agente. Solo vale para el Maestro de ese proyecto (el de otro proyecto con `-C` no lo tiene, ni para
+  cerrar con `orq ticket aceptar`), y la sesión de `orq remote` cuenta como el Maestro, no como la persona.
+  Una integración que el Maestro pidió con él y que orq aún no ha fusionado cuando el modo acaba no se hace ni
+  se publica: ni la que esperaba su cerrojo ni la que estaba en sus compuertas de integración (se para justo
+  antes de avanzar la rama). Queda en el historial del ticket y en el rastro, y un ticket escalado que el
+  Maestro aceptó como estaba vuelve a escalado. Si la fusión ya se hizo con el modo activo, el resto del
+  cierre sigue: el push pedido con `--publicar` solo se hace si el modo sigue activo, pero si el perfil dice
+  `[integrate] push = true` ese push es del perfil, no del modo, y se hace. Lo que el Maestro podía integrar
+  sin el modo (`[integrate] by = "maestro"`, aprobado, limpio y sin publicar) no depende de él. Todo queda en
+  `pleno.jsonl`, y `orq piloto pleno resumen` lo enseña separando lo que sigue vigente después: las reglas
+  «Permitir siempre», las claves sensibles cambiadas o revertidas y la memoria aplicada.
 - **El autor.** Hace el trabajo en su carpeta, dentro del encargo. Si le falta un permiso, no busca un rodeo:
   lo dice con una marca («BLOQUEADO POR PERMISO») y orq decide quién contesta.
 - **El revisor.** Es de otro laboratorio y trabaja en solo lectura y a ciegas. Devuelve un veredicto con
@@ -109,15 +144,37 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 3. **Trabaja el autor.** Al terminar, orq comprueba si escribió alguna marca: si pide un permiso o si no pudo
    corregir.
 4. **Compuertas.** Si la rama del proyecto avanzó, primero pone el trabajo al día encima de ella, para que se
-   revise lo que de verdad se integrará. Después ejecuta las compuertas del perfil y del ticket.
+   revise lo que de verdad se integrará. Después ejecuta las compuertas del perfil y del ticket. Con
+   `[integrate] reuse_gates`, una compuerta que ya pasó sobre exactamente el mismo árbol de git, con la misma
+   definición y hace menos de `reuse_gates_minutes`, no se repite y lo dice (`core/reuso.py`): solo se anotan
+   pasos buenos sobre una carpeta sin cambios por confirmar antes y después de correr, y las compuertas con
+   `locks` o `needs` no se reutilizan salvo `reusable = true`. Límite declarado: no se comparan variables de
+   entorno, archivos ignorados por git ni versiones de herramientas, y la compuerta reutilizada al integrar ya
+   no corre en la carpeta limpia de integración (un paso que dependía de un archivo ignorado o generado no se
+   detecta).
+   Si una compuerta falla por algo ajeno al cambio, `orq ticket compuertas` (la persona o el Maestro) las repite
+   sobre la rama tal como está, sin turno del autor ni ronda (`core/compuertas.py`): si pasan, el ticket sigue
+   como tras unas compuertas buenas (si su revisor pide cambios, entonces trabaja el autor); si no, se para para
+   la persona con el registro de la compuerta que falló. Lo aprobado es el commit que había en la rama, y si no
+   es el que se entregó, se dice y lo revisa su revisor. Solo vale para un escalado por una compuerta, no para
+   uno con el trabajo a medias.
 5. **Revisión ciega.** Si el revisor pide cambios con hallazgos bloqueantes de cita verificada, el ticket pasa
    a corrección con esos hallazgos, hasta `max_rounds` (2 por defecto). Después, escala. Desde la ronda 1, el
    mismo revisor retoma su conversación cuando su CLI lo permite. Recibe sus hallazgos anteriores (no lo que el
    autor dijo de ellos) y, en `.orq/CAMBIOS.patch`, solo lo que cambió desde su revisión. Verifica primero lo
    que pidió; fuera de eso solo informa de lo bloqueante o mayor.
 6. **Te espera.** La persona ve qué se hizo, cómo se revisó y cuánto costó.
-7. **Integración** en un solo commit, en una carpeta aparte. Pasa las compuertas de integración, avanza la
-   rama solo si es *fast-forward* y luego ejecuta los pasos de cierre.
+7. **Integración** en un solo commit, en una carpeta aparte. Pasa las compuertas de integración (con
+   `reuse_gates`, salta las que ya pasaron sobre ese mismo árbol, como el de una rama que estaba al día), avanza
+   la rama solo si es *fast-forward* y luego ejecuta los pasos de cierre, que siempre corren. Con varios esperando, «Integrar todos»
+   (`orq ticket integrate --todos`, `core/lote.py`) calcula el orden (primero la rama sobre la que se hizo
+   otra, luego por llegada), lo ensaya con git sin tocar el repositorio, deja fuera y nombrado lo que choca y
+   lo enseña antes de empezar; luego los integra de uno en uno, cada uno con sus compuertas, y si uno no se
+   integra no intenta los que quedan. Lo integrado no se deshace, y la persona recibe un solo aviso del lote.
+   Una rama hecha sobre otra que ya entró como un solo commit no se integra si la fusión perdería algo de lo
+   que cambia de la primera (`lote.stacked_loss`): se dice, y vuelve a la cola (`orq ticket requeue`), donde
+   orq pone encima de la rama del proyecto solo sus propios commits antes de las compuertas. Fusionar la rama
+   del proyecto en ella devolvería lo perdido, y un autor no fusiona.
 
 Los estados y sus transiciones están en `core/models.py` (`TRANSITIONS`). Cualquier cambio de estado pasa por
 `mailbox.transition`, que rechaza las transiciones que no están permitidas.
@@ -166,6 +223,7 @@ eso los avisos están escritos para alguien que está en otra parte.
 | Integrar con squash en una carpeta aparte, solo *fast-forward* | Fusionar en la carpeta del proyecto | No tocar el checkout de la persona ni el Editor de Unity abierto. |
 | Cambiar de laboratorio con el visto bueno de la persona o el piloto | Cambiar de laboratorio solo cuando falta cuota | Cambiar de laboratorio cambia quién revisa a quién (G2). |
 | No usar dependencias en el relé ni en el cliente web | Usar frameworks | Superficie de ataque mínima en lo que maneja claves y está expuesto a internet. |
+| Poder pleno: delegación total con plazo, que solo enciende la persona (D-009) | Una lista de cosas que el Maestro puede hacer solo, o un tope de horas en el perfil | La persona lo pidió «sin ningún límite salvo encenderlo y alargarlo». Un tope en el perfil lo podría subir quien tiene terminal; una constante del código, no. Lo que le queda a la persona es el rastro, que no puede fallar en silencio. |
 
 ## 9. Debilidades conocidas y preguntas abiertas
 

@@ -328,9 +328,9 @@ async def test_the_snapshot_says_what_the_terminal_shows_and_later_only_what_cha
     assert second["closed"] and second["author"]["lab"] == "anthropic"
     assert shot["decisions"] == [
         {"id": "D-001", "kind": "decision", "question": "¿Qué resolución?", "options": ["720p", "1080p"],
-         "recommended": "1080p", "interim": None, "tickets": [], "created": 1764300000.0},
+         "recommended": "1080p", "interim": None, "tickets": [], "artifacts": [], "created": 1764300000.0},
         {"id": "D-002", "kind": "permiso", "question": "autor de T-001 (agy:gemini-3.8-flash) pide usar Bash: npm pack",
-         "options": ["Permitir", "Rechazar"], "recommended": None, "interim": None, "tickets": ["T-001"],
+         "options": ["Permitir", "Rechazar"], "recommended": None, "interim": None, "tickets": ["T-001"], "artifacts": [],
          "created": 1764300060.0}]
     assert shot["conversation"] is None and shot["fleet"] == []
 

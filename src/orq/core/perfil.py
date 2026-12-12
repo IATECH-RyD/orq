@@ -39,7 +39,15 @@ SENSITIVE = (
     "evaluacion",
     # how far the Maestro may raise a ticket's budget by itself: its own ceiling is the person's (core/presupuesto.py)
     "limits.maestro_budget_max",
+    # full power: who may switch it on (a phone, ``[pleno] phone_on``) is the person's alone (PERSON_ONLY)
+    "pleno",
 )
+#: Not here, on purpose: ``integrate.reuse_gates``, ``integrate.reuse_gates_minutes`` and ``gates.<name>.reusable``
+#: (core/reuso.py). They widen no permission and skip no review: a gate is skipped only on the exact tree a pass of
+#: that same definition already proved, and the gates themselves are the Maestro's to tune (``gates`` is not here)
+#: keys the Maestro never changes, not even with full power nor through a decision: letting more hands switch full power
+#: on is widening the very power it would be using. The person changes them with ``orq perfil`` in her terminal.
+PERSON_ONLY = ("pleno",)
 #: keys whose removal (not addition) is the sensitive part
 SENSITIVE_TO_REMOVE = ("project.never_read",)
 
@@ -95,6 +103,18 @@ def sensitive(change: Change) -> bool:
     if change.op in ("drop",) and key in ("agents.author_allowed_tools",):
         return False                    # taking a permission away never loosens anything
     return any(key == k or key.startswith(k + ".") for k in SENSITIVE)
+
+
+def person_only(change: Change) -> bool:
+    key = change.key
+    return any(key == k or key.startswith(k + ".") for k in PERSON_ONLY)
+
+
+def refuse_unless_person(change: Change, by: str) -> None:
+    """``PerfilError`` when ``by`` is not the person and the key is hers alone (PERSON_ONLY)."""
+    if person_only(change) and by != "humano":
+        raise PerfilError(f"{change.key} solo la persona lo cambia, en su terminal: orq perfil cambiar {change.key} "
+                          f"<valor> --por \"<motivo>\". El Maestro no puede, ni con el poder pleno.")
 
 
 def profile_file(profile: Profile) -> Path:
@@ -193,16 +213,25 @@ def history(profile: Profile) -> list[dict]:
     return out
 
 
-def change(profile: Profile, what: Change, by: str) -> dict:
-    """Validate, back up, write and record one change; returns the record."""
+def check(profile: Profile, what: Change) -> tuple[str, str, object, object]:
+    """What ``change`` refuses, said before anything is written (a reason too short, a change that changes nothing,
+    a profile that would not be valid): raises ``PerfilError``. Returns the text before and after, and the value
+    before and after."""
     if len(" ".join(what.why.split())) < 8:
         raise PerfilError("di por qué (--por), con algo que otro pueda comprobar")
-    path = profile_file(profile)
-    text = path.read_text(encoding="utf-8")
+    text = profile_file(profile).read_text(encoding="utf-8")
     new_text, before, after = apply_to(text, what)
     if new_text == text:
         raise PerfilError("no cambia nada")
     validate(new_text, profile)
+    return text, new_text, before, after
+
+
+def change(profile: Profile, what: Change, by: str) -> dict:
+    """Validate, back up, write and record one change; returns the record."""
+    refuse_unless_person(what, by)
+    path = profile_file(profile)
+    _, new_text, before, after = check(profile, what)
     backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
     shutil.copy2(path, backup)
     atomic_write_text(path, new_text)
@@ -218,16 +247,19 @@ def change(profile: Profile, what: Change, by: str) -> dict:
     return record
 
 
-def revert(profile: Profile, n: int, by: str, why: str) -> dict:
-    """Undo change ``n``: its key goes back to what it held before."""
+def undo_of(profile: Profile, n: int, why: str = "") -> Change:
+    """The change that undoes change ``n``: its key back to what it held before."""
     found = next((r for r in history(profile) if r.get("n") == n), None)
     if found is None:
         raise PerfilError(f"no hay un cambio {n} (orq perfil historial)")
     if found.get("before") is None:
-        undo = Change("remove", found["key"], why=why or f"revierte el cambio {n}")
-    else:
-        undo = Change("set", found["key"], found["before"], why=why or f"revierte el cambio {n}")
-    return change(profile, undo, by)
+        return Change("remove", found["key"], why=why or f"revierte el cambio {n}")
+    return Change("set", found["key"], found["before"], why=why or f"revierte el cambio {n}")
+
+
+def revert(profile: Profile, n: int, by: str, why: str) -> dict:
+    """Undo change ``n``: its key goes back to what it held before."""
+    return change(profile, undo_of(profile, n, why), by)
 
 
 def describe(record: dict) -> str:

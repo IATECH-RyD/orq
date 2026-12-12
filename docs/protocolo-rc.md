@@ -317,10 +317,17 @@ Todas llevan `"op"`. El ordenador contesta a quien la mandó con
 | `decision.answer` | `id`, `answer` | Contesta una decisión |
 | `agent.get` | `id` | `agent` (abajo, más `files_read`, `files_written`, `skills` y `last_text`) y `events`: sus últimos eventos |
 | `agent.stop` | `id` | Detiene ese agente |
-| `file.get` | `ticket`, `name` (tal como viene en `ticket.files`) | Sube el archivo al relé si no lo tiene. `file`: `{key, name, type, mime, bytes}` |
+| `file.get` | `ticket` o `artifact` (`A-NNN`), y `name` (tal como viene en `ticket.files` o en `artifact.list`) | Sube el archivo al relé si no lo tiene. `file`: `{key, name, type, mime, bytes}`. Con `artifact`, el archivo se elige de la lista de ese artefacto del Maestro; con `ticket`, de las entregas de ese ticket: nunca de otro origen |
+| `artifact.list` | `offset` (entero ≥ 0, por defecto 0), `limit` (de 1 a 500, por defecto 500) | El índice de todo lo que se le dejó a la persona en la sesión, tickets y Maestro, un archivo por fila y lo más reciente primero (abajo). `artifacts`: la página; `total`: cuántos hay; `next`: el `offset` de la página siguiente o `null`; `capped`: `true` si hay más de 5000 (solo se dan los 5000 más recientes); `mark`: como `artifacts` del estado (2026-12-11) |
 | `quota.refresh` | | Vuelve a leer las cuotas |
 | `auto.resume` | `on` (booleano) | Enciende o apaga la reanudación automática de lo que la cuota corte |
 | `auto.pilot` | `on` (booleano) | Enciende o apaga el piloto automático del proyecto: sus agentes trabajan en el modo automático de su motor (`src/orq/core/autopilot.py`). Vale para los agentes que arranquen después |
+| `pleno.on` | `hours` (entero de 1 a 24), `objective` (texto de hasta 1000 caracteres; obligatorio para encenderlo, opcional para alargarlo) | Enciende el poder pleno (`src/orq/core/pleno.py`) a nombre de `humano` o, si ya estaba encendido, lo alarga. Solo si el proyecto lo permite: `[pleno] phone_on` del perfil, **apagada por defecto**, que solo la persona cambia (`orq perfil cambiar pleno.phone_on true`; el Maestro no puede, ni con el poder pleno ni por una decisión: `PERSON_ONLY` de `core/perfil.py`); apagada, `ok: false` con la orden que lo permite. Alargar **reinicia el plazo desde ahora**, como en la terminal, y nunca lo acorta: unas horas que acabarían antes de lo que queda se rechazan con cuántas hacen falta (para que acabe antes, `pleno.off`). Sin `objective`, al alargar se queda el que tenía; si el plazo vence entre medias, es encenderlo y pide el objetivo. El objetivo pasa por el mismo filtro que un paso de «Te toca» (`pendientes.clean`: caracteres de control y de formato a espacios). El rastro (`pleno.jsonl`) guarda en la línea de `encendido` o `alargado` el teléfono que lo pidió (`device: {id, name}`), el resumen lo dice («desde el teléfono «…»») y la persona recibe un aviso por `[notify]` (evento `pleno`, siempre) y en cada teléfono (`notice` con `event: "pleno"`). Antes la app pide la huella (§10, «La huella antes de una orden»). Devuelve `text` y `pleno` (la forma del estado, abajo). Unas horas que no son un entero de 1 a 24 (`true` tampoco): `ok: false` y no cambia nada (2026-12-11) |
+| `pleno.off` | — | Lo apaga, a nombre de `humano`. Sin huella. Apagado ya: lo dice y no cambia nada. Si su línea no se pudo escribir en el rastro, se apaga igualmente y `text` lo dice, como la terminal. Devuelve `text` y `pleno` |
+| `pleno.summary` | — | `text`: el resumen del último poder pleno, el mismo que `orq pleno resumen` (qué hizo el Maestro con él y qué sigue vigente después). Si pasa de 20 000 caracteres se recorta el medio (la lista de acciones), nunca su principio ni «Sigue vigente después de apagarse» |
+| `batch.plan` | — | El plan de «Integrar todos» (`src/orq/core/lote.py`), calculado como `humano`: `plan` (forma abajo). No pide nada, pero **no es una lectura pura**: antes cierra los lotes ya parados (`lote.settle`, en el hilo del bucle del ordenador, no en el de git), queda en el registro y, si cerró alguno, deja una nota |
+| `batch.run` | `shown`: `[{id, commit}]`, los `places` del plan que vio la persona, en su orden (de 1 a 1000; el plan no se recorta) | Pide el lote solo si el plan de ahora es ese mismo (`lote.same_plan`: mismos tickets, mismo orden, mismos commits). La comprobación y la petición van en el mismo paso del mismo hilo; otro proceso de orq sí podría pedir uno de esos tickets justo entre medias, y entonces el lote se pide solo hasta ahí y `stopped` lo dice. Si el plan cambió, no pide nada y responde `ok: false`, `changed: true` y el `plan` nuevo. Si sigue igual: `text`, `batch` (su id), `asked` (los tickets pedidos) y `stopped` (vacío, o por qué se paró al pedirlo) |
+| `todo.mark` | `n` (entero de 1 a 12), `done` (booleano), `rev` (la `rev` de la lista que vio el teléfono) | Marca el paso `n` de «Te toca» como hecho, o lo vuelve a dejar por hacer, a nombre de `humano` (`src/orq/core/pendientes.py`). Si la lista cambió desde esa `rev`, o no tiene ese paso, no marca nada: `ok: false`, `changed` y la lista de ahora en `todo`. Devuelve `text` y `todo`. Poner o borrar la lista no se puede desde el teléfono: es del Maestro |
 | `limits.set` | `agents` (entero de 1 a 8) y/o `stop` (`{"claude": 0.95, "agy": 1.0}`: motor → parte de su cuota, de 0,50 a 1,00) | Lo que esta sesión trabaja a la vez y gasta: agentes a la vez por laboratorio y la parte de la ventana de cuota de cada motor (`claude`, `agy`, `codex`) a la que orq deja de lanzarle trabajo nuevo; 1,00 = puede gastarla entera. Manda sobre `[limits] max_agents_per_lab` y `stop_at`/`stop_at_engine` del perfil solo en este proyecto (se guarda en su `session.json`); lo no elegido sigue al perfil. Deja una nota en la sesión con el teléfono. Devuelve `text`. Un valor fuera de rango o un motor desconocido: `ok: false` y no cambia nada |
 | `snapshot` | | Manda una foto nueva |
 | `project.list` | | `projects`: `[{id, name, where, open, here, used}]`, los proyectos de este ordenador: los de su registro y las carpetas con `.git` u `orq.toml` dentro de `[rc] projects` de la configuración de orq (nunca la de un proyecto). `roots`: `[{id, name, path}]`, esas carpetas |
@@ -328,10 +335,14 @@ Todas llevan `"op"`. El ordenador contesta a quien la mandó con
 | `project.new` | `name`, `root` (id de `roots`, por defecto `"0"`) | Crea la carpeta vacía con `git init` y la abre igual. `name`: `[A-Za-z0-9][A-Za-z0-9 ._-]{0,59}` |
 | `session.rename` | `name` (hasta 60; vacío: vuelve al nombre del proyecto) | La persona da nombre a la sesión. Queda en la tarjeta (`"title"`, junto a `name` y `project`) y en `project.title` de la instantánea. Devuelve `title` |
 
-No hay ninguna orden que ejecute un comando ni que lea un archivo fuera de las entregas de un ticket. Un
+No hay ninguna orden que ejecute un comando ni que lea un archivo fuera de las entregas de un ticket o de los
+artefactos del Maestro (`deliveries/maestro/A-NNN/`, `src/orq/core/artefactos.py`). Un
 proyecto se nombra por su `id`: una ruta que mande el teléfono no se abre nunca.
 Las que solo leen (`maestro.choices`, `conversation.list`, `ticket.get`, `agent.get`, `file.get`,
-`snapshot`, `quota.refresh`, `project.list`) no quedan en el registro; las demás, sí.
+`artifact.list`, `snapshot`, `quota.refresh`, `project.list`, `pleno.summary`) no quedan en el registro; las demás, sí.
+Las que cambian el poder pleno, piden un lote o marcan un paso dejan además una nota de `orq` en el registro de
+actividad de la sesión, con el nombre del teléfono. Al Maestro le llega lo de siempre (el aviso de que el poder pleno
+se encendió, por su buzón), que no dice desde dónde.
 
 ### Mensajes del ordenador
 
@@ -351,15 +362,46 @@ reciente).
  "tickets": [ {…resumen de ticket…} ],
  "fleet": [ {…agente…} ],
  "decisions": [{"id": "D-002", "kind": "decision", "question": "…", "options": ["a", "b"], "recommended": "a",
-                "interim": "a", "tickets": ["T-012"], "created": 1764300000.0}],
+                "interim": "a", "tickets": ["T-012"],
+                "artifacts": [{"id": "A-003", "title": "Plan de implementación", "version": 1, "name": "maestro/A-003/plan.md"}],
+                "created": 1764300000.0}],
  "quota": [{"name": "Claude", "windows": [{"key": "5h", "used": 0.42, "resets_at": 1764310000, "status": "allowed"}]}],
  "spend": {"project": 1.23, "all": 4.56},
  "notice": "12:03  T-012 te espera",
  "auto": {"resume": true, "held": [{"name": "Anthropic", "until": 1764310000, "tickets": ["T-012"], "maestro": false}],
           "pilot": false,
           "limits": {"agents": 2, "agents_chosen": false,
-                     "engines": [{"id": "claude", "name": "Claude Code", "stop": 0.85, "chosen": false}]}}}
+                     "engines": [{"id": "claude", "name": "Claude Code", "stop": 0.85, "chosen": false}]}},
+ "artifacts": {"count": 42, "last": "A-003"},
+ "pleno": {"active": true, "may_on": true, "max_hours": 24, "trail": true, "id": "P-20261211-1930-a1b2",
+           "by": "humano", "start": 1764300000.0, "until": 1764314400.0, "objective": "…"},
+ "todo": {"rev": "3be07c51a9d2", "updated": 1764300000.0, "note": "",
+          "steps": [{"n": 1, "text": "Prueba el pago en el móvil (T-013)", "done": false, "done_by": "", "done_at": null}]},
+ "batch": {"candidates": 3,
+           "last": {"batch": "L-20261211-193000", "at": 1764300000.0, "failed": "T-019", "stopped": true,
+                    "text": "Lote parado: 0 de 2 integrados. no entró T-019: …; no se intentaron T-018."}}}
 ```
+
+`pleno` (2026-12-11): el poder pleno de este proyecto. `active` dice si está encendido; `id`, `by`, `start`,
+`until` y `objective` solo van cuando lo está. `may_on` es `[pleno] phone_on` del perfil (apagada por defecto): `false` si este proyecto no deja encenderlo ni
+alargarlo desde el teléfono (apagarlo, sí); `max_hours`, el tope; `trail`, si hay un resumen que leer. El tiempo
+que queda no viaja (cambiaría cada segundo): el cliente lo cuenta desde `until`.
+
+`todo` (2026-12-11): la lista «Te toca» (`orq pendientes`): lo que el Maestro dejó para que lo haga la persona.
+`rev` cambia con cada cambio de la lista y es lo que `todo.mark` devuelve. Sin lista, `steps` vacío. Si el
+archivo no se puede leer, `steps` vacío y `note` dice por qué.
+
+`batch` (2026-12-11): `candidates`, cuántos tickets podría mirar «Integrar todos» (los de implementación que
+esperan a la persona con su commit entregado y sin integración pedida); el cliente ofrece el botón desde 2 y el
+plan dice el resto. `last`, cómo acabó el último lote de las últimas 24 h (`lotes/<id>.fin.json`, que escribe
+`lote.close`), o `null`; `stopped` es `true` si algún ticket no entró, y `failed`, el primero que no entró.
+
+Un orq anterior no manda `pleno`, `todo` ni `batch`, y no conoce sus órdenes: el cliente no enseña esas
+secciones.
+
+`artifacts` no es el índice: es una marca que cambia cuando el índice cambia (cuántos archivos entregaron los
+tickets más cuántos artefactos publicó el Maestro, y el id del último). Un cliente que tiene el índice abierto lo
+vuelve a pedir con `artifact.list` cuando la marca cambia. Un orq anterior no la manda.
 
 `auto.limits` son los valores que orq obedece ahora en esta sesión (lo elegido con `limits.set` o, si no, el
 perfil); `agents_chosen` y `chosen` dicen si los eligió la sesión. `engines` lista solo los motores con cuota
@@ -369,16 +411,19 @@ y no sale. Un orq anterior no manda `limits`: la app no enseña esos ajustes.
 `maestro` es `null` si la sesión no tiene Maestro. `conversation.events` son los últimos eventos de la
 conversación (como mucho 120), con la misma forma que los de `ev`. En `decisions`, `kind` es `"decision"`
 (una pregunta del Maestro) o `"permiso"` (un agente está parado hasta que se conteste; sus opciones son las
-de `core/permissions.py`), y `created` es cuándo se preguntó.
+de `core/permissions.py`), y `created` es cuándo se preguntó. `artifacts` son los artefactos que la pregunta
+pide leer (`orq decision ask --artefacto`): con su `id` y su `name` se abren con `file.get`.
 
 **`state`**: como `snapshot` pero solo con las claves que cambiaron, de entre `maestro`, `tickets`,
-`fleet`, `decisions`, `quota`, `spend`, `notice` y `auto`. Cada clave presente **sustituye** entera a la que
+`fleet`, `decisions`, `quota`, `spend`, `notice`, `auto`, `artifacts`, `pleno`, `todo` y `batch`. Cada clave presente **sustituye** entera a la que
 tenía el cliente. Como mucho cada 2 s.
 
 **`ev`**: un evento en vivo, `{"t":"ev","ev":{"ts","agent_id","kind","summary","parent","data"}}`. Es el
 `Ev` de `orq` tal cual. `agent_id` es `"maestro"` para el Maestro y `"orq"` para las notas de `orq`
 (`kind: "status"` con `data.orq: true`). Los `text_delta` seguidos de un mismo agente llegan unidos en
-uno. Solo se envían mientras alguien mira la sesión.
+uno. Solo se envían mientras alguien mira la sesión. Cuando el Maestro publica un artefacto, una nota de `orq`
+lo dice con `data.artifact`: `{"id", "title", "version", "name"}` (queda igual en el historial de la
+conversación); el cliente la hace tocable para abrirlo.
 
 Tipos de evento (`kind`): `init`, `status`, `text_delta`, `text`, `thinking`, `tool_start`
 (`data`: `id`, `name`, `input`), `tool_end` (`id`, `name`, `is_error`, `output`), `subagent_start`,
@@ -391,7 +436,7 @@ pasa a ser otra.
 **`result`**: la respuesta a una orden.
 
 **`notice`** (sobre con `"as": "notice"` y su `id` fuera):
-`{"t":"notice","id":"…","event":"awaiting"|"escalated"|"failed"|"done"|"decision"|"reply"|"quota"|"resumed","title":"…","text":"…","ticket":"T-012","group":"T-012","level":"urgente"|"normal"}`.
+`{"t":"notice","id":"…","event":"awaiting"|"escalated"|"failed"|"done"|"decision"|"reply"|"quota"|"resumed"|"artifact","title":"…","text":"…","ticket":"T-012","group":"T-012","level":"urgente"|"normal"}`.
 `title` y `text` vienen escritos para una persona (`src/orq/core/notices.py`): sin rutas, comandos ni etiquetas de
 motor. `group` es lo que el aviso sustituye en el teléfono (un ticket tiene un solo aviso, que cambia) y `level` dice
 si suena (`urgente`: un permiso, un fallo, un atasco) o llega en silencio (`normal`). Un ordenador anterior no manda
@@ -400,7 +445,8 @@ ninguno de los dos: entonces cada aviso va aparte y suena, como antes. Uno de un
 Algo espera a la persona: un ticket (`ticket` dice cuál), una pregunta (`decision`), o el Maestro acabó
 de contestar a lo que se le dijo desde el teléfono cuando ya nadie miraba (`reply`). `done`: un ticket
 terminó solo. `quota`: la cuota de una cuenta cortó el trabajo (el texto dice a qué hora vuelve y qué
-quedó en pausa); `resumed`: volvió y el trabajo siguió por su cuenta. Un cliente trata
+quedó en pausa); `resumed`: volvió y el trabajo siguió por su cuenta. `artifact`: el Maestro (o la persona)
+publicó un artefacto; añade `"artifact":"A-003","name":"maestro/A-003/plan.md"` para abrirlo. Un cliente trata
 un `event` que no conoce como un aviso genérico.
 
 ### Formas
@@ -412,9 +458,34 @@ Resumen de ticket (en `snapshot.tickets`, los abiertos y los 20 últimos cerrado
  "needs_human": true, "active": false, "closed": false, "round": 1,
  "author": {"label": "agy:gemini-3.8-flash", "model": "gemini-3.8-flash", "effort": null, "lab": "google", "lab_name": "Google"},
  "reviewers": [{"label": "claude:haiku", "model": "haiku", "effort": null, "lab": "anthropic", "lab_name": "Anthropic"}],
- "cost": 0.12, "files": 3, "merged": null, "merge_requested": false,
+ "same_lab_audit": false, "cost": 0.12, "files": 3, "merged": null, "merge_requested": false,
  "note": "aprobado por el revisor", "updated": 1764300000.0}
 ```
+
+`same_lab_audit` es `true` en una auditoría del mismo laboratorio (`orq ticket new --mismo-laboratorio`): NO es
+independiente y su veredicto no cuenta como aprobación. La línea `independence` de cada revisión de `ticket.get`
+lo dice con palabras. Un cliente que no conoce el campo lo ignora.
+En el cliente, un `APPROVE` de un ticket marcado no se enseña nunca como aprobación: el titular del ticket, las
+rondas de su revisión, el informe del revisor y la franja de «Te esperan» dicen, en tono de aviso, «Auditoría NO
+independiente (mismo laboratorio): no cuenta como aprobación». Sin veredicto todavía, o con otro veredicto, cada
+vista dice su causa de siempre y la marca va aparte. Ausente vale `false`.
+
+`batch` (2026-12-11), solo en los tickets de un lote que no ha terminado: `{"id": "L-…", "pos": 2, "total": 3,
+"running": false, "wait": "antes va T-019"}`. `running`: se está integrando ahora; `wait`: por qué espera su turno.
+
+Plan de «Integrar todos» (`batch.plan`, y `plan` en el rechazo de `batch.run`):
+
+```json
+{"target": "main", "problem": "", "rehearsed": true, "publishes": false, "ahead": ["T-011"], "left_total": 1,
+ "places": [{"id": "T-019", "title": "…", "reason": "el primero que llegó a esperarte; no depende de ningún otro", "commit": "<sha>"}],
+ "left": [{"id": "T-020", "title": "…", "reason": "no entra limpio después de T-019: …", "files": ["src/…"], "clashes_with": ["T-019"]}]}
+```
+
+`publishes`: si después de cada uno se publica la rama (`[integrate] push`), como lo dice la terminal; `places` va
+entero (si se recortara, nunca se podría confirmar), `left` lista como mucho 60 y `left_total` dice cuántos son.
+`problem` no vacío: no hay plan (y dice por qué). `ahead`: los ya pedidos antes, que van primero. `places`, en el
+orden en que se integrarán, con por qué va ahí; `left`, los que se quedan fuera y por qué. `rehearsed` es
+`false` si el git del ordenador no permite ensayar la fusión: el orden va entonces por dependencias y llegada.
 
 Ticket entero (`ticket.get`): lo anterior más
 
@@ -433,6 +504,26 @@ Ticket entero (`ticket.get`): lo anterior más
 `text`, `image`, `video`, `audio`, `pdf` u `other`; `files[].name` es la ruta dentro de las entregas
 (`T-012-autor-r0.md`, `T-012-adjuntos/captura.png`) y es lo que se le pasa a `file.get`.
 
+Fila del índice (`artifact.list`):
+
+```json
+{"name": "maestro/A-003/plan.md", "file": "plan.md", "title": "Plan de implementación", "type": "text",
+ "bytes": 18000, "at": 1764300000.0, "version": 1, "attachment": false,
+ "origin": {"kind": "maestro", "id": "A-003", "title": "Plan de implementación", "by": "maestro",
+            "note": "confírmame si seguimos", "main": true}}
+{"name": "T-012-adjuntos/captura.png", "file": "captura.png", "title": "captura.png", "type": "image",
+ "bytes": 5120, "at": 1764290000.0, "version": 0, "attachment": true,
+ "origin": {"kind": "ticket", "id": "T-012", "title": "Calendario sin reservas dobles"}}
+```
+
+`name` es lo que se le pasa a `file.get` (con `artifact` = `origin.id` si `origin.kind` es `"maestro"`, con
+`ticket` si es `"ticket"`). `title` es el del artefacto, o el nombre del informe (`Informe del autor · ronda 0`)
+o del archivo para un ticket. `version` es 0 en lo de los tickets; `attachment`, si es un adjunto (de un ticket)
+o un archivo secundario de un artefacto (el principal lleva `origin.main`). `at` es la fecha del archivo o la
+de la publicación; `by`, `"maestro"` o `"humano"`. `origin.note` (la nota de quien publicó, hasta 600 caracteres) va solo en la fila
+principal (`origin.main`), no repetida en cada archivo. Las páginas de una misma lectura salen de un índice que el
+ordenador guarda unos segundos (`INDEX_KEEP_S`), no de recorrer el disco cada vez.
+
 Agente (en `snapshot.fleet`):
 
 ```json
@@ -446,7 +537,7 @@ Agente (en `snapshot.fleet`):
 El Maestro es el agente con `"conversation": true`. `state` es el que enseña `orq`
 (`fleet.AgentView.shown_state`), en español.
 
-## 6. Archivos (entregas)
+## 6. Archivos (entregas y artefactos)
 
 - El cliente pide `file.get`; con la `key` de la respuesta hace `GET /f/<sid>/<key>` (cookie de §4),
   lo abre con la clave de la casa y lo enseña desde memoria (`Blob`) con el `mime` de la respuesta.
@@ -600,6 +691,22 @@ almacén de claves de Android, que solo firma tras la huella o el bloqueo del di
 Si la prueba vale, el relé manda `welcome` con un `pass` nuevo, que vale `ORQ_RELAY_DOOR_HOURS`. Si
 no, `{"t":"error","code":"door",…}`, cierre, y cuenta como intento fallido (§12). Un reto vale una vez.
 El ordenador no interviene en la puerta: la guarda el relé.
+
+### La huella antes de una orden (2026-12-11)
+
+Antes de `pleno.on` (encender o alargar el poder pleno), el cliente pide la huella con la **misma clave de la
+puerta**: un reto de 32 bytes al azar que genera él mismo, firmado con `door("assert")` en la app o con
+`navigator.credentials.get` (`userVerification: "required"`, y la bandera `0x04` comprobada) en el navegador
+(`relay/web/door.js`, `presence`). Sin huella confirmada no manda la orden.
+
+Esa comprobación ocurre **solo en el teléfono**. Con este protocolo nadie más puede verificarla: el relé solo
+pide la puerta al entrar (`hello`) y no lee las órdenes (van cifradas de extremo a extremo), y el ordenador no
+tiene las claves públicas de la puerta. Protege de un toque sin querer y de un teléfono desbloqueado en otras
+manos con la app abierta; no protege de un cliente modificado que tenga `K` y `E`, que podría mandar
+`pleno.on` sin pedirla. Hacer que el ordenador la verifique pediría llevarle las claves de la puerta y una
+firma por orden: un cambio de protocolo, no de cliente. Por eso viene apagado: hasta que la persona pone
+`[pleno] phone_on = true` en el perfil (solo ella puede), el teléfono no enciende ni alarga (apagar y leer el
+resumen, siempre). Lo que sí ve el ordenador es qué teléfono lo pidió: va al rastro, al resumen y a un aviso.
 
 ## 11. La app de Android
 
