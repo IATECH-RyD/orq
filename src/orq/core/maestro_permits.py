@@ -20,7 +20,6 @@ as still in force after the power ends). Every answer it gives then is written i
 
 from __future__ import annotations
 
-import asyncio
 import re
 import time
 from pathlib import Path
@@ -64,6 +63,36 @@ def _inside(path: str, root: Path) -> bool:
         return False
 
 
+def _adb_under_phone(command: str, shell: str) -> bool:
+    """Whether every adb of a command runs under ``orq lock run --name phone``, which takes the lock for it."""
+    from . import lanzamiento
+    from .permissions import split_chain
+
+    parts = split_chain(command, shell)
+    if parts is None:
+        return False
+    for part in parts:
+        if not _ADB.search(part):
+            continue
+        try:
+            order = lanzamiento.order_of(part)
+        except lanzamiento.Unreadable:
+            return False
+        if order is None or "phone" not in order[1]:
+            return False
+    return True
+
+
+def _read_again(command: str, shell: str) -> bool:
+    """Whether some ``orq lock run`` of a command runs `cmd` or PowerShell with something it would take for another one."""
+    from . import lanzamiento
+
+    try:
+        return any(map(lanzamiento.reads_again, lanzamiento.launches(command, shell)))
+    except lanzamiento.Unreadable:
+        return False                    # ``Permissions.ask`` does not even ask for it
+
+
 def refusal(request: dict, phone_holder: str | None = None) -> str | None:
     """Why the Maestro may not allow this request (it stays for the person), or None.
 
@@ -83,8 +112,11 @@ def refusal(request: dict, phone_holder: str | None = None) -> str | None:
         for why, pattern in _COMPILED:
             if pattern.search(command):
                 return why
-        if _ADB.search(command) and not (phone_holder and ticket and ticket in phone_holder):
+        if _ADB.search(command) and not (phone_holder and ticket and ticket in phone_holder) \
+                and not _adb_under_phone(command, tool):
             return "usa adb sin tener el cerrojo phone"
+        if _read_again(command, tool):
+            return "lanza una consola con signos que volvería a leer como otra orden"
         for path in _ABS.findall(command):
             if not _inside(path, cwd):
                 return f"toca una ruta fuera de la carpeta del ticket ({path})"
@@ -128,21 +160,10 @@ def attach(hub, session: Callable[[], object | None]) -> None:
         full = folder is not None and P.active_in(folder) is not None
         if not (full or getattr(hub.profile, "maestro_answers_permissions", False)) or decision.asked_by == MAESTRO_ID:
             return
-        maestro = session()
-        if maestro is None:
+        if session() is None:
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-
-        async def send() -> None:
-            try:
-                await maestro.send(tell_text(decision, full), internal="aviso")
-            except Exception as exc:  # the request is still the person's to answer
-                hub.note(f"{decision.id}: no se pudo pasar al Maestro ({exc}); lo contestas tú.")
-
-        loop.create_task(send())
+        # if it cannot be passed on, the request is still the person's to answer (core/avisos.py says so)
+        hub.avisos.add(tell_text(decision, full), at_once=True, decision=decision.id)
 
     hub.permissions.tell = tell
 

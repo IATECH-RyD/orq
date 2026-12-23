@@ -142,6 +142,16 @@ class Mailbox(_JsonStore):
         ticket.history.append(HistoryItem(state=new_state, by=by, note=note))
         return self.save(ticket)
 
+    def reopen(self, ticket_id: str, state: str, note: str, by: str = "orq") -> Ticket:
+        """A ticket closed with its work not integrated goes back to where it waited, to be integrated
+        (core/integrate.py ``request``). Not a move of the transitions table: ``DONE`` has none."""
+        ticket = self.get(ticket_id)
+        if ticket.state != "DONE" or state not in ("AWAITING_HUMAN", "ESCALATED"):
+            raise MailboxError(f"{ticket_id}: no se puede reabrir de {ticket.state} a {state}")
+        ticket.state = state
+        ticket.history.append(HistoryItem(state=state, by=by, note=note))
+        return self.save(ticket)
+
 
 class DecisionStore(_JsonStore):
     """Questions waiting for the user."""

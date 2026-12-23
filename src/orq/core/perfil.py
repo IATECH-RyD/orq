@@ -11,7 +11,8 @@ lock taken for nothing). So it gets a command that does it safely, in any projec
 - the running session takes it without a restart (``Hub.refresh_profile``).
 
 What loosens safety or review (who integrates, what the person kept, permissions, review rules) is not the
-Maestro's: it becomes a decision for the person, and once answered «Aplicar» the Maestro applies it with
+Maestro's, whatever the form of the order (a key, a whole section, an undo): what is compared is what the profile
+holds before and after (``sensitive``). It becomes a decision for the person, and once answered «Aplicar» the Maestro applies it with
 ``orq perfil aplicar D-NNN``. Everything else the Maestro changes on its own, and the person is told.
 ``orq rsi`` (later) proposes changes through this same path.
 """
@@ -41,10 +42,14 @@ SENSITIVE = (
     "limits.maestro_budget_max",
     # full power: who may switch it on (a phone, ``[pleno] phone_on``) is the person's alone (PERSON_ONLY)
     "pleno",
+    # where orq makes and deletes work folders, and which folders make whoever runs `orq` in them an agent
+    # (core/caller.py). The rest of [worktrees] (keep_days, min_free_gb, link, copy, seed) is the Maestro's to tune
+    "worktrees.dir",
 )
 #: Not here, on purpose: ``integrate.reuse_gates``, ``integrate.reuse_gates_minutes`` and ``gates.<name>.reusable``
 #: (core/reuso.py). They widen no permission and skip no review: a gate is skipped only on the exact tree a pass of
-#: that same definition already proved, and the gates themselves are the Maestro's to tune (``gates`` is not here)
+#: that same definition already proved, and the gates themselves are the Maestro's to tune (``gates`` is not here),
+#: all but ``retry_cmd`` (``_is_retry``)
 #: keys the Maestro never changes, not even with full power nor through a decision: letting more hands switch full power
 #: on is widening the very power it would be using. The person changes them with ``orq perfil`` in her terminal.
 PERSON_ONLY = ("pleno",)
@@ -95,18 +100,81 @@ def parse_value(text: str) -> object:
         return text
 
 
-def sensitive(change: Change) -> bool:
-    key = change.key
-    if change.op == "drop" or change.op == "remove":
-        if any(key == k or key.startswith(k + ".") for k in SENSITIVE_TO_REMOVE):
+def _plain_key(key: str) -> str:
+    """The key as the file takes it: ``"integrate".by`` is ``integrate.by``, whatever quotes it was written with."""
+    try:
+        return ".".join(split_key(key))
+    except PerfilError:
+        return key
+
+
+def _flat(node: dict, path: tuple = ()) -> dict[tuple, object]:
+    """A profile's text as parsed, one entry per value: ``{("integrate", "by"): "maestro"}``. A list is one value,
+    and an empty table is kept as itself."""
+    out: dict[tuple, object] = {}
+    for key, value in node.items():
+        here = (*path, key)
+        if isinstance(value, dict) and value:
+            out.update(_flat(value, here))
+        else:
+            out[here] = value
+    return out
+
+
+def _under(path: tuple, keys: tuple[str, ...]) -> bool:
+    return any(path[:len(k)] == k for k in (tuple(name.split(".")) for name in keys))
+
+
+def _is_retry(path: tuple) -> bool:
+    """A gate's ``retry_cmd``, the person's call unlike the rest of a gate: a retry that checks nothing would turn
+    every failure of its gate into a pass (core/reintento.py)."""
+    return len(path) >= 3 and path[0] == "gates" and path[2] == "retry_cmd"
+
+
+def _moves_sensitive(before_text: str, after_text: str) -> bool:
+    """Whether going from one text to the other changes, adds or removes a sensitive value, or takes something out of
+    a list of SENSITIVE_TO_REMOVE."""
+    missing = object()
+    before, after = (_flat(tomllib.loads(text)) for text in (before_text, after_text))
+    for flat in (before, after):
+        for path in [p for p, v in flat.items() if _is_retry(p) and not v]:
+            del flat[path]                  # an empty retry_cmd is none
+    for path in before.keys() | after.keys():
+        was, now = before.get(path, missing), after.get(path, missing)
+        if was == now:
+            continue
+        if _is_retry(path) or _under(path, SENSITIVE):
             return True
-    if change.op in ("drop",) and key in ("agents.author_allowed_tools",):
-        return False                    # taking a permission away never loosens anything
-    return any(key == k or key.startswith(k + ".") for k in SENSITIVE)
+        if _under(path, SENSITIVE_TO_REMOVE) and was is not missing:
+            if not isinstance(was, list) or not isinstance(now, list) or any(item not in now for item in was):
+                return True
+    return False
+
+
+def sensitive(change: Change, profile: Profile | None = None) -> bool:
+    """Whether the change is the person's call. It is told by what the profile holds before and after it, not by the
+    key the order names, so a whole section or an undo count like the key itself; a section rewritten with the same
+    sensitive values does not. Without ``profile`` only the key can be told, and any of ``gates`` is taken as one."""
+    key = _plain_key(change.key)
+    if change.op == "drop" and key == "agents.author_allowed_tools":
+        return False                        # taking a permission away never loosens anything
+    if profile is None:
+        path = tuple(key.split("."))
+        removes = change.op in ("drop", "remove") and _under(path, SENSITIVE_TO_REMOVE)
+        return path[0] == "gates" or removes or _under(path, SENSITIVE)
+    text = profile_file(profile).read_text(encoding="utf-8")
+    try:
+        new_text = apply_to(text, change)[0]
+    except PerfilError:
+        return False                        # it cannot be applied: nothing would change
+    try:
+        return _moves_sensitive(text, new_text)
+    except tomllib.TOMLDecodeError:
+        return True
 
 
 def person_only(change: Change) -> bool:
-    key = change.key
+    key = _plain_key(change.key)
     return any(key == k or key.startswith(k + ".") for k in PERSON_ONLY)
 
 

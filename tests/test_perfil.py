@@ -147,3 +147,92 @@ def test_who_may_switch_full_power_on_from_a_phone_is_the_persons_alone_even_aga
     assert "solo la persona" in run(juego, "perfil", "revertir", str(n), "--por", "mejor apagarlo de nuevo")
     assert load_profile(juego).pleno.phone_on is True
     capsys.readouterr()
+
+
+def _data(repo):
+    return tomllib.loads((repo / "orq.toml").read_text(encoding="utf-8"))
+
+
+def _pending(repo):
+    return DecisionStore(load_profile(repo).state_dir / "decisions").pending()
+
+
+def test_a_whole_section_with_another_sensitive_value_is_the_persons_decision(juego, monkeypatch, capsys):
+    """T-082: what is sensitive is what changes inside, not the key the order names."""
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    before = (juego / "orq.toml").read_text(encoding="utf-8")
+    other_by = '{after = ["cierre-gate1", "cierre-gate15"], locks = ["main", "unity"], by = "person"}'
+    for n, args in enumerate([("cambiar", "integrate", other_by),
+                              ("cambiar", "integrate", '{locks = ["main"]}'),          # by disappears
+                              ("quitar", "integrate"),
+                              ("cambiar", "agents", '{author_rules = [], all_tools = true}'),
+                              ("cambiar", "project", '{name = "juego", never_read = ["x/**"], root = "otro"}')], 1):
+        assert run(juego, "perfil", *args, "--por", "la sección entera de una vez").startswith("ok 0")
+        assert len(_pending(juego)) == n, args
+    assert (juego / "orq.toml").read_text(encoding="utf-8") == before
+    assert "lo decide la persona" in capsys.readouterr().out
+    # the same sensitive values with another, not sensitive, one are applied
+    same_by = '{after = ["cierre-gate15"], locks = ["main"], by = "maestro"}'
+    assert run(juego, "perfil", "cambiar", "integrate", same_by, "--por", "cierre-gate15 ya cubre al otro").startswith("ok 0")
+    assert _data(juego)["integrate"] == {"after": ["cierre-gate15"], "locks": ["main"], "by": "maestro"}
+    assert len(_pending(juego)) == 5
+    capsys.readouterr()
+
+
+def test_taking_paths_out_of_never_read_is_the_persons_whatever_the_order(juego, monkeypatch, capsys):
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    assert run(juego, "perfil", "cambiar", "project.never_read", '["a/**", "b/**"]', "--por",
+               "son registros que no hace falta leer").startswith("ok 0")
+    assert not _pending(juego)                                      # adding never loosens
+    for args in [("cambiar", "project.never_read", '["a/**"]'), ("cambiar", "project", '{name = "juego"}')]:
+        run(juego, "perfil", *args, "--por", "ya no hace falta protegerlos")
+    assert len(_pending(juego)) == 2 and _data(juego)["project"]["never_read"] == ["a/**", "b/**"]
+    capsys.readouterr()
+
+
+def test_the_maestro_reverting_a_sensitive_change_is_the_persons_decision(juego, monkeypatch, capsys):
+    assert run(juego, "perfil", "cambiar", "integrate.by", '"person"', "--por", "lo integro yo esta semana").startswith("ok 0")
+    assert run(juego, "perfil", "cambiar", "integrate.locks", '["main"]', "--por", "unity ya no hace falta").startswith("ok 0")
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    assert run(juego, "perfil", "revertir", "1", "--por", "quiero volver a integrar yo").startswith("ok 0")
+    assert "lo decide la persona" in capsys.readouterr().out
+    assert _data(juego)["integrate"]["by"] == "person"
+    [decision] = _pending(juego)
+    assert decision.kind == "perfil" and "revertir el cambio 1" in decision.question
+    # one that touched nothing sensitive is applied
+    assert run(juego, "perfil", "revertir", "2", "--por", "unity vuelve a hacer falta").startswith("ok 0")
+    assert _data(juego)["integrate"]["locks"] == ["main", "unity"] and len(_pending(juego)) == 1
+    # answered by the person, the Maestro applies the undo
+    decision.answer, decision.state, decision.answered_by = "Aplicar", "answered", ""
+    DecisionStore(load_profile(juego).state_dir / "decisions").save(decision)
+    assert run(juego, "perfil", "aplicar", decision.id).startswith("ok 0")
+    assert _data(juego)["integrate"]["by"] == "maestro"
+    capsys.readouterr()
+
+
+def test_with_full_power_a_whole_section_is_applied_and_listed_as_still_in_force(juego, monkeypatch, capsys):
+    from orq.core import pleno
+
+    state = load_profile(juego).state_dir
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    pleno.turn_on(state, by="humano", hours=2, objective="todo")
+    assert run(juego, "perfil", "cambiar", "integrate", '{by = "person"}', "--por",
+               "esta semana integra la persona").startswith("ok 0")
+    assert _data(juego)["integrate"] == {"by": "person"} and not _pending(juego)
+    assert [r for r in pleno.records(state) if str(r.get("lasting", "")).startswith("perfil: integrate")]
+    capsys.readouterr()
+
+
+def test_an_approval_is_applied_once_and_does_not_bring_back_what_the_person_undid(juego, monkeypatch, capsys):
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    run(juego, "perfil", "cambiar", "integrate.by", '"person"', "--por", "esta semana integra la persona")
+    [decision] = _pending(juego)
+    decision.answer, decision.state, decision.answered_by = "Aplicar", "answered", ""
+    DecisionStore(load_profile(juego).state_dir / "decisions").save(decision)
+    assert run(juego, "perfil", "aplicar", decision.id).startswith("ok 0")
+    monkeypatch.delenv("ORQ_MODE")
+    assert run(juego, "perfil", "cambiar", "integrate.by", '"maestro"', "--por", "vuelve a integrar el Maestro").startswith("ok 0")
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    assert "ya está cerrada" in run(juego, "perfil", "aplicar", decision.id)
+    assert _data(juego)["integrate"]["by"] == "maestro"
+    capsys.readouterr()

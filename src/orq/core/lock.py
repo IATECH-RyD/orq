@@ -41,6 +41,34 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def pid_started(pid: int) -> float | None:
+    """When a process started, in the system's own units; ``None`` when it cannot be known. Only to compare it with
+    itself: a process id the system gave to another process has another start."""
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel32.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(t) for t in times)):
+                return None
+            return ((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7
+        finally:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return float(stat.rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 class InstanceLock:
     def __init__(self, path: Path) -> None:
         self.path = path

@@ -6,6 +6,7 @@
 
 import { h, s, add, clear, icon, nova, setText, setClass, fmtTokens, fmtMoney, fmtPct, fmtRemaining, shorten, plainWords, framed, reducedMotion } from '../dom.js';
 import { S, shownTickets, agentsOf, maestroAgent, waitingBySection } from '../state.js';
+import { splitRegistro } from '../actividad.js';
 import { labColor, labOfPool, ticketClass, ticketTone } from '../labs.js';
 import { labBadge, engineEl, modelEl, reqEl, whoLine, agentPill, updateAgentPill, ticketPill, kindLabel, bar, ageEl, button, waitBoxes } from '../ui.js';
 import { mergeSteps } from './ticket.js';
@@ -137,7 +138,10 @@ function maestroCard() {
 function lastText() {
   const events = S.conversation.events;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].kind === 'text' && events[i].agent_id === 'maestro') return (events[i].data || {}).text || '';
+    if (events[i].kind !== 'text' || events[i].agent_id !== 'maestro') continue;
+    // the last thing said to the person: the Maestro's log stays in «Actividad»
+    const { said } = splitRegistro((events[i].data || {}).text);
+    if (said) return said;
   }
   return '';
 }

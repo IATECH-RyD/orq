@@ -176,6 +176,66 @@ async def test_the_queue_starts_it_without_asking_for_the_authors_quota(repo, tm
     assert hub.mailbox.get("T-001").state == M.AWAITING_HUMAN
 
 
+# -- the author answered that the failure is not of its change ----------------------------------------------------------
+
+async def _answered_unrelated(repo: Path, tmp_path: Path, scenario: str) -> tuple[Hub, Scheduler, Ticket, Path]:
+    """The gate fails, orq gives it back to its author, and the author says it is not its change's fault."""
+    hub, scheduler, calls, flag = _project(repo, tmp_path)
+    hub.argv_factory = fake_argv({"autor": scenario})
+    ticket = hub.mailbox.get("T-001")
+    ticket.max_rounds = 2
+    hub.mailbox.save(ticket)
+    flag.write_text("x", encoding="utf-8")
+    failed = await scheduler.run_ticket("T-001")
+    assert failed.state == M.ESCALATED and failed.history[-1].note.startswith("el autor no pudo corregirlo")
+    assert _authors(failed) == 2 and failed.round == 1 and _runs(calls) == 1
+    flag.unlink()
+    return hub, scheduler, failed, calls
+
+
+async def test_an_author_that_touched_nothing_after_a_failed_gate_lets_its_gates_be_repeated(repo, tmp_path):
+    hub, scheduler, failed, calls = await _answered_unrelated(repo, tmp_path, "unrelated")
+    assert _ask(repo) == 0
+    final = await scheduler.run_ticket("T-001")
+    assert final.state == M.AWAITING_HUMAN, final.history[-1].note
+    assert _authors(final) == 2 and final.round == 1 and _runs(calls) == 2
+
+
+@pytest.mark.parametrize("scenario", ["unrelated_commits", "unrelated_dirty"])
+async def test_an_author_that_touched_something_before_saying_so_is_still_refused(repo, tmp_path, capsys, monkeypatch,
+                                                                               scenario):
+    # quoting orq's own words about the gate does not make it an escalation for a gate
+    monkeypatch.setenv("FAKE_SAYS", "la compuerta «t» falló por una prueba inestable")
+    hub, scheduler, failed, calls = await _answered_unrelated(repo, tmp_path, scenario)
+    # what it left uncommitted is cleared away by hand: it was still left half way
+    (Path(failed.worktree) / "intento.txt").unlink(missing_ok=scenario == "unrelated_dirty")
+    if scenario == "unrelated_commits":
+        git(Path(failed.worktree), "checkout", "--", "intento.txt")
+    assert "no escaló por una compuerta" in _refused(repo, capsys)
+
+
+async def test_a_commit_made_after_the_author_answered_is_not_checked_as_its_answer(repo, tmp_path, capsys):
+    hub, scheduler, failed, calls = await _answered_unrelated(repo, tmp_path, "unrelated")
+    folder = Path(failed.worktree)
+    (folder / "colado.txt").write_text("después\n", encoding="utf-8")
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", "después")
+    assert "no escaló por una compuerta" in _refused(repo, capsys)
+
+
+async def test_an_author_that_could_not_correct_what_a_reviewer_asked_is_still_refused(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("FAKE_VERDICT", json.dumps({"verdict": "REQUEST_CHANGES", "summary": "mal", "findings": [
+        {"severity": "blocker", "file": "trabajo.txt", "line": 1, "quote": "hecho", "problem": "está mal"}]}))
+    hub, scheduler, calls, flag = _project(repo, tmp_path, reviewed=True)
+    hub.argv_factory = fake_argv({"autor": "unrelated", "auditor": "verdict"})
+    ticket = hub.mailbox.get("T-001")
+    ticket.max_rounds = 2
+    hub.mailbox.save(ticket)
+    failed = await scheduler.run_ticket("T-001")
+    assert failed.state == M.ESCALATED and failed.history[-1].note.startswith("el autor no pudo corregirlo")
+    assert "no escaló por una compuerta" in _refused(repo, capsys)
+
+
 # -- the refusals ----------------------------------------------------------------------------------------------------
 
 def _refused(repo: Path, capsys) -> str:
@@ -241,14 +301,6 @@ def test_a_ticket_of_another_kind_is_refused(repo, capsys):
                               author=AgentReq(model="opus")))
     assert _ask(repo, "T-002") == 2
     assert "es un ticket research" in capsys.readouterr().err
-
-
-async def test_a_requeue_after_asking_for_the_gates_gives_the_author_its_turn(repo, tmp_path):
-    hub, scheduler, calls, flag = _project(repo, tmp_path)
-    await scheduler.run_ticket("T-001")
-    assert _ask(repo) == 0
-    assert cli.main(["ticket", "requeue", "T-001", "-C", str(repo)]) == 0
-    assert not hub.mailbox.get("T-001").gates_again
 
 
 def test_the_transitions_table_lets_the_queue_go_straight_to_the_gates():
@@ -476,6 +528,7 @@ async def test_a_requeue_after_the_order_launches_the_author(repo, tmp_path):
     await scheduler.run_ticket("T-001")
     assert _ask(repo) == 0
     assert cli.main(["ticket", "requeue", "T-001", "-C", str(repo)]) == 0
+    assert not hub.mailbox.get("T-001").gates_again
     final = await scheduler.run_ticket("T-001")
     assert _authors(final) == 2
 

@@ -11,13 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import git
+from conftest import deliver_notices, git
 
 from orq import cli
 from orq.adapters import agy as agy_adapter, claude as claude_adapter
 from orq.adapters.base import MAESTRO_ONLY, PERSON_ONLY
 from orq.config import load_profile
-from orq.core import catalog, deliveries, evaluacion, exploracion, gitops, maestro as maestro_mod, models as M, reassign as R
+from orq.core import avisos, catalog, deliveries,evaluacion, exploracion, gitops, maestro as maestro_mod, models as M, reassign as R
 from orq.core.autopilot import set_autopilot
 from orq.core.hub import Hub
 from orq.core.mailbox import Mailbox
@@ -657,8 +657,7 @@ async def test_autopilot_on_notifies_maestro_after_days_including_started_ticket
 
     scheduler.tick()
     scheduler.tick()                                # second tick must not duplicate
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    await deliver_notices(hub, after=avisos.MAX_WAIT_S + 60)    # a suggestion is not urgent
 
     assert len(maestro.sent) == 1
     msgs = {msg.split()[3]: (msg, kind) for msg, kind in maestro.sent}
@@ -706,7 +705,7 @@ async def test_autopilot_off_puts_quota_reassign_in_te_esperan_after_days_withou
     _make_ticket(repo, "T-003", state=M.PAUSED_QUOTA, runs=[], history_ts=one_hour_ago)
 
     scheduler.tick()
-    await asyncio.sleep(0)
+    await deliver_notices(hub, after=avisos.MAX_WAIT_S + 60)
     assert maestro.sent == []                       # autopilot off: Maestro is NOT alerted
 
     tickets = {t["id"]: t for t in bridge.snapshot()["tickets"]}

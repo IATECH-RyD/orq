@@ -76,6 +76,8 @@ PARAMS: dict = {
     # has no band), and not taking more than this times the minutes
     "saving": 0.20,
     "latency_ratio": 1.5,
+    # the minutes of a run leave out what it waited in the queue of a lock: that is not its model's doing
+    "minutes_without_lock_wait": True,
     # Wilson interval at 90 %
     "z": 1.645,
     # a reviewer whose dismissed blocking findings are at least this share of its blocking ones raised a false alarm
@@ -174,8 +176,9 @@ def run_cost(engine: str, model: str, cost_usd: float, ok: bool | None, uncached
     if engine == "claude":
         if cost_usd and cost_usd > 0:
             return Cost(float(cost_usd), float(cost_usd), {"real"})
-        # a run that died (a timeout) reports nothing, though it spent: v1 counted it as 0 $ real
-        return Cost(0.0, None, {"incompleto"}) if ok is False else Cost(0.0, 0.0, {"real"})
+        # a run that died (a timeout), or was cut while it waited for a lock (``ok`` None), reports nothing, though it
+        # spent: v1 counted it as 0 $ real
+        return Cost(0.0, 0.0, {"real"}) if ok else Cost(0.0, None, {"incompleto"})
     price = PRICES.get(family(model))
     if engine == "agy" and price:
         estimate = (uncached * price[0] + (written + thinking) * price[1] + cache * price[2]) / 1_000_000
@@ -195,7 +198,7 @@ class RunFact:
     effort: str | None
     role: str
     agent_id: str
-    minutes: float
+    minutes: float              # without what it waited for a lock
     uncached: int               # read, without what came from the cache
     cache: int
     written: int
@@ -264,7 +267,8 @@ def run_facts(ticket: M.Ticket, usage: dict[str, dict] | None = None) -> list[Ru
                 thinking = 0                        # already inside Claude's output
         cost = run_cost(run.engine, run.model, run.cost_usd, run.ok, uncached, written, cache, thinking)
         weighted = uncached + p["wt_cache"] * cache + p["wt_written"] * (written + thinking)
-        minutes = round(((run.ended or run.started) - run.started) / 60, 2)
+        waited = run.lock_wait_s if p["minutes_without_lock_wait"] else 0.0
+        minutes = round(max(0.0, (run.ended or run.started) - run.started - waited) / 60, 2)
         out.append(RunFact(kind=_run_kind(ticket, run), label=label_of(run.engine, run.model, run.effort),
                            engine=run.engine, model=run.model, effort=run.effort, role=run.role, agent_id=run.agent_id,
                            minutes=minutes, uncached=uncached, cache=cache, written=written, thinking=thinking,
@@ -276,7 +280,7 @@ def run_facts(ticket: M.Ticket, usage: dict[str, dict] | None = None) -> list[Ru
 def escalation_causes(ticket: M.Ticket) -> list[str]:
     """Why it stopped each time it escalated, from orq's own messages (core/scheduler.py)."""
     out = []
-    for item in ticket.history:
+    for item in ticket.events:
         if item.state != M.ESCALATED or (item.note or "").startswith(M.GATES_AGAIN_NOTE):
             continue        # a repetition of its gates that failed again stopped for the person, not for its author
         low = (item.note or "").lower()
@@ -331,7 +335,7 @@ def rework_count(ticket: M.Ticket, verdicts: list[dict]) -> int:
     counted once, and it held dismissed false alarms against the author.)"""
     asked = sum(1 for v in verdicts if v["verdict"] == "REQUEST_CHANGES" and v["blocking"] - v["dismissed"] > 0)
     # a repetition of its gates (orq ticket compuertas) is no turn of its author: not a correction
-    gates = sum(len(_GATE_FAIL.findall(h.note or "")) for h in ticket.history
+    gates = sum(len(_GATE_FAIL.findall(h.note or "")) for h in ticket.events
                 if not (h.note or "").startswith(M.GATES_AGAIN_NOTE))
     return asked + gates
 
@@ -340,7 +344,7 @@ def ticket_facts(ticket: M.Ticket, diff: dict | None = None, usage: dict[str, di
     """Everything the metrics read about one ticket. ``diff`` stands in for ``ticket.diff`` when that was not
     recorded (tickets from before orq 0.7.1, measured afterwards from git)."""
     verdicts = verdict_facts(ticket)
-    closed = ticket.history[-1].ts if ticket.history else ticket.updated
+    closed = ticket.events[-1].ts if ticket.events else ticket.updated
     return {
         "ticket": ticket.id, "kind": ticket.kind, "group": GROUP_BY_KIND.get(ticket.kind, ticket.kind),
         "state": ticket.state, "created": ticket.created, "closed": closed,

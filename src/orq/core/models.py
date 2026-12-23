@@ -209,6 +209,14 @@ class RunRecord(BaseModel):
     round: int | None = None
     #: estimated size of what orq handed the agent: its brief plus the files it was told to read
     brief_tokens: int = 0
+    #: what the run's last model call read, cache included: the context its session had when it ended. Claude and
+    #: agy report it; 0 when the engine does not (codex) or the run is older than this field. ``[limits] fresh_correction_at``
+    context_tokens: int = 0
+    #: an author's correction that started in a clean session with a handoff instead of resuming its conversation,
+    #: because that conversation had grown past ``[limits] fresh_correction_at`` (core/scheduler.py)
+    fresh: bool = False
+    #: seconds of it spent in the queue of a lock (``orq lock reserve --wait``), which do not count against its time
+    lock_wait_s: float = 0.0
     note: str = ""
 
 
@@ -217,6 +225,10 @@ class HistoryItem(BaseModel):
     state: str
     by: str = "orq"
     note: str = ""
+    #: a remark added to the history that is neither a move nor something that happened in that state (a widened
+    #: scope, ``orq ticket alcance``): whoever reads the history to know why the ticket is where it is skips it
+    #: (``Ticket.events``), so it never hides the escalation or the failed gate before it
+    aside: bool = False
 
 
 class Ticket(BaseModel):
@@ -237,6 +249,8 @@ class Ticket(BaseModel):
     #: named locks the ticket holds while it runs (unity, adb, phone...): it waits until they are free
     locks: list[str] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
+    #: each change of the criteria after the ticket was created (orq ticket criterios): at, by, motivo
+    criteria_changes: list[dict] = Field(default_factory=list)
     #: model that wrote the thing under review, when it is not ``author``
     reviewed_model: str | None = None
     #: an audit_only or spec_review created with ``--mismo-laboratorio`` (no other lab was available): it runs with
@@ -282,6 +296,9 @@ class Ticket(BaseModel):
     #: what the last gate pass proved, per gate (core/evidencia.py), for the reviewer
     evidence: list[dict] = Field(default_factory=list)
     evidence_skipped: list[str] = Field(default_factory=list)
+    #: every gate of this ticket that failed and passed when run again (``retry_cmd``, core/reintento.py): gate,
+    #: tests that failed, where (the ticket's gates or the integration's) and when. Kept across passes
+    unstable: list[dict] = Field(default_factory=list)
     #: default gates this ticket does not run (a validator that writes tests before the code)
     skip_gates: list[str] = Field(default_factory=list)
     #: what the ticket may spend in all, in dollars (0: the profile's [limits] ticket_budget_usd)
@@ -294,6 +311,12 @@ class Ticket(BaseModel):
     verdicts: list[dict] = Field(default_factory=list)
     result_summary: str = ""
     depends_on_decisions: list[str] = Field(default_factory=list)
+    #: tickets that must be resolved before this one starts (``--despues-de``, core/despues.py)
+    after: list[str] = Field(default_factory=list)
+    #: what was already said about those that will not get there: ``T-NNN`` (the person), ``maestro:T-NNN``
+    after_told: list[str] = Field(default_factory=list)
+    #: of ``after``, what it still waits for, as whoever shows it found it (core/despues.annotate); never saved
+    waits_on: list[str] = Field(default_factory=list, exclude=True)
     runs: list[RunRecord] = Field(default_factory=list)
     #: what an asset ticket generates
     asset: AssetSpec | None = None
@@ -312,6 +335,10 @@ class Ticket(BaseModel):
     #: its next pass runs only its gates, on its branch as it is, without a turn of its author nor a round
     #: (``orq ticket compuertas``, core/compuertas.py); the scheduler clears it when it takes the ticket
     gates_again: bool = False
+    #: an author's correction in a clean session that was launched and whose run is not on record yet
+    #: (``[limits] fresh_correction_at``): ``{"why", "read", "at"}``. Saved before launching and cleared once its run
+    #: is recorded with its session; if orq closes in between, the next author turn still gets ``why``
+    fresh_pending: dict | None = None
     #: the commit it became, once integrated
     merged_commit: str | None = None
     #: the steps of the integration running now (or the last one), for whoever watches it:
@@ -334,11 +361,24 @@ class Ticket(BaseModel):
             self.same_lab_audit = False
         return self
 
+    @property
+    def events(self) -> list[HistoryItem]:
+        """The history without the remarks set aside (``HistoryItem.aside``): what happened to the ticket."""
+        return [h for h in self.history if not h.aside]
+
+    @property
+    def last_note(self) -> str:
+        """The note of the last thing that happened to it, "" with no history."""
+        events = self.events
+        return (events[-1].note or "") if events else ""
+
     def waiting_for(self, lock_wait: str = "", position: int = 0) -> dict | None:
         """Why the ticket waits, in plain words («Te espera» alone meant too many things), and the one action
         that moves it on: ``{"kind", "label", "action"}``; None when nothing waits.
         ``lock_wait`` is what the scheduler says it waits for (a lock), if anything."""
-        last = (self.history[-1].note if self.history else "") or ""
+        last = self.last_note
+        if self.waits_on:
+            return {"kind": "after", "label": "Espera a " + ", ".join(self.waits_on), "action": ""}
         if self.state == MERGING:
             return {"kind": "integrating", "label": "Integrando" + (f" (esperando {lock_wait})" if lock_wait else ""),
                     "action": ""}

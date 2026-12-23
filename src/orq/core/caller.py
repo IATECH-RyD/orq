@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .. import paths
 from ..adapters.base import MODE_MAESTRO, PERSON_ONLY
 
 PERSON = "humano"
@@ -59,8 +60,18 @@ def _inside(folder: Path, cwd: Path) -> bool:
     return cwd == folder or folder in cwd.parents
 
 
+def _own_folder(cwd: Path) -> Path | None:
+    """The ``state/<project>/worktrees`` ``cwd`` would be in, whatever the project: told without reading any profile."""
+    try:
+        states = (paths.data_dir() / "state").resolve()
+        return states / cwd.relative_to(states).parts[0] / "worktrees"
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def who(state_dir: Path | None = None, work_folders: list[str] | None = None) -> str:
-    """``humano``, ``maestro`` or ``agente:<role>``."""
+    """``humano``, ``maestro`` or ``agente:<role>``. ``work_folders``: where the project has its tickets' folders
+    (``worktrees.bases``: ``[worktrees] dir`` may be anywhere); orq's own are looked at always."""
     mode = os.environ.get("ORQ_MODE", "")
     role = os.environ.get("ORQ_ROLE", "") or "agente"
     if mode == MODE_MAESTRO:
@@ -74,6 +85,9 @@ def who(state_dir: Path | None = None, work_folders: list[str] | None = None) ->
     folders = [Path(f) for f in work_folders or [] if f]
     if state_dir is not None:
         folders.append(state_dir / "worktrees")
+    own = _own_folder(cwd)
+    if own is not None:
+        folders.append(own)
     if any(_inside(folder, cwd) for folder in folders):
         return "agente:carpeta de un ticket"
     return PERSON
@@ -106,6 +120,36 @@ def pendientes_refusal(action: str, who: str) -> str | None:
                 f"o vacíala (`orq pendientes limpiar`).")
     return (f"`orq pendientes {action}` no lo ejecuta un agente de un ticket: la lista de lo que le toca a la persona "
             f"la publica el Maestro y la marca ella. Si algo le toca a la persona, dilo en tu entrega.")
+
+
+def alcance_refusal(who: str) -> str | None:
+    """Why this caller may not widen a ticket's scope (``orq ticket alcance``, core/alcance.py), or None if it may:
+    the person and the Maestro may, an agent of a ticket never does (it would be giving itself permission)."""
+    if who in (PERSON, MAESTRO):
+        return None
+    return ("un agente de un ticket no amplía el alcance de ningún ticket: si te falta un archivo, dilo en tu entrega "
+            "con cuál y para qué.")
+
+
+def criterios_refusal(who: str) -> str | None:
+    """Why this caller may not see or change a ticket's criteria (``orq ticket criterios``, core/criterios.py), or
+    None if it may: the person and the Maestro may, an agent of a ticket never does (it would be choosing what it is
+    judged by)."""
+    if who in (PERSON, MAESTRO):
+        return None
+    return ("un agente de un ticket no toca los criterios de ningún ticket: si uno no se puede cumplir o sobra, dilo en "
+            "tu entrega con cuál y por qué.")
+
+
+def publicar_refusal(who: str, pleno: bool = False) -> str | None:
+    """Why this caller may not publish the project's branch (``orq publicar``, core/publicar.py), or None if it may:
+    the person always; the Maestro only with full power on (core/pleno.py); an agent of a ticket never."""
+    if who == PERSON or (who == MAESTRO and pleno):
+        return None
+    if who == MAESTRO:
+        return ("`orq publicar` es de la persona: el Maestro solo publica con el poder pleno activo. Dile en tu "
+                "respuesta qué queda sin publicar, o deja una decisión (orq decision ask).")
+    return "un agente de un ticket no publica nada: deja tu trabajo en tu rama y dilo en tu entrega."
 
 
 def kept_by_person(command: str) -> bool:

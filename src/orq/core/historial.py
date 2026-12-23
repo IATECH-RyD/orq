@@ -197,7 +197,7 @@ def scan_project(folder: Path) -> ProjectReport:
                 report.findings.append(Finding(
                     "research-escritor", report.name, tid,
                     f"research (solo lee) que pedía: {', '.join(words[:6])}"))
-        history = ticket.get("history") or []
+        history = [h for h in ticket.get("history") or [] if not h.get("aside")]
         last = history[-1] if history else {}
         if ticket.get("state") in ("ESCALATED", "FAILED") and last:
             kind = "escalado" if ticket.get("state") == "ESCALATED" else "fallido"

@@ -18,15 +18,15 @@ from pathlib import Path
 from typing import Protocol
 
 from ..config import MaestroSpec
-from ..core import artefactos, deliveries, events as E, models as M, notices, worktrees
+from ..core import artefactos, deliveries, despues, events as E, models as M, notices, worktrees
 from ..core.events import Ev
 from ..core.hub import Hub, LaunchRefused
 from ..core.labs import lab_name, lab_of
 from ..core.mailbox import MailboxError
-from ..core.maestro import MAESTRO_ID, MaestroSession
+from ..core.maestro import MAESTRO_ID, MaestroSession, split_registro
 from ..core.quota import POOL_LABEL
 from . import VERSION
-from .devices import Device, Gate, Refused
+from .devices import BookError, Device, Gate, Refused, take_notices
 
 #: events that are noise on a phone, or that carry account details
 QUIET = frozenset({E.USAGE, E.STDERR, E.RATE_LIMIT})
@@ -37,8 +37,12 @@ LONG = 4000
 SAID = 60_000
 #: the events whose ``text`` is something said
 SAYING = frozenset({E.USER, E.TEXT, E.RESULT})
-#: the whole snapshot stays under this many bytes, dropping the oldest of the conversation first
+#: the whole snapshot stays under this many bytes (``fit_conversation`` says what goes first)
 SNAPSHOT_BYTES = 400_000
+#: a picture of the conversation brings its last events (what «Actividad» reads) and, however far back they are, its
+#: last messages (what the chat shows): after hours of orders the events alone would hold two or three of them
+EVENTS_KEPT = 120
+MESSAGES_KEPT = 60
 #: states that mean "this waits for you"
 NEEDS_HUMAN = (M.AWAITING_HUMAN, M.ESCALATED, M.INTERRUPTED, M.FAILED)
 #: ticket states that are told to a phone that is not looking, and as what
@@ -131,6 +135,71 @@ def event_view(ev: Ev) -> dict:
     return data
 
 
+#: what a line of the transcript is to the phone, and the order it is left out in when a picture does not fit
+SUMMARY, ACTIVITY, MESSAGE = 0, 1, 2
+
+
+def ranks(events: list[Ev]) -> list[int]:
+    """For each event, whether the chat shows it as a message (the person's and the Maestro's to them: the same
+    reading as ``createSorter`` in relay/web/actividad.js), a hand-over summary, or anything else."""
+    out, summarising, opening = [], False, False
+    for ev in events:
+        rank = ACTIVITY
+        if ev.kind == E.USER:
+            internal = ev.data.get("internal")
+            if not internal:
+                summarising, rank = False, MESSAGE
+            summarising = summarising or internal == "relevo"
+            opening = opening or internal == "apertura"
+        elif ev.kind == E.TEXT and not ev.parent:
+            text = str(ev.data.get("text") or "")
+            if summarising:
+                rank = SUMMARY
+            elif opening and re.fullmatch(r"\s*listo\.?\s*", text, re.IGNORECASE):
+                opening = False
+            elif split_registro(text)[0]:
+                rank = MESSAGE
+        elif ev.kind in (E.RESULT, E.EXIT):
+            summarising = opening = False
+        out.append(rank)
+    return out
+
+
+def conversation_window(transcript: list[Ev]) -> tuple[list[Ev], list[int]]:
+    """What a picture of the conversation brings, in the order it happened, and the rank of each: the last
+    ``EVENTS_KEPT`` events and, before them, what is missing of the last ``MESSAGES_KEPT`` messages (with what was
+    published for the person in between, which the chat shows too)."""
+    events = [ev for ev in transcript if ev.kind not in QUIET and ev.kind != E.TEXT_DELTA]
+    rank = ranks(events)
+    start = max(0, len(events) - EVENTS_KEPT)
+    messages = [i for i, r in enumerate(rank) if r == MESSAGE][-MESSAGES_KEPT:]
+    keep = {i for i in messages if i < start}
+    if keep:
+        keep |= {i for i in range(messages[0], start) if events[i].kind == E.STATUS and events[i].data.get("artifact")}
+    # the events kept may begin inside a hand-over: without the request the phone would take the summary for a message
+    for i in range(start - 1, -1, -1):
+        if events[i].kind in (E.USER, E.RESULT, E.EXIT):
+            if events[i].kind == E.USER and events[i].data.get("internal") == "relevo":
+                keep.add(i)
+            break
+    chosen = sorted(keep) + list(range(start, len(events)))
+    return [events[i] for i in chosen], [rank[i] for i in chosen]
+
+
+def fit_conversation(events: list[dict], rank: list[int], room: int) -> list[dict]:
+    """``events`` within ``room`` bytes of JSON. What is not the conversation goes first (a hand-over summary before
+    its request), the oldest first; messages only when nothing else is left."""
+    sizes = [len(json.dumps(ev, ensure_ascii=False).encode("utf-8")) + 2 for ev in events]     # 2: ", "
+    over = sum(sizes) - room
+    drop = set()
+    for i in sorted(range(len(events)), key=lambda i: (rank[i], i)):
+        if over <= 0:
+            break
+        drop.add(i)
+        over -= sizes[i]
+    return [ev for i, ev in enumerate(events) if i not in drop]
+
+
 def agent_view(view, now: float, stall_s: float) -> dict:
     lab = view.lab
     return {
@@ -203,7 +272,8 @@ def ticket_summary(ticket: M.Ticket, state_dir: Path, files: int | None = None, 
         "merge_requested": ticket.merge_requested,
         # the summary carries an integration only while it is asked for or running; the full ticket, always
         "merge": merge if merge and merge["phase"] != "ended" else None,
-        "note": slim(ticket.history[-1].note, 240) if ticket.history else "",
+        # one that goes after another says so where the note goes (core/despues.py)
+        "note": slim(despues.line(ticket.waits_on) or ticket.last_note, 240),
         # why it waits and the one action that moves it on (models.Ticket.waiting_for)
         "waiting_for": ticket.waiting_for(waiting, position) or quota_alt,
         "updated": round(ticket.updated, 1),
@@ -429,6 +499,8 @@ class Bridge:
         self._tickets_seen: dict[str, tuple[float, M.Ticket, int]] = {}
         #: the phone said something and may have stopped looking: tell it when the Maestro answers
         self._owes_reply = False
+        #: the last thing the Maestro said to the person in the turn under way (its log lines apart)
+        self._turn_said = ""
         self.online = False
         self.watchers: set[str] = set()
         self.logs: dict[str, deque] = {}
@@ -474,10 +546,13 @@ class Bridge:
         key = ev.agent_id or "orq"
         if ev.kind != E.TEXT_DELTA:
             self.logs.setdefault(key, deque(maxlen=200)).append(event_view(ev))
-        if ev.kind == E.RESULT and ev.agent_id == MAESTRO_ID and not ev.parent and self._owes_reply:
-            self._owes_reply = False
-            if not self.watchers:
-                self._tell(notices.for_reply(str(ev.data.get("text") or "")), stamp=str(int(ev.ts)))
+        if ev.agent_id == MAESTRO_ID and not ev.parent:
+            if ev.kind == E.TEXT:
+                self._turn_said = split_registro(str(ev.data.get("text") or ""))[0] or self._turn_said
+            elif ev.kind == E.RESULT:
+                self._answered(ev)
+            elif ev.kind == E.EXIT:
+                self._turn_said = ""        # a turn cut short: what it said is not the next one's
         if not self.watchers or not self.online:
             return
         if ev.kind == E.TEXT_DELTA and self._pending:
@@ -489,6 +564,21 @@ class Bridge:
         self._pending.append({"t": "ev", "ev": item})
         if self._flush is None:
             self._flush = asyncio.get_running_loop().call_later(0.1, self._flush_events)
+
+    def _answered(self, ev: Ev) -> None:
+        """A turn of the Maestro's ended: if the phone waits for an answer and nobody looks, it is told. A turn that
+        only wrote its log (``[registro]``) answered nothing: no notice, and the answer is still owed."""
+        seen, self._turn_said = self._turn_said, ""
+        if not self._owes_reply:
+            return
+        said, log = split_registro(str(ev.data.get("text") or ""))
+        if log and not said:
+            said = seen
+            if not said:
+                return
+        self._owes_reply = False
+        if not self.watchers:
+            self._tell(notices.for_reply(said), stamp=str(int(ev.ts)))
 
     def _flush_events(self) -> None:
         self._flush = None
@@ -532,7 +622,8 @@ class Bridge:
 
     def _tickets(self) -> list[dict]:
         tickets = sorted(self._all_tickets(), key=lambda pair: pair[0].id)
-        closed = sorted((p for p in tickets if p[0].state in M.TERMINAL_STATES), key=lambda p: p[0].updated)[-20:]
+        despues.annotate(self.hub.profile, self.hub.mailbox, [t for t, _ in tickets])
+        closed =sorted((p for p in tickets if p[0].state in M.TERMINAL_STATES), key=lambda p: p[0].updated)[-20:]
         shown = [p for p in tickets if p[0].state not in M.TERMINAL_STATES] + closed
         waits = self._waits()
         queue = [t.id for t, _ in sorted((p for p in tickets if p[0].state == M.AWAITING_HUMAN and p[0].merge_requested),
@@ -615,17 +706,19 @@ class Bridge:
                 self._spend = (now, self._spend[1], self._spend[2])
         return {"project": round(self._spend[1], 2), "all": round(self._spend[2], 2)}
 
-    def _conversation_view(self) -> dict | None:
+    def _conversation_view(self) -> tuple[dict, list[int]] | None:
+        """The picture of the conversation, not yet cut to size, and the rank of each of its events."""
         session = self.host.maestro
         if session is None:
             return None
         talk = session.conversation
         try:
-            past = self.hub.conversations.events(talk.id, limit=120)
+            # the whole transcript: how far back the last messages are depends on how much was run in between
+            past = self.hub.conversations.events(talk.id)
         except Exception:
             past = []
-        return {"id": talk.id, "title": slim(talk.title, 200),
-                "events": [event_view(ev) for ev in past if ev.kind not in QUIET and ev.kind != E.TEXT_DELTA]}
+        events, rank = conversation_window(past)
+        return {"id": talk.id, "title": slim(talk.title, 200), "events": [event_view(ev) for ev in events]}, rank
 
     def parts(self, now: float | None = None) -> dict:
         """Everything but the conversation, as the phone holds it."""
@@ -715,14 +808,17 @@ class Bridge:
     def snapshot(self, now: float | None = None) -> dict:
         now = now or time.time()
         parts = self.parts(now)
-        talk = self._conversation_view()
+        view = self._conversation_view()
+        talk, rank = view if view else (None, [])
         from .session import session_title
 
         shot = {"t": "snapshot", "v": VERSION, "at": round(now, 1),
                 "project": {"name": self.hub.profile.name, "title": session_title(self.hub.profile)}, **parts,
                 "conversation": talk}
-        while talk and talk["events"] and len(json.dumps(shot, ensure_ascii=False).encode("utf-8")) > SNAPSHOT_BYTES:
-            del talk["events"][: max(1, len(talk["events"]) // 4)]
+        if talk:
+            events, talk["events"] = talk["events"], []
+            room = SNAPSHOT_BYTES - len(json.dumps(shot, ensure_ascii=False).encode("utf-8"))
+            talk["events"] = fit_conversation(events, rank, room)
         return shot
 
     # -- the clock ---------------------------------------------------------------
@@ -758,7 +854,7 @@ class Bridge:
         for ticket, _ in self._all_tickets():
             states[ticket.id] = ticket.state
             if self._ticket_states.get(ticket.id) != ticket.state and ticket.state in NOTICES:
-                note = ticket.history[-1].note if ticket.history else ""
+                note = ticket.last_note
                 notice = notices.for_ticket(ticket, note)
                 if notice is not None:
                     self._tell(notice, stamp=str(int(ticket.updated)))
@@ -782,7 +878,10 @@ class Bridge:
     def tick(self, now: float | None = None) -> None:
         """Called about once a second by whoever runs the session."""
         now = now or time.time()
-        if self.gate.changed():
+        for said in take_notices():
+            self.hub.note(said)
+        # asked only while there is a relay to tell: a change made without one stays owed
+        if self.online and self.gate.changed():
             self._spawn(self._redeclare())
         if not self.online:
             return
@@ -795,9 +894,11 @@ class Bridge:
         if talk != self._conversation:
             self._conversation = talk
             self._dirty, self._snapshot_at = True, 0.0
-            view = self._conversation_view()
-            if view is not None and self.watchers:
-                self._send("*", {"t": "conversation", **view})
+            view = self._conversation_view() if self.watchers else None
+            if view is not None:
+                talk_view, rank = view
+                talk_view["events"] = fit_conversation(talk_view["events"], rank, SNAPSHOT_BYTES)
+                self._send("*", {"t": "conversation", **talk_view})
         parts = self.parts(now)
         changed = {}
         for key, value in parts.items():
@@ -848,7 +949,7 @@ class Bridge:
                 self.send_snapshot(dev)
         elif kind in ("paired", "paired_list"):
             paired = item.get("paired") if kind == "paired_list" else [item]
-            done = self.gate.book.promote(paired or [])
+            done = self.gate.promote(paired or [])
             for device in done:
                 self.hub.note(f"Teléfono emparejado: {device.name} ({device.id}). `orq rc devices` los lista.")
             if done:
@@ -866,9 +967,12 @@ class Bridge:
             return
         try:
             answer = await asyncio.to_thread(self._redeclare_now)
+        except BookError:
+            self.gate.announce_again()          # the device file was busy: the relay has not been told
+            return
         except Exception:
             return
-        done = self.gate.book.promote((answer or {}).get("paired") or [])
+        done = self.gate.promote((answer or {}).get("paired") or [])
         for device in done:
             self.hub.note(f"Teléfono emparejado: {device.name} ({device.id}).")
 
@@ -1024,6 +1128,7 @@ class Bridge:
 
     async def _op_ticket_get(self, order: dict, device: Device) -> dict | None:
         ticket = self._ticket(order)
+        despues.annotate(self.hub.profile, self.hub.mailbox, [ticket])
         full = ticket_full(ticket, self.hub.state_dir, self._waits().get(ticket.id, ""),
                            quota_alt=self._quota_alt(ticket))
         # what it may spend and where that comes from («4 $ × 3 por L»): core/presupuesto.py
@@ -1037,9 +1142,18 @@ class Bridge:
             raise Stop(f"{ticket.id} está {ticket.state_label()}: eso no se puede hacer ahora.")
 
     async def _op_ticket_approve(self, order: dict, device: Device) -> dict | None:
+        """The same as ``orq ticket approve``: work not integrated yet is not closed, and the answer says so."""
+        from ..core import aprobar
+
         ticket = self._ticket(order)
         self._allowed(ticket, "approve")
-        self.hub.mailbox.transition(ticket.id, M.DONE, f"aprobado por la persona desde {device.name}", by="humano")
+        try:
+            left_out = await asyncio.to_thread(aprobar.unintegrated, self.hub.profile, ticket)
+            done = aprobar.approve(self.hub.profile, self.hub.mailbox, ticket.id,
+                                   f"aprobado por la persona desde {device.name}", by="humano", left_out=left_out)
+        except aprobar.Refused as exc:
+            raise Stop(str(exc)) from exc
+        return None if done.closed else {"text": done.text}
 
     async def _op_ticket_resolve(self, order: dict, device: Device) -> dict | None:
         """The person sets aside a finding of the last round, whatever its severity, with a reason."""
@@ -1131,12 +1245,13 @@ class Bridge:
         leave_note(self.hub.state_dir, ticket.id, self._text(order, "text", 6000), by="humano")
 
     async def _op_ticket_integrate(self, order: dict, device: Device) -> dict | None:
-        from ..core import integrate
+        from ..core import aprobar, integrate
 
         ticket = self._ticket(order)
         try:
-            target = integrate.request(self.hub.profile, self.hub.mailbox, ticket.id, by="humano",
-                                       accept_changes=order.get("accept_changes") is True)
+            # its early look may run the project's commit-msg hook: out of the session's loop
+            target = await asyncio.to_thread(integrate.request, self.hub.profile, aprobar.Unmoved(self.hub.mailbox),
+                                             ticket.id, by="humano", accept_changes=order.get("accept_changes") is True)
         except integrate.Stop as exc:
             raise Stop(str(exc)) from exc
         self.hub.note(f"{ticket.id}: integración pedida desde {device.name}; orq fusiona en {target}, pasa las compuertas "
@@ -1153,18 +1268,7 @@ class Bridge:
         decision.answer, decision.state = answer, "answered"
         self.hub.decisions.save(decision)
         self.hub.note(f"Decisión {decision.id} contestada desde {device.name}: {slim(answer, 200)}")
-        if self.host.maestro is not None and decision.kind != "permiso":
-            self._spawn(self._quietly(
-                f"[aviso de orq] La persona contestó la decisión {decision.id} («{decision.question}»): {answer}"))
-
-    async def _quietly(self, text: str) -> None:
-        session = self.host.maestro
-        if session is None:
-            return
-        try:
-            await session.send(text, internal="aviso")
-        except LaunchRefused as exc:
-            self.hub.note(f"El Maestro no arrancó: {exc}")
+        self.hub.avisos.decision_answered(decision, answer)
 
     # agents
 

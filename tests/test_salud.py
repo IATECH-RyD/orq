@@ -20,7 +20,7 @@ def test_a_lock_held_by_a_ticket_that_does_nothing_with_it_is_pointed_out(repo):
         assert any("«unity»" in p.text and "T-005" in p.text for p in problems)
     finally:
         locks.release("unity")
-    locks.reserve("phone", "ci", "pruebas en el teléfono")
+    locks.reserve("phone", "ci", "pruebas en el teléfono", project=profile.name)
     try:
         later = time.time() + salud.LOCK_LONG_S + 60
         assert any("«phone»" in p.text and "min tomado por ci" in p.text for p in salud.outside_checks(hub.state_dir, profile.name, later))

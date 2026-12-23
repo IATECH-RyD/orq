@@ -6,13 +6,17 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
+from conftest import deliver_notices
 from test_sessions import NEON, OPUS, heard, messages, new_hub, say  # noqa: F401  (heard is a fixture)
 
-from orq import __version__, paths
-from orq.config import MaestroSpec
-from orq.core import models as M, novedades, selfupdate
+from orq import __version__, cli, paths
+from orq.config import MaestroSpec, load_profile
+from orq.core import eventos, models as M, novedades, selfupdate
 from orq.core.maestro import MaestroSession
 from orq.core.mailbox import Mailbox
+from orq.core.scheduler import Scheduler
 
 NEWS = """# Novedades
 
@@ -225,3 +229,112 @@ def test_the_app_is_left_for_the_person_when_the_maestro_asked_for_the_update(tm
     assert [entry[0] for entry in log] == ["stop", "reinstall", "reopen"]          # no "app"
     pending = [n for n in status["notes"] if "0.5.6" in n]
     assert pending and "pendiente" in pending[0] and "orq rc app" in pending[0], status["notes"]
+
+
+# -- the Maestro that launched it is woken (T-062) ----------------------------------------
+
+def _as_maestro_of(monkeypatch, repo) -> None:
+    monkeypatch.setenv("ORQ_MODE", "maestro")
+    monkeypatch.setenv("ORQ_PROJECT", str(repo))
+
+
+def test_the_maestro_that_asked_finds_the_result_in_its_inbox_after_its_session_was_closed(repo, tmp_path, monkeypatch):
+    state = load_profile(repo).state_dir
+    log: list = []
+    _fake_worker(monkeypatch, log)
+    monkeypatch.setattr(eventos, "post", lambda where, text, sender: log.append(("post", where, sender, text)))
+    _as_maestro_of(monkeypatch, repo)
+    status = selfupdate.run_worker(selfupdate.Plan(repo=str(tmp_path), sessions=[_session(tmp_path)]), sleep=lambda _: None)
+    assert [entry[0] for entry in log] == ["stop", "reinstall", "reopen", "post"]
+    _, where, sender, text = log[-1]
+    assert where == state and sender == "orq" and status["ok"]
+    assert "terminó bien" in text and "9.9.9" in text and "abc1234" in text and "Actualizado a orq 9.9.9." in text
+
+
+def test_the_maestro_is_told_too_when_the_update_did_not_happen(repo, tmp_path, monkeypatch):
+    log: list = []
+    _fake_worker(monkeypatch, log)
+    _as_maestro_of(monkeypatch, repo)
+    s = _session(tmp_path)
+    Mailbox(Path(s.state_dir) / "mailbox").create(M.Ticket(id="T-001", title="x", brief="b", state=M.MERGING))
+    selfupdate.run_worker(selfupdate.Plan(repo=str(tmp_path), sessions=[s], wait_min=0), sleep=lambda _: None)
+    [letter] = eventos.take(load_profile(repo).state_dir)
+    assert "no se completó" in letter["text"] and "integrando T-001" in letter["text"]
+
+
+@pytest.mark.parametrize("mode", [None, "author", "gate"])
+def test_nobody_is_woken_when_the_maestro_did_not_ask(repo, tmp_path, monkeypatch, mode):
+    _fake_worker(monkeypatch, [])
+    if mode:
+        monkeypatch.setenv("ORQ_MODE", mode)
+        monkeypatch.setenv("ORQ_PROJECT", str(repo))
+    assert selfupdate.run_worker(selfupdate.Plan(repo=str(tmp_path), sessions=[_session(tmp_path)]),
+                                 sleep=lambda _: None)["ok"]
+    assert eventos.take(load_profile(repo).state_dir) == []
+
+
+async def test_the_reopened_maestro_wakes_with_the_result_and_the_news_without_a_word_from_the_person(
+        repo, tmp_path, monkeypatch, heard):
+    hub, _ = new_hub(repo)
+    first = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(first, "actualiza orq y sigue")
+    first.detach()
+    await first.close()
+    novedades.mark_seen(hub.state_dir, novedades.BEFORE_NEWS)       # what the update brings is not heard yet
+
+    _fake_worker(monkeypatch, [])
+    _as_maestro_of(monkeypatch, repo)
+    selfupdate.run_worker(selfupdate.Plan(repo=str(tmp_path), sessions=[_session(tmp_path)]), sleep=lambda _: None)
+    monkeypatch.delenv("ORQ_MODE")
+    monkeypatch.delenv("ORQ_PROJECT")
+
+    hub, _ = new_hub(repo)                                          # the session, open again
+    again = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    Scheduler(hub)._tell_maestro()
+    await deliver_notices(hub)
+    await again.run.wait_turn()
+    again.detach()
+    await again.close()
+    woken = messages(heard)[-1]["text"]
+    assert "[mensaje de orq] La actualización de orq que lanzaste" in woken and "9.9.9" in woken
+    assert "[novedades de orq]" in woken and f"## {__version__}" in woken
+    assert eventos.take(hub.state_dir) == []
+
+
+def test_the_command_tells_a_maestro_that_it_will_be_woken(repo, tmp_path, monkeypatch, capsys):
+    (tmp_path / "codigo").mkdir()
+    (tmp_path / "codigo" / "pyproject.toml").write_text("[project]\nname = 'orq'\n", encoding="utf-8")
+    monkeypatch.setattr(selfupdate, "open_sessions", lambda: [])
+    monkeypatch.setattr(selfupdate, "start_worker", lambda plan: None)
+    argv = ["self-update", "--desde-repo", str(tmp_path / "codigo"), "-C", str(repo)]
+    assert cli.main(argv) == 0
+    assert "te llega un mensaje" not in capsys.readouterr().out
+    _as_maestro_of(monkeypatch, repo)
+    assert cli.main(argv) == 0
+    assert "te llega un mensaje con el resultado" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("step", ["reinstall", "reopen", "installed_version", "publish_app"])
+def test_whatever_raises_or_runs_out_of_time_the_maestro_is_told(repo, tmp_path, monkeypatch, step):
+    import subprocess
+
+    log: list = []
+    _fake_worker(monkeypatch, log)
+    _as_maestro_of(monkeypatch, repo)
+    monkeypatch.setattr(selfupdate, "asked_by_someone_else", lambda: False)
+    build = paths.ensure(tmp_path / "android" / "build")
+    (build / "orq.apk").write_bytes(b"apk")
+    (build / "orq.apk.json").write_text(json.dumps({"code": 17, "name": "0.5.5"}), encoding="utf-8")
+
+    def out_of_time(*args, **kw):
+        raise subprocess.TimeoutExpired("orq", 120)
+
+    monkeypatch.setattr(selfupdate, step, out_of_time)
+    sessions = [_session(tmp_path), _session(tmp_path, "otra")]
+    status = selfupdate.run_worker(selfupdate.Plan(repo=str(tmp_path), sessions=sessions), sleep=lambda _: None)
+    assert not status["ok"] and not selfupdate.last_status()["ok"]
+    [letter] = eventos.take(load_profile(repo).state_dir)
+    assert "no se completó" in letter["text"] and "TimeoutExpired" in letter["text"]
+    # what was closed is opened again, each session once
+    if step != "reopen":
+        assert [entry[1] for entry in log if entry[0] == "reopen"] == ["juego", "otra"]

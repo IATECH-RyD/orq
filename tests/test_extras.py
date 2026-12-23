@@ -169,8 +169,8 @@ async def test_ticket_table_shows_two_lines_per_ticket(repo):
         app.hub.mailbox.create(Ticket(id="T-001", kind="implement", title="Añadir resta", state=M.AWAITING_HUMAN,
                                       author=AgentReq(model="opus", effort="high"),
                                       reviews=[ReviewReq(engine="agy", model="gemini-4-neon-high")]))
-        await pilot.pause(2.5)
         table = app.query_one("#tickets", DataTable)
+        await until(pilot, lambda: table.row_count == 1)          # the ticket table refreshes on its own clock
         row = table.get_row_at(0)
         assert str(row[1]) == "TE ESPERA" and "escribe opus high  revisa neon high" in row[2].plain
 

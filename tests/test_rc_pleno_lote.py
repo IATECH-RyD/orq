@@ -472,4 +472,4 @@ async def test_b8_switching_off_says_when_the_trail_could_not_be_written(repo, t
 
     monkeypatch.setattr(pleno, "write", broken)
     done = await give(bridge, wire, dev, key, {"op": "pleno.off"}, int(time.time() * 1000))
-    assert done["ok"] and "no se pudo escribir pleno.jsonl" in done["text"] and "Se apaga igualmente" in done["text"]
+    assert done["ok"] and "no se pudo escribir pleno.jsonl" in done["text"] and "Se apaga igualmente" in done["text"], done

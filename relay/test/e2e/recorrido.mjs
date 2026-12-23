@@ -259,6 +259,84 @@ async function main() {
       await run(`document.querySelector('.conv-art').click(); return true;`);
       await until('el plan en el visor', `return location.hash.startsWith('#view=archivo/A-001/') && !!document.querySelector('.doc-body .md-h1');`, 10000);
     });
+    // -- T-068: the chat is only the conversation; the rest is in «Actividad»; nothing moves the reader ------------
+    const sweep = () => run(`for (const t of document.querySelectorAll('.toast')) t.remove(); return true;`);
+    // something arrives now, as the computer would send it
+    const arrives = (kind, data, summary = '') => run(`const { demoLog } = await import('/demo.js');
+      demoLog.ev('maestro', ${JSON.stringify(kind)}, ${JSON.stringify(summary)}, ${JSON.stringify(data)}); return true;`);
+    const where = () => run(`const v = document.querySelector('.view'); return { top: Math.round(v.scrollTop), end: Math.round(v.scrollHeight - v.scrollTop - v.clientHeight) };`);
+    const arrowCount = `Number((document.querySelector('.conv-jump-n:not([hidden])') || {}).textContent || 0)`;
+    await step('el chat es solo la conversación: ni órdenes, ni avisos, ni otras sesiones, ni registro', async () => {
+      await go('#view=conversacion');
+      await until('la respuesta del Maestro', `const l = document.querySelector('.conv-log'); return !!l && /Te tocan/.test(l.textContent) && !l.querySelector('.say.writing');`, 20000);
+      const inline = await run(`const l = document.querySelector('.conv-log'); const out = [...['.acts', '.orq-msg', '.ctk']].filter((s) => l.querySelector(s));
+        for (const word of ['[registro]', 'orq ticket', 'aviso de orq', 'Otra sesión', 'mensaje de Inicio', 'pasó las compuertas', 'Miré T-014']) if (l.textContent.includes(word)) out.push(word);
+        return out;`);
+      if (inline.length) throw new Error('en el chat se ve: ' + inline.join(', '));
+      if (!(await run(`return /el ordenador se reinicia mañana a las 8/.test(document.querySelector('.conv-log').textContent);`))) throw new Error('falta lo que un mensaje mixto dice a la persona');
+      await until('al final del chat', `const v = document.querySelector('.view'); return v.scrollHeight - v.scrollTop - v.clientHeight < 80;`);
+      await tidy('chat limpio');
+      await sweep();
+      await shot('k1-chat-limpio');
+    });
+    await step('Actividad, desde la tarjeta del Maestro: todo lo oculto, en orden y con los resultados plegados', async () => {
+      await until('el contador en la tarjeta', `const n = document.querySelector('.conv-who .conv-new'); return !!n && !n.hidden && Number(n.textContent) > 5;`);
+      await run(`document.querySelector('.conv-who').click(); return true;`);
+      await until('la entrada del menú con su contador', `return [...document.querySelectorAll('dialog[open] .menu-i')].some((b) => /^Actividad/.test(b.textContent) && b.querySelector('.conv-new'));`);
+      await sweep();
+      await shot('k2-menu-del-maestro');
+      await click('dialog[open] .menu-i', 'Actividad');
+      await until('la vista', `return location.hash === '#view=actividad' && !!document.querySelector('.act-log .acts') && !!document.querySelector('.act-log .ctk');`);
+      const seen = await run(`const t = document.querySelector('.act-log').textContent;
+        return ['orq ticket new', 'orq → Maestro', 'Otra sesión → Maestro', 'registro', 'Miré T-014'].filter((w) => !t.includes(w));`);
+      if (seen.length) throw new Error('falta en Actividad: ' + seen.join(', '));
+      if (await run(`return [...document.querySelectorAll('.act-log .act-d')].some((d) => d.offsetParent !== null);`)) throw new Error('un resultado no está plegado');
+      await run(`const a = [...document.querySelectorAll('.act-log .act')].find((x) => /orq status/.test(x.textContent)); a.scrollIntoView({ block: 'center' }); a.querySelector('.act-h').click(); return true;`);
+      await until('el resultado desplegado', `return [...document.querySelectorAll('.act-log .act-d')].some((d) => d.offsetParent !== null && /agentes en marcha/.test(d.textContent));`);
+      await tidy('actividad');
+      await sweep();
+      await shot('k3-actividad');
+      await run(`document.querySelector('[aria-label="Volver"]').click(); return true;`);
+      await until('de vuelta, sin nada nuevo', `const n = document.querySelector('.conv-who .conv-new'); return location.hash === '#view=conversacion' && !!n && n.hidden;`);
+      await sweep();
+      await arrives('tool_start', { id: 'k9', name: 'Bash', input: { command: 'orq lock' } }, 'Bash orq lock');
+      await until('una entrada nueva, contada en la tarjeta', `const n = document.querySelector('.conv-who .conv-new'); return !n.hidden && Number(n.textContent) >= 1;`);
+      if (await run(`return !!document.querySelector('.toast');`)) throw new Error('la actividad no avisa');
+    });
+    await step('leyendo arriba, lo nuevo no mueve la vista y la flecha lo cuenta; se conserva al volver', async () => {
+      const height = await run(`const v = document.querySelector('.view'); return v.scrollHeight - v.clientHeight;`);
+      if (height < 200) throw new Error('el chat de la demo no da para subir (' + height + ' px)');
+      await run(`document.querySelector('.view').scrollTop = 60; return true;`);
+      await sleep(300);
+      const before = (await where()).top;
+      await arrives('text', { text: 'Primer mensaje mientras lees arriba.' });
+      await arrives('result', { ok: true });
+      await arrives('text', { text: 'Y un segundo, con `T-014` listo.' });
+      await arrives('text', { text: '[registro] esto no cuenta en la flecha' });
+      await until('la flecha con dos o más', `return !document.querySelector('.conv-jump').hidden && ${arrowCount} >= 2;`);
+      const moved = (await where()).top;
+      if (Math.abs(moved - before) > 2) throw new Error(`la vista saltó de ${before} a ${moved}`);
+      // a new picture of the computer draws the chat again: still no jump
+      await run(`const { emit } = await import('/state.js'); emit(['snapshot', 'conversation']); return true;`);
+      await sleep(300);
+      if (Math.abs((await where()).top - before) > 2) throw new Error('al redibujar, la vista saltó a ' + (await where()).top);
+      await tidy('flecha con contador');
+      await sweep();
+      await shot('k4-flecha-con-contador');
+      const count = await run(`return ${arrowCount};`);
+      await go('#view=esquema');
+      await go('#view=conversacion');
+      await until('el chat otra vez', `return !!document.querySelector('.conv-log .say');`);
+      await sleep(300);
+      if (Math.abs((await where()).top - before) > 2) throw new Error(`al volver a la pestaña: ${(await where()).top} en vez de ${before}`);
+      if ((await run(`return ${arrowCount};`)) < count) throw new Error('al volver se perdió la cuenta de la flecha');
+      await run(`document.querySelector('.conv-jump').click(); return true;`);
+      await until('al final, sin flecha', `const v = document.querySelector('.view'); return v.scrollHeight - v.scrollTop - v.clientHeight < 80 && document.querySelector('.conv-jump').hidden;`);
+      await sleep(400);
+      await arrives('text', { text: 'Ya al final: esto se sigue solo.' });
+      await until('sigue al final', `const v = document.querySelector('.view'); return /se sigue solo/.test(document.querySelector('.conv-log').textContent)
+        && v.scrollHeight - v.scrollTop - v.clientHeight < 8 && document.querySelector('.conv-jump').hidden;`);
+    });
     await step('Te esperan: permisos, preguntas, listos y atascos, cada uno con su acción', async () => {
       await go('#view=esperan');
       await until('las cuatro secciones', `return ['permisos','preguntas','listos','fallos'].every((k) => document.querySelector('[data-section="' + k + '"]'));`);

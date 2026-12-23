@@ -6,6 +6,7 @@ import asyncio
 import json
 
 import pytest
+from conftest import deliver_notices
 
 from orq import cli
 from orq.config import Limits, load_profile
@@ -185,7 +186,7 @@ async def test_at_80_percent_the_maestro_is_told_the_exact_command(proyecto):
     scheduler = Scheduler(hub)
     scheduler._check_budget("T-001")
     scheduler._check_budget("T-001")                                   # once per ticket and budget
-    await asyncio.sleep(0)
+    await deliver_notices(hub)
     assert len(maestro.sent) == 1
     text, internal = maestro.sent[0]
     assert internal == "aviso" and "T-001 lleva el 88 % de su presupuesto" in text
@@ -200,7 +201,7 @@ async def test_below_80_percent_nobody_is_told(proyecto):
     run = RunRecord(agent_id="a", role="autor", engine="claude", model="sonnet", cost_usd=2.0)
     hub.mailbox.create(Ticket(id="T-001", title="x", difficulty="M", runs=[run]))
     Scheduler(hub)._check_budget("T-001")
-    await asyncio.sleep(0)
+    await deliver_notices(hub)
     assert maestro.sent == []
 
 
@@ -329,5 +330,5 @@ async def test_an_agy_ticket_near_its_tokens_tells_the_maestro_to_raise_tokens(p
     run = RunRecord(agent_id="a", role="autor", engine="agy", model="gemini", cost_usd=0.0, tokens_in=850_000, tokens_out=50_000)
     hub.mailbox.create(Ticket(id="T-001", title="x", difficulty="S", runs=[run]))
     Scheduler(hub)._check_budget("T-001")
-    await asyncio.sleep(0)
+    await deliver_notices(hub)
     assert len(maestro.sent) == 1 and "--tokens 1500000" in maestro.sent[0][0] and "--usd" not in maestro.sent[0][0]

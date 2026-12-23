@@ -52,7 +52,7 @@ def reminder(out: str) -> str | None:
 def test_the_maestro_starts_small_and_medium_work_on_a_cheaper_model_without_preferring_a_laboratory():
     text = maestro.INSTRUCTIONS
     rule = " ".join(text[text.index("\n3. "):text.index("\n4. ")].split())
-    cost = rule[rule.index("Coste:"):rule.index("Exploración:")]
+    cost = rule[rule.index("Coste:"):rule.index("{evaluation}")]
     assert "en implement y validator de dificultad S o M que no tocan rutas reservadas ni de riesgo" in cost
     assert "empieza por el primer escalón de un modelo más barato que el más capaz de ese laboratorio" in cost
     assert "El más capaz queda para L, para rutas reservadas o de riesgo" in cost
@@ -101,6 +101,8 @@ def test_the_cheaper_model_is_the_first_rung_of_another_model():
     ([], {"agent": "claude:haiku@medium"}),                 # not on a ladder
 ])
 def test_no_reminder_where_the_rule_does_not_apply(proyecto, capsys, extra, kwargs):
+    (proyecto / "src" / "nucleo").mkdir(parents=True, exist_ok=True)
+    (proyecto / "src" / "nucleo" / "motor.py").write_text("x = 1\n", encoding="utf-8")   # --context must exist
     _, out = new(proyecto, capsys, *extra, **kwargs)
     assert reminder(out) is None and "ticket reasignar" not in out
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..adapters import RunSpec, get_adapter
 from ..adapters.base import MODE_AUTHOR
-from . import caller
+from . import caller, lanzamiento
 from ..adapters.process import AgentProcess
 from . import events as E
 from .events import Ev, shorten
@@ -39,8 +39,30 @@ def no_push_env(env: dict[str, str]) -> dict[str, str]:
 
 #: ``origin`` of a result that answers a background task's notice, not a message (adapters/claude.py)
 TASK_NOTICE = "task-notification"
+#: how the reason of a turn ended by ``[limits] lock_wait_max_min`` starts: it is not «tiempo agotado»
+LOCK_WAIT_REASON = "esperó un cerrojo más de"
+#: how often the clock of a turn looks whether its agent waits for a lock (ORQ_LOCK_LOOK_S in tests)
+LOCK_LOOK_S = 5.0
+#: what a turn may spend in queues when ``[limits] lock_wait_max_min`` is 0: never without end
+LOCK_WAIT_FIXED_MIN = 240.0
 #: events that only come while a turn is running: one arriving with nothing pending opens a turn orq did not count
 TURN_WORK = frozenset({E.TEXT_DELTA, E.TEXT, E.THINKING, E.TOOL_START, E.SUBAGENT_START})
+
+
+@dataclass
+class TicketSpec(RunSpec):
+    """The run of an agent of a ticket: the clock of its turn stops while it is in the queue of a lock."""
+
+    #: the project its ticket is of, as the queue names it (``[project] name``)
+    lock_project: str = ""
+    #: the locks its project, its ticket and its gates declare: waiting for any other does not stop the clock
+    lock_names: list[str] = field(default_factory=list)
+    #: the keys of the locks that are its project's alone (``Profile.own_lock_keys``), for its agent's `orq lock`
+    lock_own: list[str] = field(default_factory=list)
+    #: how long it may spend in queues in all ([limits] lock_wait_max_min; 0: ``LOCK_WAIT_FIXED_MIN``)
+    lock_wait_max_min: float = 0.0
+    #: the time of its turn, when ``timeout_s`` (what its CLI is told) is longer
+    turn_s: float | None = None
 
 
 @dataclass
@@ -63,12 +85,23 @@ class Outcome:
     thinking_total: int = 0
     thinking_tokens: int = 0
     cache_read_tokens: int = 0
+    #: of the agent itself (not one of its CLI's subagents): ``context_tokens`` of its last usage report, and how
+    #: many model calls reported a new reading (``input_delta``). What they mean depends on the engine: the scheduler
+    #: reads them (``scheduler.end_context``), never a screen
+    last_context: int = 0
+    calls: int = 0
     end_reason: str = ""
     error: str = ""
     denials: list[dict] = field(default_factory=list)
     started: float = field(default_factory=time.time)
     ended: float | None = None
     results: int = 0
+    #: seconds its agent spent in the queue of a lock: they did not count against the time of the turn
+    lock_wait_s: float = 0.0
+
+    @property
+    def lock_wait_exceeded(self) -> bool:
+        return self.end_reason.startswith(LOCK_WAIT_REASON)
 
     @property
     def duration_s(self) -> float:
@@ -102,6 +135,15 @@ class AgentRun:
         #: how long a CLI may stay alive after its last result before it is ended (ORQ_LINGER_S in tests)
         self.linger_s = float(os.environ.get("ORQ_LINGER_S", "20"))
         self._raw_fh = None
+        #: whose waits for a lock stop the clock (``TicketSpec``), and the time and the top that apply
+        self._lock_project = getattr(spec, "lock_project", "") if spec.ticket_id else ""
+        self._lock_names = list(getattr(spec, "lock_names", None) or [])
+        self._lock_max_s = (getattr(spec, "lock_wait_max_min", 0.0) or LOCK_WAIT_FIXED_MIN) * 60
+        self._limit_s = getattr(spec, "turn_s", None) or spec.timeout_s
+        #: the wait for a lock its agent is in now (core/locks.Wait), for whoever shows it
+        self.lock_wait = None
+        #: whether that wait stops the clock (``locks.agent_wait``)
+        self._paused = False
 
     # -- lifecycle -------------------------------------------------------
 
@@ -124,6 +166,11 @@ class AgentRun:
             raise FileNotFoundError(f"no encuentro el ejecutable de {self.spec.engine} en el PATH")
         env = self.adapter.environment(dict(os.environ))
         env.update(caller.stamp(self.spec))         # so that `orq` knows when it is an agent who runs it
+        if self._lock_project:
+            from . import locks
+            env["ORQ_LOCK_PROJECT"] = self._lock_project        # its folder is a copy: `orq lock` cannot tell from it
+            env["ORQ_LOCK_OWN"] = locks.dump_keys(self.spec.lock_own)
+        env[lanzamiento.RULES_ENV] = lanzamiento.rules_env(self.spec)       # what its `orq lock run` never runs
         if self.spec.mode == MODE_AUTHOR:
             env.update(no_push_env(env))
         if self.raw_log is not None:
@@ -132,7 +179,7 @@ class AgentRun:
         self._proc = AgentProcess(argv, self.spec.cwd, env)
         await self._proc.start(self._on_stdout, self._on_stderr)
         self._waiter = asyncio.create_task(self._wait_exit())
-        if self.spec.timeout_s:
+        if self._limit_s or self._lock_project:
             self._watchdog = asyncio.create_task(self._watch())
         if first_message is not None:
             await self.send(first_message)
@@ -191,6 +238,7 @@ class AgentRun:
         self._stop_reason = reason
         if self._proc is not None:
             await self._proc.kill_tree()
+            self._end_waits()
         if self._waiter is not None:
             await asyncio.wait({self._waiter}, timeout=15)
 
@@ -198,6 +246,7 @@ class AgentRun:
 
     def _emit(self, ev: Ev) -> None:
         ev.agent_id = self.spec.agent_id
+        ev.run = self
         try:
             self.sink(ev)
         except Exception:
@@ -226,6 +275,10 @@ class AgentRun:
                                   {"origin": TASK_NOTICE, "text": ev.data.get("text") or ""}, parent=ev.parent))
                     continue
                 self._on_result(ev)
+            elif ev.kind == E.USAGE and not ev.parent:
+                self.outcome.last_context = int(ev.data.get("context_tokens") or 0) or self.outcome.last_context
+                if int(ev.data.get("input_delta") or 0) > 0:
+                    self.outcome.calls += 1
             elif ev.kind in TURN_WORK and self._pending == 0 and self.running:
                 # a turn orq did not count (one more for messages that arrived while the last was running)
                 self._pending = 1
@@ -303,6 +356,7 @@ class AgentRun:
     async def _wait_exit(self) -> None:
         assert self._proc is not None
         code = await self._proc.wait()
+        self._end_waits()
         if self._watchdog is not None:
             self._watchdog.cancel()
         o = self.outcome
@@ -351,11 +405,63 @@ class AgentRun:
                       {"reaped": True}))
         await self._proc.kill_tree()
 
-    async def _watch(self) -> None:
-        try:
-            await asyncio.sleep(self.spec.timeout_s or 0)
-        except asyncio.CancelledError:
+    def _end_waits(self) -> None:
+        """No `orq lock reserve --wait` of its agent outlives its turn, nor a lock it reserved and did not give back."""
+        if not self._lock_project:
             return
-        if self.running:
-            self._emit(Ev(E.ERROR, f"tiempo máximo superado ({self.spec.timeout_s:.0f} s)", {"timeout": True}))
-            await self.stop("tiempo agotado")
+        from . import locks
+
+        try:
+            locks.end_waits(self._lock_project, self.spec.ticket_id, self.spec.agent_id)
+        except Exception:
+            pass                        # a run always ends
+        try:
+            left = locks.end_turn(self._lock_project, self.spec.ticket_id, self.spec.agent_id)
+        except Exception:
+            return                      # it ends by its own time (cli.AGENT_LOCK_MIN)
+        if left:
+            self._emit(Ev(E.STATUS, f"el agente acabó sin devolver {', '.join(left)}: orq lo devuelve", {"locks": left}))
+
+    def _look_at_locks(self) -> None:
+        """Whether its agent waits for a lock now, and whether that stops its clock. A file that cannot be read says
+        no: the clock runs."""
+        if not self._lock_project:
+            return
+        from . import locks
+
+        try:
+            self.lock_wait, self._paused = locks.agent_wait(self._lock_project, self.spec.ticket_id, self.spec.agent_id,
+                                                            self._lock_names)
+        except Exception:
+            self.lock_wait, self._paused = None, False
+
+    async def _watch(self) -> None:
+        """End the turn when its time is up. The time in the queue of a lock is counted apart, with its own top."""
+        look = float(os.environ.get("ORQ_LOCK_LOOK_S", LOCK_LOOK_S))
+        worked, last = 0.0, time.monotonic()
+        while True:
+            left = max(0.0, self._limit_s - worked) if self._limit_s and not self._paused else look
+            try:
+                await asyncio.sleep(min(left, look) if self._lock_project else left)
+            except asyncio.CancelledError:
+                return
+            now = time.monotonic()
+            waited = self._paused
+            self._look_at_locks()
+            # a stretch counts as waiting when it was waiting at either end: a turn is never cut for a wait
+            if waited or self._paused:
+                self.outcome.lock_wait_s += now - last
+            else:
+                worked += now - last
+            last = now
+            if not self.running:
+                return
+            if self.outcome.lock_wait_s >= self._lock_max_s:
+                reason = f"{LOCK_WAIT_REASON} {self._lock_max_s / 60:g} min"
+                self._emit(Ev(E.ERROR, reason, {"lock_wait": True}))
+                await self.stop(reason)
+                return
+            if self._limit_s and not self._paused and worked >= self._limit_s:
+                self._emit(Ev(E.ERROR, f"tiempo máximo superado ({self._limit_s:.0f} s)", {"timeout": True}))
+                await self.stop("tiempo agotado")
+                return

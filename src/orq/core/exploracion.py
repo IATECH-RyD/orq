@@ -139,16 +139,18 @@ def _touches(path: str, patterns: list[str]) -> str | None:
     return None
 
 
+def excluded(path: str, profile) -> str | None:
+    """The pattern of ``nunca``, ``reserved`` or ``risky`` that ``path`` (or a glob) may fall in; None when none."""
+    spec = profile.evaluacion
+    return _touches(path, list(spec.nunca) + list(profile.integrate.reserved) + list(profile.integrate.risky))
+
+
 def forbidden_by(ticket: M.Ticket, profile) -> str | None:
     """Why the ticket may not be explored for where it works: the first path that touches ``nunca``, ``reserved``
     or ``risky``; None when none does."""
-    spec = profile.evaluacion
-    patterns = list(spec.nunca) + list(profile.integrate.reserved) + list(profile.integrate.risky)
-    if not patterns:
-        return None
     text = "\n".join([ticket.title, ticket.brief or "", *ticket.acceptance_criteria])
     for path in [*ticket.context_files, *ticket.scope.allowed_write_globs, *cited_paths(text)]:
-        hit = _touches(path, patterns)
+        hit = excluded(path, profile)
         if hit:
             return f"{path} cae en {hit}"
     return None
@@ -263,7 +265,7 @@ def rescue_cause(ticket: M.Ticket) -> str | None:
     if not explored.get("to") or explored.get("rescued"):
         return None
     if ticket.state == M.ESCALATED:
-        last = next((h for h in reversed(ticket.history) if h.state == M.ESCALATED), None)
+        last = next((h for h in reversed(ticket.events) if h.state == M.ESCALATED), None)
         if last is not None and (last.note or "").startswith(M.GATES_AGAIN_NOTE):
             return None     # its gates repeated by the person or the Maestro failed again: theirs to decide, not a rescue
         causes = evaluacion.escalation_causes(ticket)
@@ -280,6 +282,7 @@ def rescue(box, ticket_id: str, why: str, state_dir: Path, by: str = "orq") -> M
     """Give an explored ticket back to the configuration the Maestro asked for, in a new work folder and branch
     (the explored attempt stays in its own, untouched), and put it back in the queue."""
     from ..config import MaestroSpec
+    from . import worktrees
 
     ticket = box.get(ticket_id)
     explored = dict(ticket.explored or {})
@@ -292,7 +295,10 @@ def rescue(box, ticket_id: str, why: str, state_dir: Path, by: str = "orq") -> M
     for v in [*ticket.verdicts, *ticket.shadow_verdicts]:
         v.setdefault("attempt", "explorado")
     if ticket.worktree:
-        ticket.worktree = str(state_dir / "worktrees" / f"{ticket.id}-rescate")
+        # whoever rescues gives the state folder, not the profile: found from the explored attempt's own folder
+        profile = worktrees.profile_of(state_dir, worktrees.main_checkout(Path(ticket.worktree)), ".")
+        base = worktrees.base_dir(profile) if profile is not None else state_dir / "worktrees"
+        ticket.worktree = str(base / f"{ticket.id}-rescate")
         ticket.scope.branch = f"{old_branch}-rescate"
     ticket.round = 0
     ticket.delivered_commit = None

@@ -307,7 +307,7 @@ Todas llevan `"op"`. El ordenador contesta a quien la mandó con
 | `conversation.list` | | `conversations`: `[{id, title, maestro, messages, updated, current}]` |
 | `conversation.open` | `id` | Retoma esa conversación |
 | `ticket.get` | `id` | `ticket`: el ticket entero (abajo) |
-| `ticket.approve` | `id` | Lo da por hecho |
+| `ticket.approve` | `id` | Lo da por hecho, como `orq ticket approve`. Un `implement` o `spike` con trabajo sin integrar no se cierra: sigue esperando y `text` lo dice, con cómo integrarlo. Si además está escalado, `ok: false` con lo mismo en `error` |
 | `ticket.budget` | `id`, `usd` | Sube el presupuesto de un ticket que lo agotó y lo devuelve a la cola |
 | `ticket.resolve` | `id`, `n`, `why` | Da por resuelto el hallazgo `n` de la última ronda, con su motivo (la persona puede con cualquier gravedad) |
 | `ticket.requeue` | `id`, `note` (opcional) | Lo devuelve a la cola, con una nota para su autor |
@@ -408,8 +408,13 @@ perfil); `agents_chosen` y `chosen` dicen si los eligió la sesión. `engines` l
 que este ordenador tiene instalados (los que encuentra `orq doctor`: su CLI en el PATH); ollama no tiene cuota
 y no sale. Un orq anterior no manda `limits`: la app no enseña esos ajustes.
 
-`maestro` es `null` si la sesión no tiene Maestro. `conversation.events` son los últimos eventos de la
-conversación (como mucho 120), con la misma forma que los de `ev`. En `decisions`, `kind` es `"decision"`
+`maestro` es `null` si la sesión no tiene Maestro. `conversation.events` van en orden de tiempo, sin
+repetir, con la misma forma que los de `ev`: los últimos 120 eventos de la transcripción guardada y, delante,
+lo que falte de los últimos 60 mensajes de la conversación (los de la persona y los textos del Maestro que van
+al chat, abajo; las líneas `[registro]` y los resúmenes de relevo no cuentan), con los artefactos publicados
+entre ellos. No hay campo nuevo: un cliente anterior recibe solo algunos eventos más. Si la foto pasa de
+400 000 bytes se quitan primero los eventos que no son mensajes, los más antiguos antes, y solo al final
+mensajes. Lo mismo vale para `conversation`. En `decisions`, `kind` es `"decision"`
 (una pregunta del Maestro) o `"permiso"` (un agente está parado hasta que se conteste; sus opciones son las
 de `core/permissions.py`), y `created` es cuándo se preguntó. `artifacts` son los artefactos que la pregunta
 pide leer (`orq decision ask --artefacto`): con su `id` y su `name` se abren con `file.get`.
@@ -433,6 +438,21 @@ Tipos de evento (`kind`): `init`, `status`, `text_delta`, `text`, `thinking`, `t
 **`conversation`**: `{"t":"conversation","id","title","events":[…]}`, cuando la conversación abierta
 pasa a ser otra.
 
+**Qué enseña el cliente de la conversación** (`relay/web/actividad.js`; no viaja ningún campo nuevo). En el
+chat, los `user` sin `data.internal`, los `text` del Maestro (sin `parent`), la nota con `data.artifact` y
+los finales de turno fallidos (`result` o `exit` con `ok: false`, `error`). Todo lo demás va a «Actividad»:
+herramientas y subagentes, los `user` con `data.internal` (avisos de orq y, si el texto empieza por
+`[mensaje de `, de otras sesiones), el resumen que el Maestro escribe tras un `user` con
+`internal: "relevo"`, las notas `status` de orq y los reintentos. Una línea de un `text` del Maestro que
+empieza por `[registro]` (`REGISTRO` en `core/maestro.py`; dentro de un bloque de código no cuenta) es su
+registro: se quita del chat y se lee en «Actividad». Un cliente anterior enseña esas líneas como texto.
+
+Una foto (`snapshot`) de la conversación que el cliente ya tiene se **suma** a lo que tenía (la foto trae
+solo una parte de la transcripción guardada, que no guarda todos los tipos): no borra nada de lo que la
+persona está leyendo. La nota de un artefacto es la misma por su `id` y su `version` (la que llega en vivo y
+la guardada tienen horas distintas). Al pasar de 400 eventos, el cliente quita primero los que no son
+mensajes.
+
 **`result`**: la respuesta a una orden.
 
 **`notice`** (sobre con `"as": "notice"` y su `id` fuera):
@@ -443,7 +463,8 @@ si suena (`urgente`: un permiso, un fallo, un atasco) o llega en silencio (`norm
 ninguno de los dos: entonces cada aviso va aparte y suena, como antes. Uno de una decisión añade
 `"decision":"D-012","answers":["Permitir","Rechazar"],"free":false` (§7, contestar desde el aviso).
 Algo espera a la persona: un ticket (`ticket` dice cuál), una pregunta (`decision`), o el Maestro acabó
-de contestar a lo que se le dijo desde el teléfono cuando ya nadie miraba (`reply`). `done`: un ticket
+de contestar a lo que se le dijo desde el teléfono cuando ya nadie miraba (`reply`; las líneas
+`[registro]` no cuentan: un turno que solo escribió registro no avisa y la respuesta sigue pendiente). `done`: un ticket
 terminó solo. `quota`: la cuota de una cuenta cortó el trabajo (el texto dice a qué hora vuelve y qué
 quedó en pausa); `resumed`: volvió y el trabajo siguió por su cuenta. `artifact`: el Maestro (o la persona)
 publicó un artefacto; añade `"artifact":"A-003","name":"maestro/A-003/plan.md"` para abrirlo. Un cliente trata
@@ -469,6 +490,10 @@ En el cliente, un `APPROVE` de un ticket marcado no se enseña nunca como aproba
 rondas de su revisión, el informe del revisor y la franja de «Te esperan» dicen, en tono de aviso, «Auditoría NO
 independiente (mismo laboratorio): no cuenta como aprobación». Sin veredicto todavía, o con otro veredicto, cada
 vista dice su causa de siempre y la marca va aparte. Ausente vale `false`.
+
+Un ticket en cola que va después de otro (`--despues-de`) y aún lo espera dice `"note": "espera a T-001"` en lugar de
+su última nota, y `"waiting_for": {"kind": "after", "label": "Espera a T-001", "action": ""}`. No pide nada a la
+persona (`needs_human` es `false`).
 
 `batch` (2026-12-11), solo en los tickets de un lote que no ha terminado: `{"id": "L-…", "pos": 2, "total": 3,
 "running": false, "wait": "antes va T-019"}`. `running`: se está integrando ahora; `wait`: por qué espera su turno.
@@ -642,6 +667,11 @@ projects = ["C:/Users/tu-usuario/proyectos"]    # dónde busca y crea proyectos 
 
 Los dispositivos emparejados, con su clave, están en `rc/devices.json` dentro de la carpeta de datos
 de `orq`; ahí está también el identificador del ordenador. La clave de la casa, en `rc/keys.json`.
+
+Un fallo de lectura del libro de teléfonos o de la clave de la casa nunca los sobrescribe, y un archivo
+ilegible se aparta como `<nombre>.roto-<fecha>` antes de empezar uno nuevo (hay que reiniciar `orq rc` y
+volver a emparejar). Una sesión en marcha que ve cambiada la clave de la casa y no puede leerla no manda
+nada hasta leerla (el cambio puede ser una revocación), y entonces manda una foto entera.
 
 ## 10. La puerta
 

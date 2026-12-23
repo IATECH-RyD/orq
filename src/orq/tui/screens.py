@@ -424,7 +424,7 @@ class TicketScreen(_Dialog):
         "deliveries": "Ver entregas y adjuntos",
         "integrate": "Integrar en la rama del proyecto (un commit, compuertas, sin push)",
         "integrate_all": "Integrar todos",
-        "approve": "Aprobar y cerrar el ticket (sin integrar)",
+        "approve": "Aprobar (se cierra si no le queda trabajo sin integrar)",
         "requeue": "Devolver a la cola (se reanuda donde quedó)",
         "cancel": "Cancelar el ticket",
         "close": "Cerrar esta ventana",

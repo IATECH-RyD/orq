@@ -10,6 +10,10 @@ installed as a copy), open the sessions again and publish the app apart. This do
 3. it publishes the app when a newer one was built (``android/build/orq.apk.json``) than the last published;
 4. it says whether the relay's web client changed, which the relay's own host deploys.
 
+A Maestro that launched it was waiting for it to go on: it gets the result in its session's inbox
+(core/eventos.py), which wakes it when the session opens again. The news of orq go with that first message
+(core/maestro.py). The person who launched it is not waiting, and nobody is woken.
+
 On Windows a program cannot be replaced while it runs, and the sessions to close may be the very ones that
 asked for the update (a Maestro). So the command only plans and hands the work to a worker that runs from
 the repository's own environment (``uv run --project <repo>``), detached: ``orq.exe`` has exited by then and
@@ -30,6 +34,7 @@ from pathlib import Path
 
 from .. import __version__, paths
 from . import models as M
+from .events import shorten
 
 #: a fleet file older than this is a session that is not writing it any more (it writes every few seconds)
 FLEET_FRESH_S = 30.0
@@ -392,6 +397,45 @@ def asked_by_someone_else() -> bool:
     return bool(os.environ.get("ORQ_MODE"))
 
 
+def maestro_to_wake() -> Path | None:
+    """The state folder of the project whose Maestro ran this ``orq self-update``; None when the person (or
+    anybody else) did. From the identity its process handed to this worker (core/caller.py ``stamp``)."""
+    from .caller import MAESTRO
+
+    root = os.environ.get("ORQ_PROJECT")
+    if os.environ.get("ORQ_MODE") != MAESTRO or not root:
+        return None
+    from ..config import load_profile
+
+    try:
+        return load_profile(Path(root)).state_dir
+    except Exception:
+        return None
+
+
+def wake_text(status: dict) -> str:
+    """What the Maestro that asked for the update reads when it is over."""
+    end = (f"terminó bien: orq {status.get('from_version')} → {status.get('to_version')} ({status.get('commit')})"
+           if status.get("ok") else "no se completó")
+    notes = " ".join(status.get("notes") or [])
+    return (f"La actualización de orq que lanzaste (orq self-update) {end}. {notes} Sigue con lo que ibas a hacer "
+            f"con ella; lo que cambió en orq: `orq novedades`, y el detalle: `orq self-update --estado`.")
+
+
+def wake_maestro(status: dict) -> None:
+    """Leave the result in the inbox of the Maestro that asked for the update. After the sessions were closed, so
+    that the one closing does not take it. Never raises: the update is over either way."""
+    state = maestro_to_wake()
+    if state is None:
+        return
+    from . import eventos
+
+    try:
+        eventos.post(state, wake_text(status), "orq")
+    except OSError as exc:
+        _say(f"no se pudo dejar el aviso al Maestro: {exc}")
+
+
 def reopen(session: Session) -> bool:
     """Open again a session this worker closed. Without the identity of whoever asked for the update: reopening
     what was open is not a new decision, and ``orq rc`` refuses the Maestro (the session of ``orq remote`` is it),
@@ -417,11 +461,20 @@ def publish_app(apk: Path) -> bool:
     return done.returncode == 0
 
 
+def _why(exc: Exception) -> str:
+    return shorten(" ".join(f"{type(exc).__name__}: {exc}".split()), 300)
+
+
 def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
+    """Do the planned update. Whatever raises or runs out of time on the way, it ends in a status that says it was
+    not completed, with the sessions it closed opened again if they can be and the Maestro that waits told."""
     repo = Path(plan.repo)
     status: dict = {"stamp": plan.stamp, "started": time.time(), "from_version": plan.from_version, "ok": False,
                     "repo": plan.repo, "sessions": [s.name for s in plan.sessions], "notes": []}
     previous = last_status()
+    closed: list[Session] = []              # stopped and not opened again yet
+    reopened: list[str] = []
+    broken: list[str] = []                  # what raised: any of it and the update was not completed
 
     def finish(ok: bool, note: str = "") -> dict:
         if note:
@@ -429,10 +482,37 @@ def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
             _say(note)
         status["ok"] = ok
         status["ended"] = time.time()
-        status_file().parent.mkdir(parents=True, exist_ok=True)
-        status_file().write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            status_file().parent.mkdir(parents=True, exist_ok=True)
+            status_file().write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:
+            _say(f"no se pudo guardar el resultado: {exc}")
+        wake_maestro(status)
         return status
 
+    def open_again() -> None:
+        while closed:
+            s = closed.pop(0)
+            try:
+                if reopen(s):
+                    reopened.append(s.name)
+            except Exception as exc:
+                broken.append(f"al reabrir {s.name}, {_why(exc)}")
+                _say(broken[-1])
+        status["reopened"] = list(reopened)
+
+    try:
+        return _update(plan, status, previous, closed, reopened, broken, open_again, finish, sleep)
+    except Exception as exc:
+        broken.append(_why(exc))
+        open_again()
+        return finish(False, f"La actualización se cortó: {'; '.join(broken)}. Mira logs/self-update.log.")
+
+
+def _update(plan: Plan, status: dict, previous: dict, closed: list[Session], reopened: list[str], broken: list[str],
+            open_again, finish, sleep) -> dict:
+    """The steps of ``run_worker``, which catches what they raise."""
+    repo = Path(plan.repo)
     deadline = time.time() + plan.wait_min * 60
     while True:
         waiting = {s.name: busy(s, plan.now) for s in plan.sessions}
@@ -447,16 +527,20 @@ def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
 
     for s in plan.sessions:
         _say(f"cerrando {s.name} (proceso {s.pid})")
+        closed.append(s)
         stop_session(s.pid)
-    ok, out = reinstall(repo)
+    try:
+        ok, out = reinstall(repo)
+    except Exception as exc:
+        ok, out = False, _why(exc)
+        broken.append(f"al reinstalar, {out}")
     status["reinstall"] = out[-2000:]
     version = installed_version()
     status["to_version"] = version
     status["commit"] = _git(repo, "rev-parse", "--short", "HEAD")
     if ok:
         _say(f"orq reinstalado: {version} ({status['commit']})")
-    reopened = [s.name for s in plan.sessions if reopen(s)]
-    status["reopened"] = reopened
+    open_again()
     if len(reopened) != len(plan.sessions):
         missing = [s.name for s in plan.sessions if s.name not in reopened]
         status["notes"].append(f"No se reabrieron: {', '.join(missing)}. Ábrelas con orq rc --background desde su carpeta.")
@@ -469,7 +553,12 @@ def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
             status["notes"].append(note)
             _say(note)
         elif app:
-            if publish_app(app[0]):
+            try:
+                published = publish_app(app[0])
+            except Exception as exc:
+                published = False
+                broken.append(f"al publicar la app, {_why(exc)}")
+            if published:
                 status["notes"].append(f"Publicada la app {app[1].get('name')} (versión {app[1].get('code')}).")
             else:
                 status["notes"].append("No se pudo publicar la app: orq rc app android/build/orq.apk")
@@ -478,7 +567,11 @@ def run_worker(plan: Plan, *, sleep=time.sleep) -> dict:
         status["notes"].append(f"Cambió el relé ({len(changed)} archivos, p. ej. {changed[0]}): su web la despliega "
                                "el servidor del relé (git pull y docker compose up -d --build en relay/).")
     if not ok:
-        return finish(False, "La reinstalación falló: orq sigue con la versión anterior. Mira logs/self-update.log.")
+        return finish(False, "La reinstalación falló: orq sigue con la versión anterior. Mira logs/self-update.log."
+                             + (f" ({'; '.join(broken)})" if broken else ""))
+    if broken:
+        return finish(False, f"orq quedó en {version}, pero la actualización no se completó: {'; '.join(broken)}. "
+                             "Mira logs/self-update.log.")
     return finish(True, f"Actualizado a orq {version}.")
 
 

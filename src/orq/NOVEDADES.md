@@ -4,6 +4,110 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.14.0 (2026-12-23)
+- **Al actualizar.** Reinicia todas las sesiones de orq abiertas: las antiguas no ven la cola de cerrojos. La
+  primera sesión limpia también las carpetas de los tickets ya cerrados (con el trabajo integrado, carpeta y rama;
+  sin integrar y cerrados hace más de `[worktrees] keep_days`, solo la carpeta: la rama se conserva).
+- **Cerrojos: una cola justa.** Los cerrojos (unity, adb, main…) son una cola: primero los cierres de integración
+  y lo que pide la persona, luego las compuertas y luego los autores, por orden de llegada; quien lleva mucho
+  esperando sube hasta que nadie posterior lo adelanta. Cada espera va atada a su proceso (si muere, su sitio se
+  suelta) y dos `--wait` a la vez ya no se bloquean. `orq lock` enseña la cola (`orq lock status --json` para
+  scripts), `--renew` alarga un cerrojo, el mismo `--by` no reserva dos veces y `--force` es solo de la persona (tú,
+  solo con el poder pleno y en tu proyecto). Lo que un autor espera por un cerrojo declarado no se descuenta de su
+  turno (tope `lock_wait_max_min`) ni cuenta en `orq ranking`.
+- **Cerrojos por lanzamiento.** Con `[locks] per_launch = ["unity"]`, un ticket con `--lock unity` ya no lo retiene
+  entero: varios trabajan a la vez y el cerrojo solo se toma mientras corre cada
+  `orq lock run --name unity -- <orden>` (orq se lo explica al autor; la integración solo lo toma en las compuertas
+  que lo declaran y corren). A un agente, `orq lock run` solo le ejecuta lo que permiten sus reglas o lo que se
+  aprobó para esa orden exacta; si no, sale con 126. Un Unity con `-batchmode -nographics` no hace esperar a la
+  tarjeta gráfica.
+- **El cerrojo de integración es de cada repositorio.** La integración de un proyecto ya no espera a la de otro;
+  `unity`, `adb` y `phone` siguen siendo uno para todo el ordenador y `[locks] per_project` declara más cerrojos
+  propios. `orq lock status --json` añade `proyecto_cerrojo`.
+- **Carpetas de trabajo.** Pueden ir a otro disco (`[worktrees] dir`, decisión de la persona), se limpian solas al
+  cerrar un ticket sin perder trabajo sin integrar, se borran aunque tengan rutas muy largas y
+  `[worktrees] min_free_gb` hace esperar a los tickets antes de llenar el disco (la persona recibe el aviso).
+  `orq status` dice cuánto ocupan. **Costumbre que sobra:** pedir `orq worktree prune` tras cada tanda.
+- **Se comprueba al pedir, no al llegar el turno.** `orq ticket integrate` comprueba en el acto el mensaje del
+  commit (hook `commit-msg` del proyecto y `[integrate] subject_max`) y si la rama choca. `orq ticket new` rechaza
+  rutas de `--context` que no existen y sugiere la más parecida.
+- **Corregir los criterios.** `orq ticket criterios <id>` cambia los criterios de un ticket ya creado; el revisor
+  juzga contra los vigentes. **Costumbre que sobra:** recortar el alcance solo con una nota.
+- **Tickets en orden.** `orq ticket new … --despues-de T-NNN` deja un ticket en cola hasta que el otro esté
+  integrado (o hecho, si es de solo lectura); `orq ticket despues` ve y cambia esas esperas, y si el otro se
+  cancela o falla orq avisa en vez de arrancarlo.
+- **Ponerse al día sin perder lo resuelto.** Una rama con un choque ya resuelto en una fusión se pone al día sola,
+  sin volver a chocar; hecha sobre otro ticket ya integrado, lleva solo sus propios commits. **Costumbre que
+  sobra:** pedir al autor que deje la rama lineal en un único commit tras fusionar.
+- **Aprobar no deja trabajo huérfano.** Aprobar (orden, interfaz o teléfono) un trabajo sin integrar ya no lo
+  cierra: queda aprobado y dice cómo integrarlo; `orq ticket integrate` recupera un HECHO con trabajo pendiente.
+  Sin el poder pleno no apruebas lo que está en revisión, no reabres lo que cerró la persona y solo integras el
+  commit que aprobaron todos los revisores. `orq ticket compuertas` vale también cuando el autor contestó que el
+  fallo no era suyo sin tocar nada.
+- **Te despiertas menos.** Un Maestro sin nada que hacer ya no se despierta en bucle: la salud solo avisa de los
+  cerrojos que afectan a tu proyecto, lo ya resuelto se descarta y, tras un corte de cuota, no se te reanuda si
+  solo te había abierto un aviso ni más de 2 veces seguidas.
+- **Perfil.** Cambiar una sección entera o `orq perfil revertir` también pasan por la persona si tocan una clave
+  sensible, y una aprobación se aplica una sola vez. El aviso de «había otro laboratorio» mira su cuota.
+- **Permisos.** Una regla de prefijo (`git status*`) ya no cubre lo que la consola ejecuta antes o después de la
+  orden: paréntesis, bloques y asignaciones en PowerShell; heredoc con delimitador partido, `$'…'`, `<(…)`, un `&`
+  suelto o un salto de línea en Bash. Esas órdenes se preguntan.
+- **Lo que orq no pudo comprobar no lo da por hecho.** Un git que falla o se cuelga (se corta solo a su límite) ya
+  no se toma por «la rama no existe»: orq no borra, no cierra ni da por resuelta una espera, y lo dice. Una
+  compuerta que agota su tiempo conserva en su registro lo que había escrito.
+- **Varios.** `orq models` rotula cada alias de Claude con la versión que de verdad responde. `orq rsi` no repite
+  lecciones ya vistas ni las de los manuales (`[rsi] manuals`; `orq rsi descartar --lecciones` las cierra todas).
+  Codex tiene su propia cuota: una de Gemini agotada ya no lo frena. Un agente de ticket no puede usar
+  `orq ticket despues` ni `orq ticket criterios`.
+
+## 0.13.0 (2026-12-12)
+- **Escribe solo cuando hace falta.** Escribe a la persona cuando deba saber, decidir o aprobar algo, cuando
+  termines lo que pidió o cuando pregunte. En un turno que abrió un aviso de orq y sin nada para ella, contesta
+  con una sola línea que empiece por `[registro] `: queda en «Actividad», fuera del chat y sin notificarla.
+  **Costumbre que sobra:** contar cada cambio de estado de un ticket y repetir lo que sigue pendiente.
+- **Chat limpio en la app y la web.** El chat es solo la conversación; órdenes, avisos de orq y registro están en
+  «Actividad» (menú de la tarjeta del Maestro). La vista ya no salta al llegar mensajes y al abrir la app están
+  los últimos 60 mensajes aunque haya cientos de órdenes en medio.
+- **Te despiertas menos.** Los avisos de orq te llegan juntos: los que no piden actuar esperan (hasta 15 min, al
+  siguiente urgente o al mensaje de la persona) y no se te cuenta lo que tú mismo cancelas, cierras o apruebas.
+  Lo urgente entra en el turno en curso con Claude o un modelo local (los permisos, también con agy). Cuando ya
+  lees más de 100.000 tokens por llamada, se juntan durante 60 s.
+- **El aviso trae el resultado.** El aviso de un ticket trae veredictos, hallazgos que bloquean, compuertas, coste
+  y dónde está la entrega. **Costumbre que sobra:** pedir `orq ticket show` solo para eso.
+- **Ampliar el alcance.** `orq ticket alcance <id> --allow <glob> --motivo "…"` añade rutas a lo que puede
+  modificar un ticket ya creado (no lo reservado; se rechaza mientras un orq lo está trabajando).
+- **Publicar sin ticket.** `orq publicar` hace el push (nunca forzado) de la rama del proyecto; tú, solo con el
+  poder pleno y `--motivo`. Ya no hace falta dejar una integración para el final solo por el push.
+- **`self-update` te despierta.** Si la lanzas tú, termina tu turno: al reabrirse te llegan el resultado
+  (también si no se completó) y las novedades.
+- **Reintento de compuertas.** Una compuerta puede declarar `retry_cmd`: si falla, orq la reintenta una vez sin
+  modelo antes de devolver el ticket a su autor, salvo que la primera pasada haya cambiado archivos. Lo que pasa
+  así queda marcado como inestable y `orq rsi` avisa de lo que se repite. Cambiar `retry_cmd` lo decide la persona.
+- **Coste.** En `implement` y `validator` S o M, fuera de rutas reservadas o de riesgo, empieza por el primer
+  escalón de un modelo más barato que el más capaz de ese laboratorio (`orq ticket new` te lo recuerda con el
+  coste por éxito de ambos, si `orq ranking` lo sabe); lo mismo en research y en auditorías de cambios pequeños.
+  Junta en un ticket los cambios pequeños y relacionados y comprueba con consultas acotadas en vez de volcar
+  diffs o registros. El encargo de los autores ya pide salidas breves y una entrega corta con apartados fijos.
+- **Correcciones más baratas** (`[limits] fresh_correction_at`, apagado por defecto; p. ej. 200000): si la
+  conversación del autor ya lee más que eso por llamada, corrige en una sesión limpia con su encargo y un relevo
+  (su entrega, su rama y el motivo) en vez de arrastrar todo lo que leyó al construir.
+- **El Maestro se mide y se compacta por tamaño.** `orq status` dice cuántos turnos llevas, cuántos por avisos,
+  cuánto lees por llamada y cuánto has costado (el coste, solo con Claude). Con `[maestro] compact_tokens`
+  (apagado por defecto; `orq rsi` propone un valor, nunca menos de 250000) te compactas en una pausa al superar
+  esa lectura. Todo relevo lleva además tus tickets abiertos, las decisiones y los pendientes, con un resumen
+  más largo.
+- **Cifras para proyectos grandes.** Por defecto: compuertas 60 min, `self-update --esperar` 120, esperas de
+  cerrojo y de tarjeta gráfica 90, `orq ask` 1 h, `context.warn_tokens` 25000. El índice de memoria conserva lo
+  último (12000 caracteres), no lo primero.
+- **Dejó de pasar:**
+  - un autor o un revisor podía ejecutar `orq ticket alcance` u `orq publicar` haciéndose pasar por la persona:
+    ahora también lo niegan las reglas de su motor;
+  - un teléfono recién emparejado o revocado podía quedar sin verse cuando dos guardados caían en el mismo
+    instante del reloj de archivos (`orq rc`);
+  - un fallo pasajero al leer la lista de teléfonos emparejados o la clave de la casa podía borrarla o cambiarla
+    por otra: ahora `orq rc` reintenta, no escribe encima y aparta un archivo dañado como `<nombre>.roto-<fecha>`;
+    mientras no puede leer un cambio, no acepta órdenes ni manda nada (podría ser una revocación).
+
 ## 0.12.0 (2026-12-11)
 - **Poder pleno.** La persona te da, por unas horas y con un objetivo, todo lo que puede ella con orq
   (`orq piloto pleno --horas 8 --objetivo "…"`; solo ella lo enciende y lo alarga, como mucho 24 h). Mientras

@@ -102,6 +102,26 @@ def record(name: str, code: int, seconds: float, log_text: str, folder: Path, st
     return item
 
 
+def _retried(retry: dict) -> list[str]:
+    """A gate that failed and was run again with its ``retry_cmd`` (core/reintento.py): what failed the first time,
+    and with what it was repeated, so that the reviewer can tell what the retry proves."""
+    if retry.get("refused"):
+        lines = [f"- **Ningún reintento cuenta**: {retry['refused']}; lo que cuenta es el fallo del primer intento."]
+    else:
+        lines = [f"- **Hubo un reintento**: el primer intento falló (código {retry.get('code')}, "
+                 f"{retry.get('seconds', 0):g} s) y orq ejecutó una vez, sin modelo, `{retry.get('command')}`. Lo que "
+                 f"sigue a este bloque (totales, archivos) es del reintento, que puede no haber repetido la batería "
+                 f"entera."]
+    if retry.get("failed"):
+        lines.append("- Falló la primera vez: " + "; ".join(retry["failed"]))
+    if retry.get("totals"):
+        lines.append("- Totales del primer intento: " + ", ".join(f"{k} {v}" for k, v in retry["totals"].items()))
+    if retry.get("tail"):
+        lines += ["", "Final de la salida del primer intento:", "```",
+                  "\n".join(retry["tail"].splitlines()[-30:]), "```"]
+    return lines
+
+
 def render(items: list[dict], skipped: list[str]) -> str:
     """``.orq/PRUEBAS.md``: what the reviewer reads."""
     lines = ["# Lo que comprobaron las compuertas", "",
@@ -111,8 +131,15 @@ def render(items: list[dict], skipped: list[str]) -> str:
     if not items and not skipped:
         lines.append("No corrió ninguna compuerta sobre este cambio.")
     for item in items:
+        retry = item.get("retry")
         mark = "pasó" if item["ok"] else f"FALLÓ (código {item['code']})"
+        if retry and retry.get("refused"):
+            mark += " (sin reintento que valga)"
+        elif retry:
+            mark += " (inestable: pasó al reintentarla)" if item["ok"] else " (también al reintentarla)"
         lines.append(f"## {item['gate']}: {mark}, {item['seconds']:g} s")
+        if retry:
+            lines += _retried(retry)
         if item.get("reused"):
             # core/reuso.py: it passed on this same tree a moment ago, and that pass is what it shows
             lines.append(f"- No se repitió: {item['reused']}. Lo de abajo es lo que probó entonces.")

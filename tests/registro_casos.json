@@ -1,0 +1,10 @@
+[
+  {"name": "un mensaje sin marcas", "text": "Listo: T-012 integrado.\n\nTe toca probarlo.", "said": "Listo: T-012 integrado.\n\nTe toca probarlo.", "log": []},
+  {"name": "solo registro", "text": "[registro] Encargué T-014.", "said": "", "log": ["Encargué T-014."]},
+  {"name": "varias líneas, todas de registro", "text": "[registro] Encargué T-014.\n\n  [registro] Relancé T-015.\n", "said": "", "log": ["Encargué T-014.", "Relancé T-015."]},
+  {"name": "mixto: solo lo no marcado es para la persona", "text": "[registro] Anoté el fallo en T-014.\n\nT-012 espera tu sí.\n[registro] Puse la lista al día.", "said": "T-012 espera tu sí.", "log": ["Anoté el fallo en T-014.", "Puse la lista al día."]},
+  {"name": "la marca a media línea no cuenta", "text": "La marca es [registro] y va al principio.", "said": "La marca es [registro] y va al principio.", "log": []},
+  {"name": "dentro de un bloque de código no cuenta", "text": "Así se ve:\n```\n[registro] ejemplo\n```", "said": "Así se ve:\n```\n[registro] ejemplo\n```", "log": []},
+  {"name": "un elemento de lista no es una marca", "text": "- [registro] no", "said": "- [registro] no", "log": []},
+  {"name": "vacío", "text": "  \n ", "said": "", "log": []}
+]

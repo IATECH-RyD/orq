@@ -23,6 +23,9 @@ POOL_GEMINI = "gemini"
 POOL_ARGON = "gemini-argon"
 POOL_AGY_3P = "agy-3p"
 POOL_LOCAL = "local"
+#: OpenAI through the Codex CLI (the person's ChatGPT account). It does not report its windows: no known limit until
+#: a run is cut (``mark_hit``). The GPT models agy serves draw from agy's own (``POOL_AGY_3P``)
+POOL_OPENAI = "codex"
 
 #: with no reset time to go by, the first wait after a cut and the longest one
 RETRY_FIRST = 15 * 60.0
@@ -37,6 +40,7 @@ POOL_LABEL = {
     POOL_ARGON: "Argon",
     POOL_AGY_3P: "Claude/GPT por agy",
     POOL_LOCAL: "Local",
+    POOL_OPENAI: "OpenAI (Codex)",
 }
 
 
@@ -80,6 +84,8 @@ def pool_for(engine: str, model: str) -> str:
         return POOL_ANTHROPIC
     if engine == "ollama":
         return POOL_LOCAL
+    if engine == "codex":
+        return POOL_OPENAI
     m = model.lower()
     if m.startswith("claude") or m.startswith("gpt"):
         return POOL_AGY_3P

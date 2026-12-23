@@ -12,7 +12,8 @@ Three things decide it:
   or an agent working on another project, takes one with ``orq gpu reserve`` and gives it back
   with ``orq gpu release``. A reservation names its holder and expires.
 - **Processes that use the card on their own**: by default, the Unity Editor (also in batch mode:
-  compiling and testing load the engine). A reservation made with ``unity_agreed`` means the
+  compiling and testing load the engine), unless it runs with ``-batchmode -nographics``, which never opens
+  the card: it is shown, and nobody waits for it. A reservation made with ``unity_agreed`` means the
   person running Unity said it would stay idle, and lets local work in anyway.
 - **Free memory**: if other programs hold so much of the card that a local model would not fit.
 
@@ -71,11 +72,13 @@ class Lease:
 
 @dataclass
 class Blocker:
-    """A process that uses the card on its own."""
+    """A process that uses the card on its own, or a Unity that does not (``graphics``)."""
 
     name: str
     pid: int
     detail: str = ""
+    #: False for a Unity started with ``-batchmode -nographics``: open (for the ``unity`` lock), but not on the card
+    graphics: bool = True
 
     def describe(self) -> str:
         return self.name + (f" ({self.detail})" if self.detail else "")
@@ -84,7 +87,10 @@ class Blocker:
 @dataclass
 class GpuState:
     lease: Lease | None = None
+    #: what uses the card
     blockers: list[Blocker] = field(default_factory=list)
+    #: a Unity open without graphics: shown, and nobody waits for it
+    idle: list[Blocker] = field(default_factory=list)
     used_mb: int | None = None
     total_mb: int | None = None
     utilization: int | None = None
@@ -110,6 +116,8 @@ class GpuState:
                        + f", desde las {time.strftime('%H:%M', time.localtime(float(req.get('since', 0))))}")
         for blocker in self.blockers:
             out.append("en uso por " + blocker.describe())
+        for blocker in self.idle:
+            out.append(f"{blocker.describe()}: sin gráficos, no usa la tarjeta")
         for name, mb in self.loaded:
             out.append(f"modelo local cargado: {name} ({mb / 1024:.1f} GB)")
         return out
@@ -182,6 +190,7 @@ def watch(names: list[str]) -> None:
 
 
 def find_blockers() -> list[Blocker]:
+    """Every Unity Editor open and every program watched, also a Unity that does not use the card (``graphics``)."""
     def compute():
         found = []
         for pid, exe, cmdline in _processes():
@@ -195,7 +204,9 @@ def find_blockers() -> list[Blocker]:
                 elif "-executeMethod" in cmdline:
                     what = ", ejecutando " + (_arg(cmdline, "-executeMethod") or "un método")
                 detail = f"{mode}{what}" + (f", proyecto {Path(project).name}" if project else "")
-                found.append(Blocker("Unity", pid, detail))
+                # only in batch mode does Unity do without the card: an Editor with its window uses it all the same
+                without = {"-nographics", "-batchmode"} <= set(cmdline.lower().split())
+                found.append(Blocker("Unity", pid, detail, graphics=not without))
             elif Path(exe).name.lower() in _watched_names():
                 found.append(Blocker(Path(exe).name, pid))
         return found
@@ -300,7 +311,9 @@ def pending_requests(except_holder: str | None = None) -> dict[str, dict]:
 
 def state() -> GpuState:
     used, total, util = read_card()
-    return GpuState(lease=read_lease(), blockers=find_blockers(), used_mb=used, total_mb=total,
+    found = find_blockers()
+    return GpuState(lease=read_lease(), blockers=[b for b in found if b.graphics],
+                    idle=[b for b in found if not b.graphics], used_mb=used, total_mb=total,
                     utilization=util, loaded=loaded_local_models())
 
 
@@ -315,7 +328,7 @@ def can_use(holder: str = ORQ, need_mb: int = 0, current: GpuState | None = None
         who = ", ".join(f"{name}" + (f" (para {v.get('purpose')})" if v.get("purpose") else "") for name, v in asking.items())
         return False, f"{who} pidió la tarjeta"
     agreed = lease is not None and lease.holder == holder and lease.unity_agreed
-    blockers = [b for b in s.blockers if not (agreed and b.name == "Unity")]
+    blockers = [b for b in s.blockers if b.graphics and not (agreed and b.name == "Unity")]
     if blockers:
         return False, "la tarjeta está en uso por " + ", ".join(b.describe() for b in blockers)
     if need_mb and s.free_mb is not None:

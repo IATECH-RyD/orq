@@ -9,11 +9,12 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from ..config import MaestroSpec
-from ..core import events as E, fleet as F, models as M
+from ..core import despues, events as E, fleet as F, models as M
 from ..core.catalog import model_tag
 from ..core.events import Ev, shorten
 from ..core.fleet import AgentView, fmt_age, fmt_tokens
 from ..core.labs import LABS, UNKNOWN, lab_color, lab_name, lab_of
+from ..core.maestro import MAESTRO_ID, split_registro
 from ..core.models import Decision, Ticket
 from ..core.quota import POOL_ANTHROPIC, POOL_LABEL, POOL_LOCAL, QuotaBoard, fmt_remaining
 from ..core.review import NOT_INDEPENDENT
@@ -24,6 +25,7 @@ STATE_STYLE = {
     F.THINKING: "white",
     F.TOOL: "cyan",
     F.WAIT_PROCESS: "yellow",
+    F.WAIT_LOCK: "yellow",
     F.SUBAGENT: "plum1",
     F.RETRY: "yellow",
     F.QUOTA: "bold yellow",
@@ -220,7 +222,7 @@ def fleet_row(view: AgentView, now: float, stall_s: float, activity_width: int =
     done = state in F.DONE_STATES
     age = (view.ended or now) - view.started if done else now - view.state_since
     ctx = f"{view.context_pct:.0%}" if view.context_pct is not None else ("" if not view.context_tokens else fmt_tokens(view.context_tokens))
-    activity = view.activity
+    activity = view.shown_activity
     if view.looping():
         activity = "(repite la misma llamada) " + activity
     if view.denials and not done:
@@ -323,12 +325,18 @@ def event_lines(ev: Ev, child_number: str | None = None) -> list[RenderableType]
         internal = ev.data.get("internal")
         if internal == "relevo":
             return [line("— orq pide al Maestro un resumen para el relevo", "italic orchid")]
+        if internal == "compactar":
+            return [line("— orq pide a la CLI del Maestro que compacte su sesión", "italic orchid")]
         shown = body if len(body) <= 600 else body[:600] + f"… ({len(body)} caracteres)"
         if internal:
             return [line("orq> " + shown.removeprefix("[aviso de orq] "), "orchid")]
         return [line("tú> " + shown, "bold cyan")]
     if kind == E.TEXT:
         text = ev.data.get("text", "").rstrip()
+        if ev.agent_id == MAESTRO_ID and not child_number:
+            said, log = split_registro(text)
+            if log and not said:        # the Maestro's own log: in sight, but dim
+                return [line(shorten(" · ".join(log), 600), "grey50")]
         if child_number or "\n" not in text and len(text) < 160:
             return [line(text)]
         return [line("responde:", "grey62"), Markdown(text)]
@@ -398,15 +406,21 @@ def who_text(ticket: Ticket) -> Text:
     return text
 
 
-def ticket_row(ticket: Ticket) -> list[Text]:
-    """Two lines per ticket: what it is, then who does it."""
+def ticket_row(ticket: Ticket, lock_wait: str = "") -> list[Text]:
+    """Two lines per ticket: what it is, then who does it, or the lock it waits for (``locks.Wait.text``)."""
     style = TICKET_STYLE.get(ticket.state, "white")
     what = Text(shorten(ticket.title, 80))
     what.append(chr(10))
-    what.append_text(who_text(ticket))
+    if lock_wait:
+        what.append(lock_wait, style="yellow")
+    else:
+        what.append_text(who_text(ticket))
+    state = Text(ticket.state_label() + (f" r{ticket.round}" if ticket.round else ""), style=style)
+    if ticket.waits_on:             # «--despues-de»: queued because another has to go first
+        state.append(chr(10) + despues.line(ticket.waits_on), style="#ffd75f")
     return [
         Text(ticket.id, style="bold"),
-        Text(ticket.state_label() + (f" r{ticket.round}" if ticket.round else ""), style=style),
+        state,
         what,
     ]
 
@@ -419,6 +433,8 @@ def ticket_card(ticket: Ticket) -> list[RenderableType]:
     head.append(f"  {ticket.kind}  ronda {ticket.round}/{ticket.max_rounds}", style="grey62")
     out.append(head)
     out.append(Text(ticket.title, style="bold"))
+    if ticket.waits_on:
+        out.append(Text(despues.line(ticket.waits_on), style="#ffd75f"))
     if ticket.author:
         t = Text("autor:    ")
         t.append_text(lab_badge(ticket.author.lab))

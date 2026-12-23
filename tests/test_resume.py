@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 
+from conftest import deliver_notices
+
+from orq.config import MaestroSpec
 from orq.core import events as E, models as M
+from orq.core.maestro import MaestroSession
 from orq.core.quota import POOL_ANTHROPIC, POOL_GEMINI, QuotaBoard, RETRY_FIRST, Window
 from orq.core.resume import RESUME_TEXT, auto_resume, set_auto_resume, when
 
@@ -108,6 +113,7 @@ async def test_the_maestro_cut_for_quota_is_woken_when_the_window_resets(repo):
     hub, scheduler = hub_for(repo, {})
     seen = moments(hub)
     maestro = FakeMaestro()
+    hub.maestro_session = maestro
     scheduler.watch.maestro = lambda: maestro
     hub.quota.mark_hit("claude", "opus")
     scheduler.tick()
@@ -115,10 +121,30 @@ async def test_the_maestro_cut_for_quota_is_woken_when_the_window_resets(repo):
     assert not maestro.sent
     hub.quota.pools.clear()
     scheduler.tick()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    await hub.avisos._task                                      # no window: that same tick sends it
     assert maestro.sent == [(RESUME_TEXT, "aviso")] and maestro.quota_cut is False
     assert [d["moment"] for d in seen] == ["quota", "resumed"]
     scheduler.tick()
-    await asyncio.sleep(0)
+    await deliver_notices(hub, after=3600)
     assert len(maestro.sent) == 1                               # once
+
+
+async def test_what_was_to_resume_it_is_dropped_if_the_person_speaks_first(repo, tmp_path, monkeypatch):
+    log = tmp_path / "recibido.ndjson"
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    hub, scheduler = hub_for(repo, {"*": "ok"})
+    session = MaestroSession(hub, MaestroSpec.parse("claude:opus@high"))
+    scheduler.watch.maestro = lambda: session
+    await session.send("hola")
+    await session.run.wait_turn()
+    session.quota_cut = session.cut_owed = True
+    hub.quota.mark_hit("claude", "opus")
+    scheduler.watch.tick()
+    hub.quota.pools.clear()
+    scheduler.watch.tick()                                      # queued, not gone yet
+    await session.send("cambia de plan")
+    await session.run.wait_turn()
+    assert json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["text"] == "cambia de plan"
+    await deliver_notices(hub, after=3600)
+    assert RESUME_TEXT not in log.read_text(encoding="utf-8") and not hub.avisos._items
+    await session.close()

@@ -1,6 +1,8 @@
 // The one store. The network layer (or the demo) feeds it messages; views subscribe and read.
 // Nothing here touches the DOM.
 
+import { capEvents } from './actividad.js';
+
 const CONVERSATION_CAP = 400;
 const AGENT_LOG_CAP = 120;
 
@@ -180,6 +182,22 @@ function list(value) {
   return Array.isArray(value) ? value : [];
 }
 
+// A publication reaches the phone twice with two clocks (the note live, and the one saved in the transcript): it
+// is one, by its artefact and version.
+const eventKey = (e) => {
+  const art = e.kind === 'status' && e.data && e.data.artifact;
+  if (art) return `artifact|${art.id}|${art.version}`;
+  return `${e.ts}|${e.kind}|${e.agent_id}|${e.parent || ''}|${(e.data && e.data.id) || ''}`;
+};
+
+/** The events held and those of a new picture, each once, in order. */
+function joined(held, fresh) {
+  if (!held.length || !fresh.length) return fresh;
+  const have = new Set(fresh.map(eventKey));
+  const kept = held.filter((e) => !have.has(eventKey(e)));
+  return kept.length ? [...kept, ...fresh].sort((a, b) => (a.ts || 0) - (b.ts || 0)) : fresh;
+}
+
 function applySnapshot(m) {
   S.has = true;
   S.cached = !!m.cached;
@@ -187,7 +205,11 @@ function applySnapshot(m) {
   S.project = m.project || null;
   S.maestro = m.maestro || null;
   const c = m.conversation || {};
-  S.conversation = { id: c.id || '', title: c.title || '', events: list(c.events).slice(-CONVERSATION_CAP) };
+  const events = list(c.events);
+  // The picture brings the last events of the conversation, and of its saved transcript only: of the same
+  // conversation, what this phone already had stays, so that nothing the person is reading goes away.
+  const held = c.id && c.id === S.conversation.id ? S.conversation.events : [];
+  S.conversation = { id: c.id || '', title: c.title || '', events: capEvents(joined(held, events), CONVERSATION_CAP) };
   S.tickets = list(m.tickets);
   S.fleet = list(m.fleet);
   S.decisions = list(m.decisions);
@@ -263,7 +285,7 @@ function applyEv(ev) {
     if (ev.kind !== 'text_delta' && ev.kind !== 'thinking' && ev.kind !== 'usage') {
       const events = S.conversation.events;
       events.push(ev);
-      if (events.length > CONVERSATION_CAP) events.splice(0, events.length - CONVERSATION_CAP);
+      if (events.length > CONVERSATION_CAP) S.conversation.events = capEvents(events, CONVERSATION_CAP);
     }
   } else if (who === 'maestro' || who === 'orq') {
     const events = S.conversation.events;
@@ -274,7 +296,7 @@ function applyEv(ev) {
         S.stream = '';
       }
       events.push(ev);
-      if (events.length > CONVERSATION_CAP) events.splice(0, events.length - CONVERSATION_CAP);
+      if (events.length > CONVERSATION_CAP) S.conversation.events = capEvents(events, CONVERSATION_CAP);
     }
     if (who === 'maestro') {
       if (hint(S.maestro, ev)) keys.push('maestro');
@@ -314,7 +336,7 @@ export function apply(m) {
       break;
     case 'conversation':
       if (!forThis) break;
-      S.conversation = { id: m.id || '', title: m.title || '', events: list(m.events).slice(-CONVERSATION_CAP) };
+      S.conversation = { id: m.id || '', title: m.title || '', events: capEvents(list(m.events), CONVERSATION_CAP) };
       S.stream = '';
       emit('conversation');
       break;

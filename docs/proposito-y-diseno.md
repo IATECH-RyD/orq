@@ -67,8 +67,8 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 | G3 | **El revisor trabaja a ciegas.** Ve el diff leído de objetos de git, los criterios y el resultado de las compuertas. Nunca ve el informe ni la justificación del autor. | Si lee el razonamiento del autor, se deja convencer por él. | `core/context.py` (`review_brief`), `core/scheduler.py` (copia del commit para el revisor). |
 | G4 | **Las citas de los hallazgos se comprueban sin ningún modelo.** Un hallazgo cuyo `archivo:línea` o cita literal no existe en el commit se descarta y se cuenta. | Un revisor también inventa. Sus hallazgos son material a verificar, no un veredicto. | `core/review.py` (`verify_findings`). |
 | G5 | **Compuerta antes que revisor.** Si fallan las pruebas, el alcance o la compilación, el trabajo vuelve al autor sin gastar tokens de revisión (si solo se repitieron las compuertas con `orq ticket compuertas`, se para para la persona). | No pagar por revisar lo que una máquina ya rechaza. | `core/scheduler.py` (`_gates` antes de `_one_review`). |
-| G6 | **Aislamiento.** Cada ticket trabaja en su propia carpeta y rama. El estado de orq vive fuera del repositorio. Los cerrojos con nombre ordenan lo que no se puede compartir (Unity, el teléfono, `main`). | Problema 4. Además, no ensuciar `git status` de ningún proyecto. | `core/worktrees.py`, `paths.py`, `core/locks.py`, `core/write_guard.py`. |
-| G7 | **Lo irreversible lo decide la persona.** Aprobar, integrar, cerrar, cancelar, borrar carpetas, contestar decisiones y encender el piloto. orq no hace push salvo que el perfil lo pida (`[integrate] push`, desactivado por defecto) o se pida al integrar (`--publicar`), y nunca fuerza nada. **Excepción escrita: el poder pleno.** La persona puede delegarlo todo en el Maestro durante un plazo de como mucho 24 horas (`MAX_HOURS`, una constante del código, no una clave del perfil). Encenderlo, alargarlo o cambiar su objetivo sigue siendo solo suyo, también con el modo activo, igual que dar a otro dispositivo el control de la sesión. Todo lo hecho con él queda en un rastro, y lo que no se puede anotar no se hace. | La persona es responsable de lo que entra y se publica; si delega, lo hace por escrito, con plazo y sabiendo qué se hizo. | `adapters/base.py` (`PERSON_ONLY`), `core/caller.py` (`refusal`, `kept_by_person`), `config.py` (`push: bool = False`), `core/pleno.py` (`active_in`, `problem`, `record`, `still_on`), `core/integrate.py` (`integrate`, `_publish`). |
+| G6 | **Aislamiento.** Cada ticket trabaja en su propia carpeta y rama. El estado de orq vive fuera del repositorio. Los cerrojos con nombre ordenan lo que no se puede compartir (Unity, el teléfono, y en cada proyecto su `main`), con una sola cola por clase y llegada. | Problema 4. Además, no ensuciar `git status` de ningún proyecto. | `core/worktrees.py`, `paths.py`, `core/locks.py`, `core/write_guard.py`. |
+| G7 | **Lo irreversible lo decide la persona.** Aprobar, integrar, cerrar, cancelar, borrar carpetas, contestar decisiones y encender el piloto. orq no hace push salvo que el perfil lo pida (`[integrate] push`, desactivado por defecto) o se pida al integrar (`--publicar`) o suelto con `orq publicar` (de la persona; el Maestro, solo con el poder pleno y `--motivo`; un agente, nunca), y nunca fuerza nada. **Excepción escrita: el poder pleno.** La persona puede delegarlo todo en el Maestro durante un plazo de como mucho 24 horas (`MAX_HOURS`, una constante del código, no una clave del perfil). Encenderlo, alargarlo o cambiar su objetivo sigue siendo solo suyo, también con el modo activo, igual que dar a otro dispositivo el control de la sesión. Todo lo hecho con él queda en un rastro, y lo que no se puede anotar no se hace. | La persona es responsable de lo que entra y se publica; si delega, lo hace por escrito, con plazo y sabiendo qué se hizo. | `adapters/base.py` (`PERSON_ONLY`), `core/caller.py` (`refusal`, `kept_by_person`), `config.py` (`push: bool = False`), `core/pleno.py` (`active_in`, `problem`, `record`, `still_on`), `core/integrate.py` (`integrate`, `_publish`), `core/publicar.py`. |
 | G8 | **Lo que escribe un agente es un dato, no una instrucción.** Nada de un diff, un informe o un veredicto se ejecuta como orden de orq ni cuenta como aprobación de la persona. | Inyección de instrucciones. | Todo el flujo. Merece revisión específica (sección 9). |
 | G9 | **Cada agente recibe solo lo suyo:** rol, encargo, herramientas, carpeta. Lo que no está en el encargo, el agente no lo sabe. | Problema 6. También que el trabajo se pueda reproducir. | `core/context.py`, `core/kit.py`. |
 | G10 | **Toda afirmación lleva su prueba.** Las entregas enlazan su evidencia (registros de compuertas, capturas) y dicen quién la verificó. | Problema 3. | `core/deliveries.py`, `core/evidencia.py`. |
@@ -140,11 +140,14 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
    - `validator` escribe pruebas.
 
    orq estima la dificultad previa por lo que nombra el encargo.
-2. **Se prepara:** toma sus cerrojos y crea su carpeta desde la rama del proyecto.
+2. **Se prepara:** toma sus cerrojos (los de `[locks] per_launch` no: los toma cada orden que los usa) y crea su carpeta desde la rama del proyecto.
 3. **Trabaja el autor.** Al terminar, orq comprueba si escribió alguna marca: si pide un permiso o si no pudo
    corregir.
 4. **Compuertas.** Si la rama del proyecto avanzó, primero pone el trabajo al día encima de ella, para que se
-   revise lo que de verdad se integrará. Después ejecuta las compuertas del perfil y del ticket. Con
+   revise lo que de verdad se integrará: con un rebase si la rama es lineal, y fusionando la rama del proyecto
+   en ella si ya tiene commits de fusión (un choque resuelto, que un rebase perdería) o si el rebase choca. De
+   una rama hecha sobre el trabajo de otro ticket ya integrado, solo sus propios commits quedan encima.
+   Después ejecuta las compuertas del perfil y del ticket. Con
    `[integrate] reuse_gates`, una compuerta que ya pasó sobre exactamente el mismo árbol de git, con la misma
    definición y hace menos de `reuse_gates_minutes`, no se repite y lo dice (`core/reuso.py`): solo se anotan
    pasos buenos sobre una carpeta sin cambios por confirmar antes y después de correr, y las compuertas con
@@ -152,18 +155,28 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
    entorno, archivos ignorados por git ni versiones de herramientas, y la compuerta reutilizada al integrar ya
    no corre en la carpeta limpia de integración (un paso que dependía de un archivo ignorado o generado no se
    detecta).
+   Una compuerta con `retry_cmd` que falla (y no por tiempo) se repite una vez, sin modelo
+   (`core/reintento.py`); si pasa, sigue como pasada **inestable**, escrita en el historial, en la evidencia del
+   revisor, en el paso de integración y en la ficha, y nunca anotada para `reuse_gates`. No hay reintento que
+   valga tras una pasada que cambió archivos que git sigue o movió `HEAD`: se comprobaría otra cosa que el commit. Límite declarado: lo que
+   el reintento demuestra es lo que ejecute `retry_cmd` (con `--lf` de pytest, solo las pruebas que fallaron, así
+   que un fallo real intermitente o que dependa del orden puede pasar): por eso lo decide la persona y todo queda
+   a la vista.
    Si una compuerta falla por algo ajeno al cambio, `orq ticket compuertas` (la persona o el Maestro) las repite
    sobre la rama tal como está, sin turno del autor ni ronda (`core/compuertas.py`): si pasan, el ticket sigue
    como tras unas compuertas buenas (si su revisor pide cambios, entonces trabaja el autor); si no, se para para
    la persona con el registro de la compuerta que falló. Lo aprobado es el commit que había en la rama, y si no
-   es el que se entregó, se dice y lo revisa su revisor. Solo vale para un escalado por una compuerta, no para
-   uno con el trabajo a medias.
+   es el que se entregó, se dice y lo revisa su revisor. Solo vale para un escalado por una compuerta (o porque
+   el autor, devuelto por una, contestó que no podía corregirlo sin tocar nada), no para uno con el trabajo a
+   medias.
 5. **Revisión ciega.** Si el revisor pide cambios con hallazgos bloqueantes de cita verificada, el ticket pasa
    a corrección con esos hallazgos, hasta `max_rounds` (2 por defecto). Después, escala. Desde la ronda 1, el
    mismo revisor retoma su conversación cuando su CLI lo permite. Recibe sus hallazgos anteriores (no lo que el
    autor dijo de ellos) y, en `.orq/CAMBIOS.patch`, solo lo que cambió desde su revisión. Verifica primero lo
    que pidió; fuera de eso solo informa de lo bloqueante o mayor.
-6. **Te espera.** La persona ve qué se hizo, cómo se revisó y cuánto costó.
+6. **Te espera.** La persona ve qué se hizo, cómo se revisó y cuánto costó. Aprobarlo (con
+   `orq ticket approve`, en la interfaz o en el teléfono) no lo cierra mientras su trabajo no esté integrado:
+   queda esperando la integración.
 7. **Integración** en un solo commit, en una carpeta aparte. Pasa las compuertas de integración (con
    `reuse_gates`, salta las que ya pasaron sobre ese mismo árbol, como el de una rama que estaba al día), avanza
    la rama solo si es *fast-forward* y luego ejecuta los pasos de cierre, que siempre corren. Con varios esperando, «Integrar todos»
@@ -234,6 +247,13 @@ resolverlas.
    3 y 5 dólares de equivalente de API. Desde la 0.11.1, el revisor de la ronda 1 en adelante retoma su sesión y
    mira solo lo nuevo. Desde la 0.11.2, lo que el ticket nombra con `--context` el revisor lo consulta en su copia
    en vez de leerlo entero. En la ronda 0, autor y revisor siguen leyendo el código cada uno por su cuenta.
+   Una corrección del autor retomaba su conversación entera y costaba casi lo mismo que construir. Con
+   `[limits] fresh_correction_at` (apagado por defecto), un autor cuya última llamada leía más que el umbral
+   corrige en una sesión limpia: su encargo entero más un relevo con su entrega, su rama y el motivo
+   (`core/scheduler.py`, `_clean_correction`). Lo cortado y la primera pasada siguen reanudando. Las notas se
+   siguen tomando una sola vez y van en un mensaje o en el otro.
+   - ¿Corrige igual de bien un autor sin la conversación en la que construyó? `RunRecord.fresh` y la ficha de
+     `retro.jsonl` permiten compararlo.
    - ¿Qué contexto se podría compartir sin romper G3?
    - ¿Retomar la sesión hace que el revisor se fije solo en sus hallazgos y deje pasar fallos nuevos?
 2. **Partir bien el trabajo depende del Maestro.** orq rinde con tickets bien cortados y verificables, y
@@ -252,7 +272,7 @@ resolverlas.
    como la shell y solo admite una lista de caracteres y de órdenes. Es el punto más delicado: una opción que
    ejecuta programas o escribe (`--open-files-in-pager`, `-c core.fsmonitor=…`, `rg --pre`, `sort -o`), una
    regla de comillas de PowerShell que no se haya previsto o una ruta con rodeos podría saltárselo.
-8. **orq es grande:** unas 610 pruebas y una suite de unos 9 minutos. ¿Qué sobra?
+8. **orq es grande,** y su suite de pruebas es larga. ¿Qué sobra?
 9. **Windows primero.** Partes del manejo de procesos y de las rutas están probadas sobre todo en Windows.
 
 ## 10. Encargo para un revisor externo

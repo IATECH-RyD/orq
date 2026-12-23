@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,22 @@ import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FAKE_CLI = Path(__file__).parent / "fakes" / "fake_cli.py"
+
+
+def pytest_addoption(parser):
+    parser.addoption("--recorrido", action="store_true",
+                     help="incluye el recorrido de la app en Chrome sin pantalla (marcador «recorrido»)")
+
+
+def pytest_collection_modifyitems(config, items):
+    """The app's walk in Chrome is out of the default run: it takes a minute and a half and only says something about
+    ``relay/web``. ``--recorrido`` brings it in; so does asking for it by its mark (``-m recorrido``)."""
+    if config.getoption("--recorrido") or "recorrido" in (config.getoption("markexpr") or ""):
+        return
+    left_out = [item for item in items if item.get_closest_marker("recorrido")]
+    if left_out:
+        config.hook.pytest_deselected(items=left_out)
+        items[:] = [item for item in items if not item.get_closest_marker("recorrido")]
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +40,8 @@ def orq_home(tmp_path, monkeypatch):
 def as_the_person(monkeypatch):
     """Every test starts as the person: none inherits the identity of the process that runs the suite (a gate runs
     it with ``ORQ_MODE=gate``, an agent's shell with its own; core/caller.py). A test that wants one sets it."""
-    for key in ("ORQ_MODE", "ORQ_ROLE", "ORQ_PROJECT", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL"):
+    for key in ("ORQ_MODE", "ORQ_ROLE", "ORQ_PROJECT", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL", "ORQ_LOCK_PROJECT",
+                "ORQ_LOCK_OWN", "ORQ_LOCK_RUN", "ORQ_RUN_RULES"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -103,10 +121,10 @@ def git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-@pytest.fixture
-def repo(tmp_path) -> Path:
-    """A small git repository with two commits."""
-    root = tmp_path / "proyecto"
+@pytest.fixture(scope="session")
+def repo_template(tmp_path_factory) -> Path:
+    """The repository behind ``repo``, made once per run (once per worker with ``-n``): a test gets a copy."""
+    root = tmp_path_factory.mktemp("plantilla") / "proyecto"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "user.email", "test@example.com")
@@ -120,7 +138,29 @@ def repo(tmp_path) -> Path:
         "def suma(a, b):\n    return a + b\n\n\ndef divide(a, b):\n    return a / b\n", encoding="utf-8")
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "divide")
+    for sample in (root / ".git" / "hooks").glob("*.sample"):
+        sample.unlink()                                    # git's example hooks: nothing runs them, every copy pays them
     return root
+
+
+@pytest.fixture
+def repo(tmp_path, repo_template) -> Path:
+    """A small git repository with two commits."""
+    root = tmp_path / "proyecto"
+    shutil.copytree(repo_template, root)
+    git(root, "update-index", "-q", "--refresh")          # the copied index knows the template's files, not these
+    return root
+
+
+async def deliver_notices(hub, after: float | None = None) -> None:
+    """Let core/avisos.py deliver what is due ``after`` seconds from now (past either window, unless said)."""
+    import time
+
+    from orq.core import avisos
+
+    hub.avisos.tick(time.time() + (avisos.LONG_WINDOW_S + 1 if after is None else after))
+    if hub.avisos._task is not None:
+        await hub.avisos._task
 
 
 def fake_argv(scenario_by_role: dict[str, str]):

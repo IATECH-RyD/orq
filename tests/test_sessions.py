@@ -489,7 +489,7 @@ async def test_a_maestro_past_compact_at_goes_on_in_a_clean_session_in_a_pause(r
         asked.append(True)
         return "hecho"
 
-    monkeypatch.setattr(maestro, "compact", compact)
+    monkeypatch.setattr(maestro, "compact_in_a_pause", compact)
     monkeypatch.setattr(maestro, "context", lambda: (420_000, 1_000_000))
     view = hub.fleet.agents["maestro"]
     view.state, view.state_since = "LISTO", _time.time() - 300

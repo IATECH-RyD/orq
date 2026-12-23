@@ -15,6 +15,11 @@ DANGER, and why ``remove`` exists: deleting a worktree with something that follo
 can empty the real folders behind them. orq records the links it made, outside the worktree, and
 ``remove`` takes them away first (removing the link itself, never what it points to), checks that
 nothing in the worktree still points out, and only then deletes the rest.
+
+Where they go: ``state/<project>/worktrees``, or ``[worktrees] dir`` (``base_dir``). Folders made before that was
+set stay where they are, so whoever walks them looks in both places (``bases``). A closed ticket's folder goes away
+by itself without losing work (``clean_closed``), and ``[worktrees] min_free_gb`` keeps orq from preparing new ones
+on a full disk (``short_of_space``).
 """
 
 from __future__ import annotations
@@ -22,12 +27,251 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+
+from . import models as M
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
+#: how long ``_git`` waits for git before it cuts it; who deletes a whole work folder is given longer
+GIT_TIMEOUT_S = 120.0
+GIT_FOLDER_TIMEOUT_S = 600.0
+
+#: a ticket in one of these is closed: nothing works it again (a failed one may go back to the queue)
+CLOSED = frozenset({M.DONE, M.CANCELLED})
+
+
+class Leftovers(OSError):
+    """A work folder that could not be deleted whole: ``paths`` says what is still there."""
+
+    def __init__(self, folder: Path, paths: list[str]) -> None:
+        shown = ", ".join(paths[:20]) + (f" y {len(paths) - 20} más" if len(paths) > 20 else "")
+        super().__init__(f"quedan restos en {folder}" + (f" ({len(paths)}): {shown}" if paths else
+                                                        " (la carpeta, vacía)")
+                         + ". Se reintenta en la siguiente limpieza")
+        self.folder, self.paths = folder, paths
+
+
+def extended(path: Path | str) -> str:
+    """``path`` as Windows takes it past 260 characters (``\\\\?\\``); as it is elsewhere."""
+    if sys.platform != "win32":
+        return os.fspath(path)
+    text = os.path.abspath(path)
+    if text.startswith("\\\\?\\"):
+        return text
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
+def _same(a: Path | str, b: Path | str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def base_dir(profile) -> Path:
+    """Where this project's new work folders go."""
+    return Path(profile.worktrees.dir) if profile.worktrees.dir else profile.state_dir / "worktrees"
+
+
+def bases(profile) -> list[Path]:
+    """Every place where this project may have work folders: the configured one, and orq's own of before."""
+    new, old = base_dir(profile), profile.state_dir / "worktrees"
+    return [new] if _same(new, old) else [new, old]
+
+
+def profile_of(state_dir: Path, *starts: Path | str | None):
+    """The profile of the project whose state is ``state_dir``, looked for from the folders in ``starts``, or None:
+    for whoever was given the state folder only. No other project's is loaded, and an unreadable one is None."""
+    from .. import paths
+    from ..config import find_root, load_profile
+
+    for start in starts:
+        if not start:
+            continue
+        try:
+            root = find_root(Path(start))
+            if _same(paths.state_dir(root), state_dir):
+                return load_profile(root)
+        except Exception:       # a profile being edited, a disk that is gone: the caller goes on with the old folder
+            continue
+    return None
+
+
+def main_checkout(folder: Path) -> Path | None:
+    """The repository folder a worktree was made from, by its ``.git`` file; None when it does not say."""
+    marker = _git_marker(folder)            # <repository>/.git/worktrees/<name>
+    return marker.parents[2] if marker is not None and len(marker.parents) > 2 else None
+
+
+def folder_for(profile, ticket: M.Ticket) -> Path:
+    """The work folder of a ticket: the one it has, or where a new one goes."""
+    if not ticket.worktree:
+        return base_dir(profile) / ticket.id
+    own = Path(ticket.worktree)
+    # one it does not have yet (a rescue names it beforehand) or no longer has goes where the new ones go
+    return own if own.exists() else base_dir(profile) / own.name
+
+
+def _common_git_dir(root: Path) -> Path | None:
+    code, out = _git(root, "rev-parse", "--git-common-dir")
+    if code != 0 or not out:
+        return None
+    found = Path(out)
+    return found if found.is_absolute() else root / found
+
+
+def _git_marker(folder: Path) -> Path | None:
+    """What a worktree's ``.git`` file points at (``<repository>/worktrees/<name>``), or None without one."""
+    try:
+        text = (folder / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    found = Path(text[len("gitdir:"):].strip())
+    return found if found.is_absolute() else folder / found
+
+
+def belongs(root: Path, folder: Path) -> bool:
+    """Whether ``folder`` is a git worktree of this repository."""
+    marker, common = _git_marker(folder), _common_git_dir(root)
+    return marker is not None and common is not None and _same(marker.parent, common / "worktrees")
+
+
+def of_another(root: Path, folder: Path) -> bool:
+    """Whether ``folder`` says it is another repository's (two projects given the same ``[worktrees] dir``)."""
+    return (folder / ".git").exists() and not belongs(root, folder)
+
+
+def folders(profile) -> list[Path]:
+    """This project's work folders, in both places. Another project's, in a shared one, are not counted."""
+    found = []
+    for base in bases(profile):
+        try:
+            children = sorted(p for p in base.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        found += [p for p in children if not is_link(p) and not of_another(profile.root, p)]
+    return found
+
+
+def folder_of_branch(root: Path, branch: str) -> Path | None:
+    """Where git has ``branch`` checked out as a worktree (never the project folder), wherever that is."""
+    code, out = _git(root, "worktree", "list", "--porcelain")
+    current = None
+    for line in out.splitlines() if code == 0 else []:
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):])
+        elif line == f"branch refs/heads/{branch}" and current is not None:
+            return None if _same(current, root) else current
+    return None
+
+
+# -- space ------------------------------------------------------------------------------------
+
+def free_bytes(path: Path) -> int:
+    """Free space on the disk where ``path`` is, or would be."""
+    path = Path(os.path.abspath(path))
+    for candidate in (path, *path.parents):
+        if candidate.is_dir():
+            return shutil.disk_usage(candidate).free
+    raise OSError(f"no existe el disco de {path}")
+
+
+def short_of_space(profile) -> str:
+    """Why no new work folder may be prepared now ([worktrees] min_free_gb), or "" if one may. The text does not
+    change with the free space, so that whoever says it says it once."""
+    least = profile.worktrees.min_free_gb
+    if not least:
+        return ""
+    base = base_dir(profile)
+    try:
+        if free_bytes(base) >= least * 1024 ** 3:
+            return ""
+    except OSError as exc:
+        return f"no se puede mirar el disco de las carpetas de trabajo ({exc})"
+    return (f"el disco de las carpetas de trabajo ({base}) tiene menos de {least:g} GB libres "
+            f"([worktrees] min_free_gb): no se preparan carpetas nuevas hasta que haya sitio")
+
+
+def size_bytes(folder: Path) -> int:
+    """What a folder's own files take. Links are not followed: what they point at is not its own."""
+    total, pending = 0, [extended(folder)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        else:
+                            total += info.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def size_text(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "kB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit in ("B", "kB") else f"{value:.1f} {unit}"
+        value /= 1024
+    return ""                               # pragma: no cover
+
+
+#: ``orq status`` measures a folder again after this long: walking several Unity projects takes a while
+MEASURE_AGAIN_S = 10 * 60
+
+
+def disk_line(profile) -> str:
+    """One line for ``orq status``: what the work folders take and what is left on their disk."""
+    cache_file = profile.state_dir / "worktree-sizes.json"
+    cache, now = _read_json(cache_file), time.time()
+    kept, total = {}, 0
+    found = folders(profile)
+    for folder in found:
+        entry = cache.get(str(folder))
+        if not (isinstance(entry, list) and len(entry) == 2 and now - entry[0] < MEASURE_AGAIN_S):
+            entry = [now, size_bytes(folder)]
+        kept[str(folder)] = entry
+        total += entry[1]
+    if kept != cache:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(kept), encoding="utf-8")
+        except OSError:
+            pass
+    try:
+        free = f"quedan {size_text(free_bytes(base_dir(profile)))} libres en su disco"
+    except OSError:
+        free = "no se puede mirar su disco"
+    count = f"{len(found)}, ocupan {size_text(total)}" if found else "ninguna"
+    short = short_of_space(profile)
+    return f"Carpetas de trabajo: {count}; {free} ({base_dir(profile)})." + (f" Ojo: {short}." if short else "")
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# -- links ------------------------------------------------------------------------------------
 
 def _record_file(state_dir: Path, worktree: Path) -> Path:
     return state_dir / "worktree-links" / f"{worktree.name}.json"
@@ -112,53 +356,369 @@ def prepare(root: Path, worktree: Path, state_dir: Path, spec) -> list[str]:
 def _links_inside(folder: Path) -> list[Path]:
     """Every link under ``folder``, without going through any of them."""
     found = []
-    for current, dirs, files in os.walk(folder, followlinks=False):
-        base = Path(current)
+    prefix = len(extended(folder))
+    for current, dirs, files in os.walk(extended(folder), followlinks=False):
+        base = Path(folder) / current[prefix:].lstrip("\\/")
         for name in list(dirs):
-            if is_link(base / name):
+            if is_link(Path(extended(base / name))):
                 found.append(base / name)
                 dirs.remove(name)   # never descend into a link
         for name in files:
-            if is_link(base / name):
+            if is_link(Path(extended(base / name))):
                 found.append(base / name)
     return found
 
 
-def remove(root: Path, worktree: Path, state_dir: Path) -> list[str]:
-    """Delete an orq worktree safely: its links first (only the links), then the folder, then git's record."""
+def remove(root: Path, worktree: Path, state_dir: Path, branch: str = "") -> list[str]:
+    """Delete an orq worktree safely: its links first (only the links), then the folder, then git's record.
+
+    What cannot be deleted raises ``Leftovers``, and is remembered to be tried again (``retry_leftovers``), with the
+    ``branch`` that was to go once the folder was gone."""
     out = []
     record = _record_file(state_dir, worktree)
-    recorded = []
-    if record.is_file():
-        try:
-            recorded = json.loads(record.read_text(encoding="utf-8")).get("links", [])
-        except ValueError:
-            recorded = []
+    recorded = _read_json(record).get("links", [])
     for rel in recorded:
-        path = worktree / rel
+        path = Path(extended(worktree / rel))
         if is_link(path):
             unlink(path)
             out.append(f"quita el enlace {rel}")
     for path in _links_inside(worktree) if worktree.exists() else []:
-        unlink(path)                # one orq did not record: still only the link
+        unlink(Path(extended(path)))        # one orq did not record: still only the link
         out.append(f"quita el enlace {path.relative_to(worktree)}")
     if worktree.exists() and _links_inside(worktree):
         raise OSError(f"quedan enlaces en {worktree}; no borro nada")
-    if worktree.exists():
-        def onerror(func, path, exc):
-            os.chmod(path, 0o700)
-            func(path)
-        shutil.rmtree(worktree, onerror=onerror)
+    existed = worktree.exists()
+    if existed and belongs(root, worktree):
+        # git first; what it cannot delete (a path too long for it) is deleted below
+        _git(root, "worktree", "remove", "--force", str(worktree), timeout=GIT_FOLDER_TIMEOUT_S)
+    if os.path.lexists(extended(worktree)):
+        _delete_tree(worktree)
+    _git(root, "worktree", "prune")
+    if os.path.lexists(extended(worktree)):
+        paths = _remaining(worktree)
+        _remember_leftover(state_dir, worktree, branch, paths)
+        raise Leftovers(worktree, paths)
+    if existed:
         out.append(f"borra {worktree}")
-    subprocess.run(["git", "worktree", "prune"], cwd=root, capture_output=True, creationflags=_NO_WINDOW)
     record.unlink(missing_ok=True)
+    _forget_leftover(state_dir, worktree)
     return out
 
 
-def _git(root: Path, *args: str) -> tuple[int, str]:
-    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          creationflags=_NO_WINDOW)
-    return done.returncode, done.stdout.strip()
+def _delete_tree(folder: Path) -> None:
+    """``rmtree`` that takes paths past 260 characters and read-only files. What it cannot delete stays."""
+    top = extended(folder)
+
+    def again(func, path, _exc) -> None:
+        try:
+            if not is_link(Path(path)):
+                os.chmod(path, stat.S_IRWXU)
+            parent = os.path.dirname(path)
+            if sys.platform != "win32" and parent.startswith(top):
+                os.chmod(parent, stat.S_IRWXU)
+            func(path)
+        except (OSError, TypeError):
+            pass                            # said by whoever looks at what is left
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(top, onexc=again)
+    else:
+        shutil.rmtree(top, onerror=again)
+
+
+def _remaining(folder: Path) -> list[str]:
+    """What is still under a folder that should be gone: its files, and its empty folders."""
+    prefix, found = len(extended(folder)), []
+    for current, dirs, files in os.walk(extended(folder), followlinks=False):
+        rel = current[prefix:].lstrip("\\/")
+        for name in files:
+            found.append(os.path.join(rel, name))
+        if rel and not dirs and not files:
+            found.append(rel + os.sep)
+    return sorted(found)
+
+
+# -- what could not be deleted ----------------------------------------------------------------
+
+def _leftovers_file(state_dir: Path) -> Path:
+    return state_dir / "worktree-restos.json"
+
+
+def leftovers(state_dir: Path) -> dict:
+    """Folders orq tried to delete and could not: path -> ``{"branch": ..., "paths": [...]}``."""
+    return _read_json(_leftovers_file(state_dir))
+
+
+def _save_leftovers(state_dir: Path, data: dict) -> None:
+    from .mailbox import atomic_write_text
+
+    path = _leftovers_file(state_dir)
+    if data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _remember_leftover(state_dir: Path, folder: Path, branch: str, paths: list[str]) -> None:
+    data = leftovers(state_dir)
+    branch = branch or (data.get(str(folder)) or {}).get("branch", "")
+    data[str(folder)] = {"branch": branch, "paths": paths}
+    _save_leftovers(state_dir, data)
+
+
+def _forget_leftover(state_dir: Path, folder: Path) -> None:
+    data = leftovers(state_dir)
+    if data.pop(str(folder), None) is not None:
+        _save_leftovers(state_dir, data)
+
+
+def retry_leftovers(root: Path, state_dir: Path) -> list[str]:
+    """Try again what could not be deleted. One line per folder that is gone now."""
+    done = []
+    for text, entry in list(leftovers(state_dir).items()):
+        folder, branch = Path(text), str((entry or {}).get("branch") or "")
+        try:
+            remove(root, folder, state_dir, branch=branch)
+        except OSError:
+            continue                        # still there, and still remembered
+        kept = branch.startswith("orq/") and _git(root, "branch", "-D", branch)[0] != 0
+        done.append(f"borrados los restos de {folder}" + (f" y la rama {branch}" if branch and not kept else ""))
+    return done
+
+
+# -- closed tickets ---------------------------------------------------------------------------
+
+@contextmanager
+def _cleaning(state_dir: Path, ticket_id: str) -> Iterator[bool]:
+    """One cleaner per ticket at a time (the interface and a command may both try); yields False if another has it."""
+    from .lock import pid_alive
+
+    path = state_dir / "locks" / f"limpieza-{ticket_id}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mine = False
+    for _ in range(2):
+        try:
+            with path.open("x", encoding="ascii") as fh:
+                fh.write(str(os.getpid()))
+            mine = True
+            break
+        except FileExistsError:
+            try:
+                holder = path.read_text(encoding="ascii").strip()
+                if not holder.isdigit() or pid_alive(int(holder)):
+                    break
+                path.unlink()               # left by a process that is gone
+            except OSError:
+                break
+    try:
+        yield mine
+    finally:
+        if mine:
+            path.unlink(missing_ok=True)
+
+
+def _said(box, ticket_id: str, text: str, changes=None) -> bool:
+    """Leave ``text`` in the ticket's history, once. Returns whether it was new."""
+    ticket = box.get(ticket_id)
+    if changes is not None:
+        changes(ticket)
+    new = not any(h.aside and h.note == text for h in ticket.history)
+    if new:
+        ticket.history.append(M.HistoryItem(state=ticket.state, by="orq", note=text, aside=True))
+    if new or changes is not None:
+        box.save(ticket)
+    return new
+
+
+def closed_long_enough(profile, ticket: M.Ticket, now: float | None = None) -> bool:
+    """Whether ``[worktrees] keep_days`` passed since the ticket closed (never, with 0)."""
+    days = profile.worktrees.keep_days
+    closed = next((h.ts for h in reversed(ticket.events) if h.state == ticket.state), ticket.updated)
+    return bool(days) and (now or time.time()) - closed >= days * 86400
+
+
+def _nothing_of_its_own(root: Path, branch: str, base: str | None) -> bool | None:
+    """A branch without commits of its own, whose tip another ref keeps. None when git could not say."""
+    if not base:
+        return False
+    code, count = _git(root, "rev-list", "--count", f"{base}..{branch}")
+    if code != 0:
+        return None
+    if count != "0":
+        return False
+    code, refs = _git(root, "for-each-ref", "--contains", branch, "--format=%(refname)")
+    return any(r != f"refs/heads/{branch}" for r in refs.splitlines()) if code == 0 else None
+
+
+def _head_is_kept(root: Path, worktree: Path) -> bool | None:
+    """Whether some ref keeps what the folder has checked out: a detached HEAD with commits of its own has none.
+    None when git could not say."""
+    code, head = _git(worktree, "rev-parse", "--verify", "--quiet", "HEAD")
+    if code != 0 or not head:
+        return False if code == 1 else None
+    code, refs = _git(root, "for-each-ref", "--contains", head, "--format=%(refname)")
+    return bool(refs) if code == 0 else None
+
+
+def clean_closed(profile, box, ticket_id: str, now: float | None = None) -> list[str]:
+    """What a closed ticket leaves behind, taken away without losing work. With its work already in the project's
+    branch (or none of its own) and nothing uncommitted: its folder and its branch. With commits the project's branch
+    does not have: only the folder, ``keep_days`` after closing. With uncommitted changes: nothing. An open ticket, or
+    one that waits for the person, is never touched, nor a folder or branch git could not check (it is looked at again
+    in another pass). Returns what it did or could not do, for whoever shows it."""
+    root, state_dir = profile.root, profile.state_dir
+    ticket = box.get(ticket_id)
+    if ticket.state not in CLOSED or (ticket.merged_commit and not profile.integrate.cleanup):
+        return []                           # ``[integrate] cleanup = false`` keeps what was integrated
+    pairs = [(Path(ticket.worktree), ticket.scope.branch or f"orq/{ticket.id.lower()}")] if ticket.worktree else []
+    rescued = (ticket.explored or {}).get("rescued") or {}
+    if rescued.get("worktree"):
+        pairs.append((Path(rescued["worktree"]), str(rescued.get("branch") or "")))
+    pairs = [(folder, branch) for folder, branch in pairs
+             if folder.is_dir() and str(folder) not in leftovers(state_dir)]
+    if not pairs:
+        return []
+    out: list[str] = []
+
+    def say(text: str, changes=None) -> None:
+        if _said(box, ticket_id, text, changes):
+            out.append(f"{ticket.id}: {text}")
+
+    with _cleaning(state_dir, ticket.id) as mine:
+        if not mine:
+            return []
+        target = profile.integrate.branch
+        if not target:
+            code, name = _git(root, "symbolic-ref", "--quiet", "--short", "HEAD")
+            if code not in (0, 1):          # 1: the project's folder is on no branch
+                say("limpieza: no se pudo comprobar en qué rama está el proyecto; no se toca nada")
+                return out
+            target = name if code == 0 else None
+        for folder, branch in pairs:
+            if not folder.is_dir():
+                continue
+            unchecked = f"limpieza: no se pudo comprobar su carpeta; no se toca ({folder})"
+            if not belongs(root, folder):
+                say(unchecked if _common_git_dir(root) is None else
+                    f"limpieza: {folder} no es una carpeta de trabajo de este repositorio; no se toca")
+                continue
+            code, changes = _git(folder, "status", "--porcelain")
+            if code != 0:
+                say(unchecked)
+                continue
+            if changes:
+                say(f"limpieza: su carpeta tiene cambios sin confirmar; no se toca ({folder})")
+                continue
+            exists = branch_exists(root, branch) if branch else False
+            if exists is None:
+                say(f"limpieza: no se pudo comprobar la rama {branch}; no se toca")
+                continue
+            kept_by_a_ref = _head_is_kept(root, folder)
+            if kept_by_a_ref is None:
+                say(unchecked)
+                continue
+            if not kept_by_a_ref:
+                say(f"limpieza: su carpeta tiene commits que no están en ninguna rama; no se toca ({folder})")
+                continue
+            code, head = _git(folder, "rev-parse", "HEAD")
+            if code != 0 or not head:
+                say(unchecked)
+                continue
+            merged = merged_state(root, head, target) if target else False
+            if exists and merged:
+                merged = merged_state(root, branch, target)
+            if merged is False and exists:
+                merged = _nothing_of_its_own(root, branch, ticket.base)
+                if merged:
+                    merged = _nothing_of_its_own(root, head, ticket.base)
+            if merged is None:
+                say(f"limpieza: no se pudo comprobar la rama {branch}; no se toca" if exists else unchecked)
+                continue
+            if not merged and not closed_long_enough(profile, ticket, now):
+                continue
+            main = bool(ticket.worktree) and _same(folder, ticket.worktree)
+
+            def gone(t, main=main) -> None:
+                if main:
+                    t.worktree = None
+
+            size = size_bytes(folder)
+            drop_branch = branch if merged and exists and branch.startswith("orq/") else ""
+            try:
+                remove(root, folder, state_dir, branch=drop_branch)
+            except OSError as exc:
+                say(f"limpieza: {exc}")
+                continue
+            freed = f"liberados {size_text(size)}"
+            if drop_branch:
+                code, _ = _git(root, "branch", "-D", drop_branch)
+                kept = "" if code == 0 else f" (la rama {drop_branch} no se pudo borrar)"
+                what = f"borradas la carpeta {folder}" + ("" if kept else f" y la rama {drop_branch}")
+                say(f"limpieza: {what}, su trabajo ya está en {target}; {freed}{kept}", gone)
+            elif merged:
+                say(f"limpieza: borrada la carpeta {folder}, sin nada que conservar; {freed}", gone)
+            else:
+                say(f"limpieza: borrada solo la carpeta {folder}, pasados {profile.worktrees.keep_days} días desde el "
+                    f"cierre; " + (f"la rama {branch} se conserva (tiene commits que no están en {target or 'el proyecto'})"
+                                   if exists else "no tenía rama") + f"; {freed}", gone)
+    return out
+
+
+def sweep(profile, box, busy: set[str], later: dict[str, float] | None = None, again_s: float = 600) -> list[str]:
+    """``clean_closed`` over every closed ticket nobody is working, after what could not be deleted before.
+    ``later``: ticket id -> when to look at it again, so that a folder that stays is not asked about on every pass."""
+    out = retry_leftovers(profile.root, profile.state_dir)
+    now = time.time()
+    for ticket in box.list():
+        if ticket.state not in CLOSED or ticket.id in busy or not (ticket.worktree or (ticket.explored or {}).get("rescued")):
+            continue
+        if later is not None:
+            if later.get(ticket.id, 0.0) > now:
+                continue
+            later[ticket.id] = now + again_s
+        try:
+            out += clean_closed(profile, box, ticket.id)
+        except Exception as exc:            # one ticket's folder must not stop the rest
+            out.append(f"{ticket.id}: no se pudo limpiar su carpeta: {exc}")
+    return out
+
+
+def _git(root: Path, *args: str, timeout: float | None = None) -> tuple[int, str]:
+    """git's exit code and what it printed. One that does not end within ``timeout`` seconds (``GIT_TIMEOUT_S``; a
+    lock left behind, a network disk) is cut with what it started, and answers 124 and a text that says so."""
+    limit = timeout or GIT_TIMEOUT_S
+    # to a file, not a pipe: a hook or a helper that outlived git would keep a pipe open past the limit
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+        proc = subprocess.Popen(["git", *args], cwd=root, stdout=out, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)    # never a question nobody sees
+        try:
+            code = proc.wait(limit)
+        except subprocess.TimeoutExpired:
+            _cut(proc)
+            return 124, f"git {args[0]} no acabó en {limit:g} s: orq lo cortó"
+        out.seek(0)
+        return code, out.read().strip()
+
+
+def _cut(proc: subprocess.Popen) -> None:
+    """End a git and what it started. It is not waited for long: one stuck on a disk that is gone may not die."""
+    import psutil
+
+    with suppress(psutil.Error, OSError):
+        for child in psutil.Process(proc.pid).children(recursive=True):
+            with suppress(psutil.Error, OSError):
+                child.kill()
+    proc.kill()
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(5)
+
+
+def branch_exists(root: Path, branch: str) -> bool | None:
+    """Whether the local branch exists. Only git's exit code 1 says it does not: with any other than 0 (a git cut at
+    its limit, a lock left behind, the disk) it is None, not known, and the caller must not delete or close on it."""
+    code, _ = _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    return True if code == 0 else False if code == 1 else None
 
 
 def current_branch(root: Path) -> str | None:
@@ -170,26 +730,36 @@ def is_merged(root: Path, branch: str, target: str) -> bool:
     """Whether merging ``branch`` into ``target`` would change nothing. True for a branch that was merged,
     fast-forwarded or squashed (a squash leaves no trace in the history: only the content tells).
     When in doubt (a conflict, an old git) it says no: the caller deletes on a yes."""
+    return merged_state(root, branch, target) is True
+
+
+def merged_state(root: Path, branch: str, target: str) -> bool | None:
+    """``is_merged`` with the doubt apart: None when it cannot say yes only because git failed or was cut, for whoever
+    would conclude something from a no."""
     if _git(root, "merge-base", "--is-ancestor", branch, target)[0] == 0:
         return True
     code, out = _git(root, "merge-tree", "--write-tree", target, branch)
     if code == 0 and out:
         tree_code, tree = _git(root, "rev-parse", f"{target}^{{tree}}")
-        return tree_code == 0 and out.splitlines()[0].strip() == tree
+        return out.splitlines()[0].strip() == tree if tree_code == 0 else None
     if code == 1:
         return False                # it would conflict: it is not there
-    # git older than 2.38: compare the files the branch touched
+    # git older than 2.38: compare the files the branch touched. After a merge-tree that was cut only a yes counts:
+    # the files may differ just because the target changed them later
+    no = None if code == 124 else False
     code, base = _git(root, "merge-base", target, branch)
+    if code == 1:
+        return no                   # no history in common
     if code != 0 or not base:
-        return False
+        return None
     code, names = _git(root, "diff", "--name-only", base, branch)
     files = [n for n in names.splitlines() if n.strip()]
     if code != 0:
-        return False
+        return None
     if not files:
         return True
-    return subprocess.run(["git", "diff", "--quiet", target, branch, "--", *files], cwd=root, capture_output=True,
-                          creationflags=_NO_WINDOW).returncode == 0
+    code = _git(root, "diff", "--quiet", target, branch, "--", *files)[0]
+    return True if code == 0 else no if code == 1 else None
 
 
 def is_clean(worktree: Path) -> bool:
@@ -201,8 +771,7 @@ def proposals(root: Path, found) -> dict:
     """What an adopted project's worktrees need, from what the scan found: the git-ignored folders agents
     write to (notes, role memory), local settings, and an engine's package cache."""
     def ignored(rel: str) -> bool:
-        return subprocess.run(["git", "check-ignore", "-q", rel], cwd=root, capture_output=True,
-                              creationflags=_NO_WINDOW).returncode == 0
+        return _git(root, "check-ignore", "-q", rel)[0] == 0
     link: list[str] = []
     for path, what in found.memories:
         p = Path(path)

@@ -24,7 +24,6 @@ it lost its id and history. Reassignment moves the ticket directly:
 
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
 import json
 import os
@@ -683,6 +682,35 @@ def _latest_author_delivery(state_dir: Path, ticket: Ticket) -> tuple[str, str]:
     return "", ""
 
 
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + "\n… (truncado)"
+
+
+class HandoffError(Exception):
+    """The handoff of a correction in a clean session would be missing a part: the correction resumes instead."""
+
+
+async def _git_out(worktree: Path, *args: str, keep_indent: bool = False, strict: bool = False) -> str:
+    code, out, err = await gitops.git(worktree, *args, timeout=30)
+    if code != 0:
+        if strict:
+            raise HandoffError(f"git {args[0]} terminó con código {code}: {(err or out or '').strip()[:160]}")
+        return ""
+    return out.rstrip().lstrip("\n") if keep_indent else out.strip()
+
+
+async def _branch_view(worktree: Path, base: str | None, *log_args: str) -> tuple[str, str]:
+    """(git log of the branch over ``base`` with ``log_args``, uncommitted changes in the folder); what a new session
+    of an author sees of the work already on its branch: the handoff of a reassignment and that of a clean correction."""
+    log_text = status_text = ""
+    if worktree.exists():
+        if base:
+            log_text = await _git_out(worktree, "log", "--no-color", *log_args, f"{base}..HEAD")
+        lines = await gitops.status_porcelain(worktree)
+        status_text = "\n".join(lines[:50]).strip()
+    return log_text, status_text
+
+
 async def handoff_section(ticket: Ticket, worktree: Path, base: str | None, state_dir: Path) -> str:
     """Context of prior work on the ticket's branch when a reassigned author takes over.
 
@@ -691,17 +719,7 @@ async def handoff_section(ticket: Ticket, worktree: Path, base: str | None, stat
     info = ticket.reassigned
     if not info:
         return ""
-    log_text = ""
-    status_text = ""
-    if worktree.exists():
-        if base:
-            code, out, _ = await gitops.git(
-                worktree, "log", "--no-color", "-n", "20", "--format=%h %s", "--stat", f"{base}..HEAD", timeout=30
-            )
-            if code == 0:
-                log_text = out.strip()
-        lines = await gitops.status_porcelain(worktree)
-        status_text = "\n".join(lines[:50]).strip()
+    log_text, status_text = await _branch_view(worktree, base, "-n", "20", "--format=%h %s", "--stat")
     delivery_name, delivery_text = _latest_author_delivery(state_dir, ticket)
     last_verdict = ticket.verdicts[-1] if ticket.verdicts else None
     has_verdict = isinstance(last_verdict, dict) and last_verdict.get("verdict") == "REQUEST_CHANGES"
@@ -720,17 +738,11 @@ async def handoff_section(ticket: Ticket, worktree: Path, base: str | None, stat
            "revisa lo que ya está hecho y completa o corrige lo que falte sin empezar de cero."),
     ]
     if log_text:
-        if len(log_text) > 3500:
-            log_text = log_text[:3500].rstrip() + "\n… (truncado)"
-        parts.append(f"### Commits en la rama\n```\n{log_text}\n```")
+        parts.append(f"### Commits en la rama\n```\n{_clip(log_text, 3500)}\n```")
     if status_text:
-        if len(status_text) > 1500:
-            status_text = status_text[:1500].rstrip() + "\n… (truncado)"
-        parts.append(f"### Cambios sin confirmar en la carpeta\n```\n{status_text}\n```")
+        parts.append(f"### Cambios sin confirmar en la carpeta\n```\n{_clip(status_text, 1500)}\n```")
     if delivery_text:
-        if len(delivery_text) > 3000:
-            delivery_text = delivery_text[:3000].rstrip() + "\n… (truncado)"
-        parts.append(f"### Última entrega del autor anterior ({delivery_name})\n{delivery_text}")
+        parts.append(f"### Última entrega del autor anterior ({delivery_name})\n{_clip(delivery_text, 3000)}")
     if has_verdict:
         summary = str(last_verdict.get("summary") or "").strip()
         findings = [i for i in (last_verdict.get("items") or []) if isinstance(i, dict) and not i.get("resolved")]
@@ -739,6 +751,50 @@ async def handoff_section(ticket: Ticket, worktree: Path, base: str | None, stat
             where = f"{item.get('file')}:{item.get('line')}" if item.get("line") else item.get("file") or ""
             lines.append(f"- [{item.get('severity', '?')}] {where} {item.get('problem', '')}".strip())
         parts.append("### Última revisión pendiente\n" + "\n".join(lines))
+    return "\n\n".join(parts) + "\n"
+
+
+#: the heading of the handoff of a correction in a clean session (``fresh_section``)
+FRESH_HEADING = "## Dónde estás (corrección en sesión limpia)"
+
+
+async def fresh_section(ticket: Ticket, worktree: Path, base: str | None, state_dir: Path, why: str,
+                        read_tokens: int) -> str:
+    """The handoff of an author's correction in a clean session (``[limits] fresh_correction_at``): its own last
+    delivery as it is in deliveries, the commits and the summary of changes of its branch over ``base``, what is
+    uncommitted, and ``why`` it corrects (the gate that failed, the reviewer's findings or the notes, whole). It goes
+    after its full brief, in the same message. The same parts as a reassignment's handoff, said to the same author.
+
+    Raises ``HandoffError`` when a part would be missing, so that the correction resumes its conversation instead
+    of starting clean on a handoff that says less than it seems: no folder or base, a git command that fails, a
+    branch without commits of its own over its base (nothing delivered), or no delivery file of its author."""
+    if not base or not worktree.exists():
+        raise HandoffError("no está su carpeta de trabajo o su base")
+    log_text = await _git_out(worktree, "log", "--no-color", "--oneline", "-n", "40", f"{base}..HEAD", strict=True)
+    if not log_text:
+        raise HandoffError("su rama no trae commits sobre su base: no entregó trabajo que corregir")
+    stat_text = await _git_out(worktree, "diff", "--no-color", "--stat", base, "HEAD", keep_indent=True, strict=True)
+    status_text = "\n".join((await gitops.status_porcelain(worktree))[:50]).strip()
+    delivery_name, delivery_text = _latest_author_delivery(state_dir, ticket)
+    if not delivery_text or delivery_name == "resumen anterior":
+        raise HandoffError("no está el archivo de su última entrega")
+    branch = ticket.scope.branch or f"orq/{ticket.id.lower()}"
+    parts = [
+        FRESH_HEADING,
+        (f"Ya trabajaste en este ticket y entregaste: tu trabajo está en la rama `{branch}`, en esta misma carpeta. "
+         f"Tu conversación anterior ya era grande (leía unos {read_tokens // 1000} k tokens por llamada), así que "
+         "orq no la retoma: sigues en una sesión limpia con el encargo de arriba y este relevo. No empieces de cero: "
+         "lo que ya está en la rama es tuyo. Lee solo lo que necesites para corregir lo que se pide al final."),
+    ]
+    if delivery_text:
+        parts.append(f"### Tu última entrega ({delivery_name})\n{_clip(delivery_text, 12000)}")
+    if log_text:
+        parts.append(f"### Commits en tu rama\n```\n{_clip(log_text, 3500)}\n```")
+    if stat_text:
+        parts.append(f"### Cambios de tu rama sobre su base\n```\n{_clip(stat_text, 3500)}\n```")
+    if status_text:
+        parts.append(f"### Cambios sin confirmar en la carpeta\n```\n{_clip(status_text, 1500)}\n```")
+    parts.append("### Qué hay que corregir\n" + why.strip())
     return "\n\n".join(parts) + "\n"
 
 
@@ -912,7 +968,6 @@ class QuotaReassignWatch:
         self._maestro = maestro
         self.min_days = min_days
         self.told: dict[str, tuple[str, str]] = {}
-        self._tasks: set[asyncio.Task] = set()
 
     def _target_maestro(self):
         session = getattr(self.hub, "maestro_session", None)
@@ -960,20 +1015,7 @@ class QuotaReassignWatch:
                 continue
             self.told[ticket.id] = key
             self.hub.note(sug.notice_text())
-            self._send(maestro, sug.maestro_text())
+            # days have passed already: it can travel with the next notice (core/avisos.py)
+            self.hub.avisos.add(sug.maestro_text(), urgent=False)
             sent.append(sug)
         return sent
-
-    def _send(self, maestro, text: str) -> None:
-        async def go() -> None:
-            try:
-                await maestro.send(text, internal="aviso")
-            except Exception as exc:
-                self.hub.note(f"No se pudo avisar al Maestro para reasignar: {exc}")
-
-        try:
-            task = asyncio.get_running_loop().create_task(go())
-        except RuntimeError:
-            return
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)

@@ -73,7 +73,7 @@ def _waiting(hub: Hub, repo: Path, ticket_id: str, since: float, *, approved: bo
                              HistoryItem(state=M.AWAITING_HUMAN, ts=since, note="aprobado por su revisor")])
     if approved:
         ticket.verdicts = [{"reviewer": "agy:gemini-4-neon", "mode": "blind", "round": 0, "verdict": "APPROVE",
-                            "findings": 0}]
+                            "commit": ticket.delivered_commit, "findings": 0}]
     return hub.mailbox.create(ticket)
 
 
@@ -854,11 +854,11 @@ async def test_n1_a_branch_that_clashes_is_sent_back_with_requeue_and_a_note_not
     _waiting(hub, repo, "T-001", 100)
     left = lote.plan(hub.profile, hub.mailbox.list()).left[0].reason
     assert "orq ticket requeue T-001" in left and "orq ticket note T-001" in left and "fusiona" not in left
-    assert cli.main(["ticket", "integrate", "T-001", "-C", str(repo)]) == 0
-    capsys.readouterr()
-    await _work(scheduler)
-    note = hub.mailbox.get("T-001").history[-1].note
+    with pytest.raises(SystemExit) as stopped:           # said when it is asked for, not when its turn comes
+        cli.main(["ticket", "integrate", "T-001", "-C", str(repo)])
+    note = str(stopped.value)
     assert "choca con main" in note and "orq ticket requeue T-001" in note and "fusiona" not in note
+    assert not hub.mailbox.get("T-001").merge_requested
 
 
 def test_n2_asking_alone_for_a_member_that_integrates_or_is_integrated_changes_nothing(repo, capsys, told):

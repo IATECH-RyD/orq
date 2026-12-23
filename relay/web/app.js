@@ -17,6 +17,8 @@ import { offerGuide } from './guia.js';
 import { phaseScreen } from './views/estado.js';
 import * as inicio from './views/inicio.js';
 import * as conversacion from './views/conversacion.js';
+import * as actividad from './views/actividad.js';
+import { splitRegistro } from './actividad.js';
 import * as ticket from './views/ticket.js';
 import * as agente from './views/agente.js';
 import * as esperan from './views/esperan.js';
@@ -33,7 +35,9 @@ const SID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const VIEWS = {
   esquema: { mount: inicio.mount, tab: 'esquema', title: '' },
-  conversacion: { mount: conversacion.mount, tab: 'conversacion', title: 'Conversación', flush: true },
+  conversacion: { mount: conversacion.mount, tab: 'conversacion', title: 'Conversación', flush: true, keeps: true },
+  // `keeps`: the view puts the person back where they were reading by itself
+  actividad: { mount: actividad.mount, title: 'Actividad', up: 'conversacion', keeps: true },
   esperan: { mount: esperan.mount, tab: 'esperan', title: 'Te esperan' },
   cuotas: { mount: cuotas.mount, tab: 'cuotas', title: 'Cuotas y coste' },
   sesiones: { mount: sesiones.mount, tab: 'sesiones', title: 'Sesiones' },
@@ -258,7 +262,7 @@ function route() {
     holder.append(h('p', { class: 'inline-warn', text: 'Esta pantalla no se pudo dibujar: ' + (err && err.message) }));
   }
   const top = forward ? 0 : scrolls.get(key) || 0;
-  if (parsed.name !== 'conversacion') el.view.scrollTop = top;
+  if (!spec.keeps) el.view.scrollTop = top;
   forward = false;
   tickAges();
 }
@@ -408,7 +412,8 @@ on((changed, payload) => {
   }
   if (changed.has('snapshot') && current && VIEWS[current.name].tab) chrome(VIEWS[current.name]);
   if (changed.has('ev') && payload && payload.kind === 'text' && payload.agent_id === 'maestro' && !payload.parent && prefs.get('speak')) {
-    speak(plainWords((payload.data || {}).text || ''));
+    const words = plainWords(splitRegistro((payload.data || {}).text).said);      // the Maestro's log is not read aloud
+    if (words) speak(words);
   }
   if (current && current.api && current.api.update && !blocked) {
     try {

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -133,14 +136,178 @@ async def common_dir(path: Path) -> Path | None:
 
 async def add_worktree(root: Path, dest: Path, branch: str, base: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    add = ["-c", "core.longpaths=true", "worktree", "add"] if sys.platform == "win32" else ["worktree", "add"]
     if await rev_parse(root, f"refs/heads/{branch}"):
-        code, _, err = await git(root, "worktree", "add", os.fspath(dest), branch, timeout=600)
+        code, _, err = await git(root, *add, os.fspath(dest), branch, timeout=600)
     else:
-        code, _, err = await git(root, "worktree", "add", os.fspath(dest), "-b", branch, base, timeout=600)
+        code, _, err = await git(root, *add, os.fspath(dest), "-b", branch, base, timeout=600)
     if code != 0:
         raise GitError(f"git worktree add: {err.strip() or code}")
+    if sys.platform == "win32":
+        await _long_paths(root, dest)
+
+
+async def _long_paths(root: Path, worktree: Path) -> None:
+    """``core.longpaths=true`` for that worktree alone, so that whoever works in it gets past 260 characters. It takes
+    ``extensions.worktreeConfig`` in the repository, which is left alone where git says to move settings first
+    (``core.worktree``, ``core.bare``). Best effort: never fails the ticket."""
+    code, out, _ = await git(worktree, "config", "--type=bool", "--get", "core.longpaths", timeout=20)
+    if code == 0 and out.strip() == "true":
+        return
+    moved, _, _ = await git(root, "config", "--local", "--get", "core.worktree", timeout=20)
+    _, bare, _ = await git(root, "config", "--local", "--type=bool", "--get", "core.bare", timeout=20)
+    if moved == 0 or bare.strip() == "true":
+        return
+    _, on, _ = await git(root, "config", "--type=bool", "--get", "extensions.worktreeConfig", timeout=20)
+    code = 0 if on.strip() == "true" else (await git(root, "config", "extensions.worktreeConfig", "true", timeout=20))[0]
+    if code == 0:
+        await git(worktree, "config", "--worktree", "core.longpaths", "true", timeout=20)
 
 
 async def current_branch(root: Path) -> str:
     _, out, _ = await git(root, "rev-parse", "--abbrev-ref", "HEAD", timeout=20)
     return out.strip()
+
+
+async def branch_ref(root: Path) -> str:
+    """The branch a folder is on (``refs/heads/…``), "" when its HEAD is loose."""
+    code, out, _ = await git(root, "symbolic-ref", "--quiet", "HEAD", timeout=20)
+    return out.strip() if code == 0 else ""
+
+
+async def undo(root: Path, what: str, head: str, ref: str) -> bool:
+    """``git <what> --abort`` (a rebase, a merge). Whether the folder is really as it was: on ``ref`` at ``head``, with
+    nothing half done. Its exit code does not tell: one that never started has nothing to abort."""
+    await git(root, what, "--abort", timeout=300)
+    code, out, _ = await git(root, "rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply",
+                             "--git-path", "MERGE_HEAD", timeout=20)
+    if code != 0 or any((Path(root) / line.strip()).exists() for line in out.splitlines() if line.strip()):
+        return False
+    return await rev_parse(root, "HEAD") == head and await branch_ref(root) == ref and not await status_porcelain(root)
+
+
+async def merged_tree(root: Path, ours: str, theirs: str, went_in: list[str] | None = None) -> tuple[str, list[str]]:
+    """What merging ``theirs`` onto ``ours`` would leave, in objects only: ``(tree, [])``, or ``("", files)`` when it
+    clashes. ``went_in``: commits of ``theirs`` whose work is already in ``ours`` under another commit (a branch
+    integrated as a single one). The merge is made as if ``ours`` descended from them too, so that git compares with
+    what they left and not with what was there before them. Needs git 2.38 (``merge-tree --write-tree``)."""
+    if went_in:
+        parents = [part for commit in [ours, *went_in] for part in ("-p", commit)]
+        code, out, err = await git(root, "-c", "user.name=orq", "-c", "user.email=orq@localhost", "commit-tree",
+                                   "--no-gpg-sign", f"{ours}^{{tree}}", *parents, "-m", "base de una rama apilada")
+        if code != 0:
+            raise GitError(f"git commit-tree: {err.strip() or code}")
+        ours = out.strip()
+    code, out, err = await git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs, timeout=300)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if code == 0 and lines:
+        return lines[0], []
+    if code == 1 and lines:
+        return "", lines[1:] or ["(no se pudo saber cuáles)"]
+    raise GitError(f"git merge-tree: {(err or out).strip()[:200] or code}")
+
+
+async def rewrite_on(root: Path, onto: str, tree: str, own: list[str], title: str) -> str:
+    """The commits ``own`` selects (as ``git log`` takes them), written again on top of ``onto``: the first one takes the
+    whole change (``tree``) and the others keep only their message, author and signatures. Merges are not repeated,
+    but whoever signed one is kept. Returns the last one; no branch is moved."""
+    if await _tree_of(root, onto) == tree:
+        return onto                         # nothing of it is left to add
+    commits: list[tuple[dict[str, str], str]] = []
+    merges: list[str] = []
+    for _, parents, author, message in await _log(root, own):
+        if len(parents) > 1:
+            merges += [line.strip() for line in _SIGNED.findall(message)]
+        else:
+            commits.append((author, message))
+    known = "\n".join(message for _, message in commits)
+    signed = [line for line in dict.fromkeys(merges) if line not in known]
+    if signed or not commits:
+        commits.append(({}, title + ("\n\n" + "\n".join(signed) if signed else "")))
+    last = onto
+    for author, message in commits:
+        last = await _commit_tree(root, tree, last, author, message)
+    return last
+
+
+async def replay_on(root: Path, onto: str, own: list[str]) -> tuple[str, list[str]]:
+    """The commits ``own`` selects, merges aside, put one by one on top of ``onto`` as a rebase would, in objects only:
+    ``(the last one, [])``, or ``("", files)`` at the first that clashes. One that adds nothing there is dropped.
+    No branch is moved. Needs git 2.40 (``merge-tree --merge-base``)."""
+    last = onto
+    for commit, parents, author, message in await _log(root, own):
+        if len(parents) != 1:
+            continue
+        code, out, err = await git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                                   f"--merge-base={parents[0]}", last, commit, timeout=300)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if code == 1 and lines:
+            return "", lines[1:] or ["(no se pudo saber cuáles)"]
+        if code != 0 or not lines:
+            raise GitError(f"git merge-tree: {(err or out).strip()[:200] or code}")
+        if lines[0] != await _tree_of(root, last):
+            last = await _commit_tree(root, lines[0], last, author, message)
+    return last, []
+
+
+async def merges_with_work(root: Path, own: list[str]) -> list[str]:
+    """The merge commits among ``own`` that hold something of their author: how a clash was solved, or a change made
+    in the merge itself. One git cannot look into (before 2.35) counts: it is not known to be empty."""
+    code, out, err = await git(root, "rev-list", "--merges", *own)
+    if code != 0:
+        raise GitError(f"git rev-list: {err.strip()[:200] or code}")
+    found = []
+    for commit in out.split():
+        code, diff, _ = await git(root, "show", "--remerge-diff", "--no-color", "--format=", commit, timeout=300)
+        if code != 0 or diff.strip():
+            found.append(commit)
+    return found
+
+
+async def _log(root: Path, own: list[str]) -> list[tuple[str, list[str], dict[str, str], str]]:
+    """``(commit, parents, its author as git's environment, message)`` of what ``own`` selects, oldest first."""
+    code, out, err = await git(root, "log", "--reverse", "--topo-order",
+                               "--format=%H%x00%P%x00%an%x00%ae%x00%aI%x00%B%x1e", *own)
+    if code != 0:
+        raise GitError(f"git log: {err.strip() or code}")
+    found = []
+    for item in out.split("\x1e"):
+        fields = item.lstrip("\n").split("\x00", 5)
+        if len(fields) == 6:
+            commit, parents, name, email, date, message = fields
+            found.append((commit, parents.split(), {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                                                    "GIT_AUTHOR_DATE": date}, message.strip()))
+    return found
+
+
+async def _commit_tree(root: Path, tree: str, parent: str, author: dict[str, str], message: str) -> str:
+    with tempfile.TemporaryDirectory() as folder:
+        note = Path(folder) / "mensaje.txt"
+        note.write_text(message + "\n", encoding="utf-8", newline="\n")
+        code, out, err = await git(root, "commit-tree", tree, "-p", parent, "-F", os.fspath(note),
+                                   env={**os.environ, **author})
+    if code != 0:
+        raise GitError(f"git commit-tree: {err.strip() or code}")
+    return out.strip()
+
+
+_SIGNED = re.compile(r"^Co-Authored-By:\s*.+$", re.I | re.M)
+
+
+async def _tree_of(root: Path, commit: str) -> str:
+    code, out, _ = await git(root, "rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}", timeout=20)
+    return out.strip() if code == 0 else ""
+
+
+async def is_ancestor(root: Path, older: str, newer: str) -> bool:
+    return (await git(root, "merge-base", "--is-ancestor", older, newer))[0] == 0
+
+
+async def went_in_as(root: Path, commit: str, squashed: str) -> bool:
+    """Whether ``squashed`` is exactly what integrating ``commit`` leaves: that merge onto the commit before it. False
+    when git cannot tell."""
+    want = await _tree_of(root, squashed)
+    try:
+        return bool(want) and (await merged_tree(root, f"{squashed}~1", commit))[0] == want
+    except GitError:
+        return False

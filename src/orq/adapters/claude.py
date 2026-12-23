@@ -38,6 +38,9 @@ MAESTRO_ALLOWED = [
     "PowerShell(git branch*)",
 ]
 MAESTRO_DENIED = ["Edit", "Write", "NotebookEdit"]
+#: what runs any command under a lock (core/lanzamiento.py): asked for, or denied to whom nobody answers. Only as it is
+#: written: `orq*lock*run*` would also catch an `orq ticket new --lock unity "… run …"`, and `orq lock run` closes itself
+LOCK_RUN = [f"{shell}({name} lock run*)" for shell in ("Bash", "PowerShell") for name in ("orq", "orq.exe")]
 #: what closes, approves, integrates or deletes is the person's: an author or a reviewer never runs it
 AGENT_DENIED = [f"{shell}(orq {command}*)" for command in (*PERSON_ONLY, *AGENT_NEVER) for shell in ("Bash", "PowerShell")]
 
@@ -48,25 +51,39 @@ _SCRUB = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUD
           "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED")
 
 
-def guard_settings(extra: list[Path]) -> Path:
-    """A settings file with the PreToolUse hook of core/write_guard.py, for ``--settings``.
-
-    Measured on 2.1.332 under Windows: hooks given as inline JSON were never registered, and
-    Claude Code runs a hook's command through bash, which eats backslashes («C:UsersusuarioDocuments…»:
-    status 127, and a failing hook lets the call through). So: a file, forward slashes, POSIX quoting."""
-    def posix(path: str) -> str:
-        return path.replace("\\", "/")
-
-    command = shlex.join([posix(sys.executable), "-m", "orq.core.write_guard", *(posix(os.fspath(d)) for d in extra)])
-    text = json.dumps({"hooks": {"PreToolUse": [
-        {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": command}]}]}},
-        ensure_ascii=False)
+def _settings_file(data: dict) -> Path:
+    """A file for ``--settings``, one per content."""
+    text = json.dumps(data, ensure_ascii=False)
     folder = Path(tempfile.gettempdir()) / "orq"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"piloto-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}.json"
     if not target.is_file() or target.read_text(encoding="utf-8") != text:
         target.write_text(text, encoding="utf-8")
     return target
+
+
+def lock_run_settings() -> Path:
+    """Ask for every ``orq lock run`` (core/lanzamiento.py): ``MAESTRO_ALLOWED`` lets any `orq` through, and Claude Code
+    puts a rule to ask before one that allows."""
+    return _settings_file({"permissions": {"ask": LOCK_RUN}})
+
+
+def guard_settings(extra: list[Path], ask: bool = False) -> Path:
+    """A settings file with the PreToolUse hook of core/write_guard.py, for ``--settings``.
+
+    Measured on 2.1.332 under Windows: hooks given as inline JSON were never registered, and
+    Claude Code runs a hook's command through bash, which eats backslashes («C:UsersusuarioDocuments…»:
+    status 127, and a failing hook lets the call through). So: a file, forward slashes, POSIX quoting.
+    ``ask``: with the rules that make it ask for every ``orq lock run`` (core/lanzamiento.py)."""
+    def posix(path: str) -> str:
+        return path.replace("\\", "/")
+
+    command = shlex.join([posix(sys.executable), "-m", "orq.core.write_guard", *(posix(os.fspath(d)) for d in extra)])
+    data: dict = {"hooks": {"PreToolUse": [
+        {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": command}]}]}}
+    if ask:
+        data["permissions"] = {"ask": LOCK_RUN}
+    return _settings_file(data)
 
 
 class ClaudeAdapter:
@@ -127,10 +144,12 @@ class ClaudeAdapter:
             # and the deny rules still win. What is left to ask comes to orq, which asks the person.
             argv += ["--permission-mode", "auto"]
             argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools]
+            argv += ["--settings", os.fspath(lock_run_settings())]
         elif spec.mode == MODE_MAESTRO:
             argv += ["--permission-mode", "dontAsk"]
             argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools]
-            argv += ["--disallowedTools", *MAESTRO_DENIED]
+            # nobody answers here what an `orq lock run` runs, and the rule for `orq` would let anything through
+            argv += ["--disallowedTools", *MAESTRO_DENIED, *LOCK_RUN]
         else:
             # An author: acceptEdits, or with the autopilot (core/autopilot.py) Claude Code's automatic mode,
             # which decides what is not routine as for the Maestro; the deny rules still win. Either way a
@@ -140,7 +159,8 @@ class ClaudeAdapter:
             if spec.allowed_tools:
                 argv += ["--allowedTools", *spec.allowed_tools]
             argv += ["--disallowedTools", *AGENT_DENIED]
-            argv += ["--settings", os.fspath(guard_settings([Path(d) for d in spec.add_dirs]))]
+            # with the autopilot too: `orq lock run` runs only what a rule allows or what was approved through orq
+            argv += ["--settings", os.fspath(guard_settings([Path(d) for d in spec.add_dirs], ask=True))]
         # The user's own MCP servers (a browser, a debugger) are theirs, not an agent's: unless the
         # profile says otherwise, an agent sees at most the servers the project itself declares.
         if spec.mcp != "all":

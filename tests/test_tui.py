@@ -6,6 +6,7 @@ import time
 
 import pytest
 from conftest import fake_argv
+from textual import events
 from textual.widgets import DataTable, Input, RichLog, Static
 
 from orq.config import MaestroSpec, load_profile
@@ -66,8 +67,8 @@ async def test_message_reaches_the_maestro_and_the_answer_is_shown(repo):
         await pilot.press(*"hola")
         await pilot.press("enter")
         await until(pilot, lambda: MAESTRO_ID in app.hub.fleet.agents and app.hub.fleet.agents[MAESTRO_ID].state == F.IDLE)
-        await pilot.pause(1.2)      # one refresh of the fleet table
         table = app.query_one("#fleet", DataTable)
+        await until(pilot, lambda: table.row_count == 1)          # the fleet table refreshes on its own clock
         assert table.row_count == 1 and str(table.get_row_at(0)[0]) == "M"
         text = log_text(app)
         assert "tú> hola" in text and "respuesta 1" in text
@@ -157,6 +158,25 @@ async def test_a_late_timer_does_not_fail_while_the_app_closes(repo, monkeypatch
             assert ran == []
 
 
+@pytest.mark.parametrize("table_id", ["tickets", "fleet"])
+async def test_a_late_row_notice_does_not_fail_once_the_screens_are_gone(repo, table_id):
+    app = make_app(repo, no_maestro=True)
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        table = app.query_one(f"#{table_id}", DataTable)
+        table.add_row(*[""] * len(table.columns), key="T-001")
+        notice = DataTable.RowHighlighted(table, 0, table.coordinate_to_cell_key((0, 0)).row_key)
+        handler = app._ticket_highlighted if table_id == "tickets" else app._fleet_highlighted
+        stack = app._screen_stack
+        screens = list(stack)
+        stack.clear()                            # no await until they are back: what is left while the app closes
+        try:
+            handler(notice)
+            app.on_descendant_focus(events.DescendantFocus(table))
+        finally:
+            stack.extend(screens)
+
+
 async def test_the_scheduler_does_not_depend_on_any_widget(repo, monkeypatch):
     app = make_app(repo, no_maestro=True)
     async with app.run_test(size=SIZE) as pilot:
@@ -209,10 +229,11 @@ async def test_queued_ticket_runs_and_shows_in_both_tables(repo):
         app.hub.mailbox.create(Ticket(id="T-001", kind="research", title="mirar algo",
                                       author=AgentReq(model="opus", role="investigador")))
         await until(pilot, lambda: app.hub.mailbox.get("T-001").state == M.DONE)
-        await pilot.pause(2.5)
         tickets = app.query_one("#tickets", DataTable)
-        assert tickets.row_count == 1 and str(tickets.get_row_at(0)[1]) == "HECHO"
         fleet = app.query_one("#fleet", DataTable)
+        await until(pilot, lambda: tickets.row_count == 1 and str(tickets.get_row_at(0)[1]) == "HECHO"     # both repaint
+                    and fleet.row_count == 1 and str(fleet.get_row_at(0)[6]) == F.DELIVERED)             # on a timer
+        assert tickets.row_count == 1 and str(tickets.get_row_at(0)[1]) == "HECHO"
         assert fleet.row_count == 1 and str(fleet.get_row_at(0)[6]) == F.DELIVERED
         # Tab to the fleet: the detail pane follows the highlighted agent.
         await pilot.press("tab")

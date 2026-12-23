@@ -55,6 +55,9 @@ def test_the_prior_difficulty_reads_what_the_ticket_names_before_anyone_works():
 def test_a_ticket_that_looks_big_before_starting_is_not_explored(proyecto):
     tid = next(f"T-{i:03d}" for i in range(1, 500) if X.bucket("juego", f"T-{i:03d}") < 2500)
     many = [x for i in range(10) for x in ("--context", f"src/m{i}/f.py")]
+    for i in range(10):                                             # --context must exist
+        (proyecto / "src" / f"m{i}").mkdir(parents=True, exist_ok=True)
+        (proyecto / "src" / f"m{i}" / "f.py").write_text("x = 1\n", encoding="utf-8")
     assert cli.main(["ticket", "new", "--kind", "implement", "--title", "x", "--id", tid, "--agent", "claude:opus@high",
                      "--review", "agy:gemini-4-neon@high", "--difficulty", "M", *many, "-C", str(proyecto)]) == 0
     t = box_of(proyecto).get(tid)

@@ -52,6 +52,7 @@ STATE_COLOR = {
     F.THINKING: "white",
     F.TOOL: "#5fd7ff",
     F.WAIT_PROCESS: "#ffd75f",
+    F.WAIT_LOCK: "#ffd75f",
     F.SUBAGENT: "plum1",
     F.RETRY: "#ffd75f",
     F.QUOTA: "#ffaf00",
@@ -127,7 +128,7 @@ def agent_card(view: AgentView, children: list[AgentView], now: float, stall_s: 
     text.append("● ", style=color)
     text.append(state, style=f"bold {color}")
     text.append(f"  {fmt_age(age)}", style="grey62")
-    activity = view.activity
+    activity = view.shown_activity
     if view.looping():
         activity = "repite la misma llamada: " + activity
     if activity:
@@ -303,7 +304,9 @@ def column_foot(ticket: Ticket, views: list[AgentView], all_views: list[AgentVie
         line.append(model_tag(run.model, run.effort), style=lab_color(lab_of(run.model)))
         line.append(f" {fmt_tokens(run.tokens_in)}/{fmt_tokens(run.tokens_out)}", style="grey62")
         rows.append((label, line))
-    note = ticket.history[-1].note if ticket.history else ""
+    if ticket.waits_on:
+        rows.append(("espera", Text("a " + ", ".join(ticket.waits_on), style="#ffd75f")))
+    note = ticket.last_note
     if note and ticket.state not in M.ACTIVE_STATES:
         rows.append(("nota", Text(shorten(note, room * 2), style="grey70")))
     text = Text()

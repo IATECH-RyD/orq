@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 
+from conftest import deliver_notices
+
 from orq.config import GateSpec, load_profile
-from orq.core import eventos, locks, models as M
+from orq.core import avisos, eventos, locks, models as M
 from orq.core.hub import Hub
 from orq.core.mailbox import DecisionStore
 from orq.core.models import Decision, Ticket
@@ -30,8 +31,7 @@ def test_an_inbox_hands_each_message_once(tmp_path):
     eventos.post(tmp_path, "otra", "la persona")
     letters = eventos.take(tmp_path)
     assert [x["text"] for x in letters] == ["¿terminó la CI?", "otra"] and eventos.take(tmp_path) == []
-    text = eventos.message(["el cerrojo «unity» quedó libre"], letters[:1])
-    assert text.startswith("[mensaje de el Maestro de Inicio] ¿terminó la CI?") and "[aviso de orq] el cerrojo" in text
+    assert eventos.letter_text(letters[0]) == "[mensaje de el Maestro de Inicio] ¿terminó la CI?"
 
 
 def test_the_maestro_hears_when_someone_elses_lock_is_free_and_a_permission_waits_too_long(repo):
@@ -120,9 +120,25 @@ async def test_the_scheduler_hands_the_maestro_only_the_releases_its_project_car
     locks.release("adb")
     scheduler._events_at = 0.0                      # the next look, without waiting its 10 s
     scheduler._tell_maestro()
-    await asyncio.sleep(0)
+    await deliver_notices(hub, after=avisos.MAX_WAIT_S + 60)     # a lock is not urgent
     [text] = sent
     assert "«unity» quedó libre" in text and "adb" not in text
+
+
+def test_locks_that_cannot_be_read_are_not_locks_let_go(repo, monkeypatch):
+    """On Windows the file cannot be read while another process replaces it: that is not an empty file."""
+    watcher = eventos.Watcher("x")
+    locks.reserve("unity", "ci")
+    assert watcher.freed_locks({"unity"}) == []
+    with monkeypatch.context() as broken:
+        def unreadable():
+            raise PermissionError("en uso")
+        broken.setattr(locks, "_read", unreadable)
+        assert watcher.freed_locks({"unity"}) == []
+    assert watcher.freed_locks({"unity"}) == []             # still held
+    locks.release("unity")
+    [event] = watcher.freed_locks({"unity"})                # and what was known before the failure is not forgotten
+    assert "«unity» quedó libre" in event
 
 
 def test_say_reaches_an_open_session_through_its_inbox(repo, monkeypatch, capsys):

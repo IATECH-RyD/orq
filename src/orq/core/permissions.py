@@ -28,7 +28,8 @@ import re
 import time
 from pathlib import Path
 
-from ..adapters.base import RunSpec
+from . import lanzamiento
+from ..adapters.base import MODE_MAESTRO, RunSpec
 from .context import PERMISSION_MARK
 from .mailbox import DecisionStore, MailboxError, atomic_write_text
 from .models import Decision
@@ -103,6 +104,8 @@ def safe_rule(rule: str) -> bool:
 
 
 _CHAIN = re.compile(r"&&|\|\||;|\||`|\$\(")
+#: an ``orq lock run`` with its command, however it is written: also inside something orq does not take apart
+_WRAPS = re.compile(r"\block\b.*\brun\b.*\s--(?:\s|$)", re.IGNORECASE | re.DOTALL)
 
 
 def rule_for(tool: str, data: dict, cwd: Path | None = None, roots: list[Path] | None = None) -> str | None:
@@ -111,11 +114,13 @@ def rule_for(tool: str, data: dict, cwd: Path | None = None, roots: list[Path] |
     Knowing the agent's folder, ``cd <it> && grep x`` gives the rule for ``grep``: the ``cd`` says nothing."""
     if tool in SHELLS:
         command = str(data.get("command") or "")
+        if lanzamiento.is_run(command, tool) or ("orq" in command.lower() and _WRAPS.search(re.sub(r"[\"'`^\\]", "", command))):
+            return None                     # a rule for `orq lock` (or `python -m orq.cli`) would cover any command
         if cwd is not None:
-            plain = plain_commands(command, cwd, roots or [cwd])
+            plain = plain_commands(command, cwd, roots or [cwd], tool)
             if plain and len(plain) == 1:
                 command = plain[0]
-        if _CHAIN.search(command):
+        if _CHAIN.search(command) or not one_command(command, tool):
             return None                     # a chain is allowed once, never as a rule
         head = _shell_head(command)
         return f"{tool}({head}*)" if head else None
@@ -133,9 +138,9 @@ def matches(rule: str, tool: str, data: dict, split: bool = False) -> bool:
     if not found or found[1] != tool or tool not in SHELLS:
         return False
     command = str(data.get("command") or "").strip()
-    if not split and _CHAIN.search(command):
+    if not split and (_CHAIN.search(command) or not one_command(command, tool)):
         return False
-    head = found[2]
+    head = re.sub(r"(?:\s+|:)$", "", found[2])       # `npm test *` and `npm test:*` are Claude Code's other ways to say it
     if "*" not in head:
         return command == head or command.startswith(head + " ")
     # a «*» inside a rule the person wrote in the profile (``powershell*tools/reservas/importar.ps1*``) stands for
@@ -169,49 +174,185 @@ _REDIRECT = re.compile(r"(?<![0-9&])>{1,2}(?!\s*(?:/dev/null|\$null|nul)(?![^\s;
 _FILTERS = {"head", "tail", "wc", "sort", "uniq", "cut", "tr", "grep", "rg", "findstr", "more", "less", "cat",
             "select-string", "sls", "select-object", "select", "measure-object", "measure", "where-object", "where",
             "?", "sort-object", "format-table", "ft", "format-list", "fl", "out-string", "out-host"}
-#: ``name=value`` (sh) or ``$name = value`` (PowerShell); group 1 is a command run for its value, if any
-_ASSIGN = re.compile(r"""^\$?[A-Za-z_]\w*\s*=\s*(?:"[^"$]*"|'[^']*'|[^\s"'$;&|]*)\s*$|^(?:\$[A-Za-z_]\w*\s*=\s*)(.+)$""")
+#: ``name=value`` (sh) or ``$name = value`` (PowerShell); group 1 is a command run for its value, if any. Each shell runs
+#: the other's: ``$x = 1`` runs what `x` holds in sh, and in PowerShell ``x = 1`` runs `x` and ``$x = calc`` runs `calc`
+_ASSIGN = {
+    "Bash": re.compile(r"""^[A-Za-z_]\w*=(?:"[^"$]*"|'[^']*'|[^\s"'$;&|]*)\s*$()"""),
+    "PowerShell": re.compile(r"""^\$[A-Za-z_]\w*\s*=\s*(?:(?:"[^"$\u2018-\u201e]*"|'[^'\u2018-\u201e]*'|-?\d+(?:\.\d+)?)\s*$|(.+)$)"""),
+}
 _PATHISH = re.compile(r"(?:^|\s)(?:[A-Za-z]:[\\/]|/|\.\.|~)")
 
 
-def split_chain(command: str) -> list[str] | None:
+#: what sets where `orq` finds its rules and its data (paths.py), or which program a name is: never "a name for a literal" (sh)
+_IDENTITY = re.compile(r"^(?:ORQ_\w+|PATH|PATHEXT|COMSPEC|LOCALAPPDATA|APPDATA|HOME|USERPROFILE|XDG_DATA_HOME)=")
+#: PowerShell takes the typographic quotes as the plain ones
+_QUOTES = {"Bash": {"'": "'", '"': '"'},
+           "PowerShell": {**dict.fromkeys("'\u2018\u2019\u201a\u201b", "'"), **dict.fromkeys('"\u201c\u201d\u201e', '"')}}
+_HERE_STRING = re.compile(r"""@(['"\u2018-\u201e])[ \t]*(?:\r\n?|\n)""")
+#: `--%` with something in its line that PowerShell hands over as it is and would be read here as a text or a comment
+_VERBATIM = re.compile(r"""[-\u2013-\u2015]{2}%[^\r\n]*['"#\u2018-\u201e]""")
+#: with its whole word: `<<E"x"`, `<<E\x` or `<<E$x` end somewhere else than at `E`
+_HEREDOC = re.compile(r"""<<(-?)[ \t]*(['"]?)([\w.-]+)\2(?=[ \t\n;|&<>()]|\r?(?:\n|\Z))""")
+#: what opens a text or a command of its own outside quotes: `$'it\'s'`, `$"x"`, `<(calc)`
+_OPENS = re.compile(r"""\$['"\u2018-\u201e]|[<>]\(""")
+#: the only ``${…}`` that is read, as one piece: in the others a quote or a `#` is not what it is outside, or runs something
+_BRACED = re.compile(r"""\$\{[^\s{}()'"\\;|&<>\u2018-\u201e]*\}""")
+#: after which PowerShell takes the braces of ``${x}`` for a block: `$${calc}`, `@${calc}`, and an option, at the start of a
+#: word (`-m${calc}`) or right after something that ends one (`$x.y-m${calc}`, `2>&1-m${calc}`)
+_NOT_BRACED = re.compile(r"[$@]$|(?:^|\s|[^\w./\\:=\s-]\S*)[-\u2013-\u2015][^\W\d]\S*$")
+
+
+def split_chain(command: str, shell: str = "", computed: bool = False) -> list[str] | None:
     """The commands of a chain, split outside quotes; None when it cannot be read safely."""
-    found = split_chain_seps(command)
+    found = split_chain_seps(command, shell, computed)
     return None if found is None else [text for _, text in found]
 
 
-def split_chain_seps(command: str) -> list[tuple[str, str]] | None:
-    """Like ``split_chain``, with the separator before each command ("" for the first)."""
+def split_chain_seps(command: str, shell: str = "", computed: bool = False) -> list[tuple[str, str]] | None:
+    """Like ``split_chain``, with the separator before each command ("" for the first; ``;`` for a new line or a
+    single ``&``). ``shell``: the tool that will run it (``Bash``, ``PowerShell``); the two end a quoted text at
+    different places, so without it both have to read the same. ``computed``: see ``_read_chain``."""
     if _OPAQUE.search(command):
         return None
+    first, *rest = [_read_chain(command, one, computed=computed) for one in ([shell] if shell in SHELLS else SHELLS)]
+    return first if all(other == first for other in rest) else None
+
+
+def one_command(command: str, shell: str = "", computed: bool = False) -> bool:
+    """Whether a text is a single command, with its here-document if it has one. What sh would compute inside it
+    (``$(…)``) is for whoever asks to look at (``_CHAIN``). ``computed``: see ``_read_chain``."""
+    reads = [_read_chain(command, one, heredoc=True, computed=computed) for one in ([shell] if shell in SHELLS else SHELLS)]
+    return all(read is not None and len(read) == 1 for read in reads)
+
+
+def _read_chain(command: str, shell: str, heredoc: bool = False, computed: bool = False) -> list[tuple[str, str]] | None:
+    """The commands of a chain as one shell separates them, or None. A quote after a backslash or a ``^`` (outside
+    quotes) is a letter for some shells and opens a text for others: not read. Comments and the body of a
+    here-document are left out.
+
+    PowerShell runs what is in a parenthesis or a block outside quotes, and in a ``$(…)`` also inside double ones, before
+    or while it runs the command (``git status (calc)``, ``… | where { calc }``): not read either. ``computed``: read it
+    all the same, for whoever looks for a command to refuse and not for one to allow."""
+    quotes, bash = _QUOTES[shell], shell == "Bash"
     parts: list[tuple[str, str]] = []
     current: list[str] = []
-    quote = ""
-    before = ""
-    i = 0
-    while i < len(command):
-        ch = command[i]
+    docs: list[tuple[str, str]] = []        # the here-documents whose body starts at the next line
+    quote, before = "", ""
+    escaped = -1                            # the last character bash takes as a letter because of a backslash
+    i, n = 0, len(command)
+
+    def cut(sep: str) -> None:
+        nonlocal before, current
+        parts.append((before, "".join(current).strip()))
+        before, current = sep, []
+
+    while i < n:
+        ch, after = command[i], command[i + 1:i + 2]
+        if ch == "$" and after == "{" and quote != "'":
+            braced = _BRACED.match(command, i)
+            if braced is None or (not (bash or quote or computed) and _NOT_BRACED.search("".join(current))):
+                return None
+            current.append(braced[0])
+            i = braced.end()
+            continue
         if quote:
+            if not (bash or computed) and quote == '"' and ch == "$" and after == "(":
+                return None
+            if bash and quote == '"' and ch == "\\" and after:
+                current.append(ch + after)
+                i += 2
+                continue
             current.append(ch)
-            if ch == quote:
+            if quotes.get(ch) == quote:
                 quote = ""
             i += 1
             continue
-        if ch in "\"'":
-            quote = ch
+        if ch in "\\^" and after in _QUOTES["PowerShell"] or _OPENS.match(command, i):
+            return None
+        if bash and "\r" in (ch, after) and command[i:i + 2] != "\r\n" and (ch == "\\" or ch == "\r" and after):
+            return None                     # a letter for bash, which ends no line and continues none
+        if bash and ch == "\\" and after:
+            if after == "\n":               # the command goes on in the next line
+                if current and current[-1][-1] in "$<>":
+                    return None             # `$` and a quote below it are `$'`
+                i += 2
+                if current and not current[-1][-1].isspace():
+                    escaped = i - 1         # `a\\` and `#b` below it are one word: no comment
+                continue
+            current.append(ch + after)
+            escaped = i + 1
+            i += 2
+            continue
+        if not computed and (re.match(r"\(\s*\)", command[i:]) if bash else ch in "(){}"):
+            return None                     # (in sh, `git ()(calc)` makes `git` another thing for what comes after)
+        if not bash and _VERBATIM.match(command, i):
+            return None                     # what follows goes as it is up to the end of the line: its quotes open nothing
+        if not bash and ch == "@" and after in quotes:
+            here = _HERE_STRING.match(command, i)
+            if here is None or (i and command[i - 1] not in " \t\r\n;|&"):
+                return None                 # inside a word it opens a text like any other quote
+            same = "".join(c for c, kind in quotes.items() if kind == quotes[here[1]])
+            end = re.compile(rf"[\r\n][{same}]@").search(command, here.end() - 1)
+            if end is None or (not computed and quotes[here[1]] == '"' and "$(" in command[i:end.end()]):
+                return None
+            current.append(command[i:end.end()])
+            i = end.end()
+            continue
+        if ch in quotes:
+            quote = quotes[ch]
             current.append(ch)
+            i += 1
+            continue
+        last = command[i - 1] if i and i - 1 != escaped else "" if not i else "\\"
+        if ch == "#" and not (last.isalnum() or (last and last in "_-./:=?%+~\\")):
+            if last and last not in " \t\r\n;&|(":
+                return None                 # `<#`, `$#`, `,#`: a comment for one of them, perhaps
+            while i < n and command[i] not in "\r\n":
+                i += 1
+            continue
+        if ch in "\r\n":
+            if "".join(current).strip():
+                cut(";")                    # (after a `|` or a `&&` it only goes on)
+            i += 1
+            if ch == "\n" and docs:
+                for dash, word in docs:
+                    body = re.compile(rf"^{chr(92) + 't*' if dash else ''}{re.escape(word)}\r?$", re.MULTILINE).search(command, i)
+                    if body is None:
+                        return None
+                    i = body.end()
+                docs = []
+            continue
+        if heredoc and command.startswith("<<", i) and not command.startswith("<<<", i):
+            doc = _HEREDOC.match(command, i) if bash else None
+            if doc is None:
+                return None
+            docs.append((doc[1], doc[3]))
+            current.append(doc[0])
+            i = doc.end()
+            continue
+        if command.startswith("<<<", i):
+            current.append("<<<")
+            i += 3
+            continue
+        if ch == "&" and after != "&":
+            text = "".join(current)
+            # `2>&1`, `&>`; and PowerShell's call operator, where a command starts: `& "x.exe"`, `$r = & "x.exe"`
+            if last in ("<", ">") or after == ">" or not text.strip() or re.fullmatch(r"\s*\$\w+\s*=\s*", text):
+                current.append(ch)
+            else:
+                cut(";")
             i += 1
             continue
         sep = next((s for s in _SEPARATORS if command.startswith(s, i)), None)
         if sep:
-            parts.append((before, "".join(current).strip()))
-            before = sep
-            current = []
             i += len(sep)
+            if sep == "|" and command.startswith("&", i) and not command.startswith("&&", i):
+                i += 1                      # `|&`: a pipe that also takes the errors
+            cut(sep)
             continue
         current.append(ch)
         i += 1
-    if quote:
+    if quote or docs:
         return None
     parts.append((before, "".join(current).strip()))
     return [(sep, text) for sep, text in parts if text]
@@ -245,21 +386,36 @@ def inside(path: str, cwd: Path, roots: list[Path]) -> bool:
     return False
 
 
-def plain_commands(command: str, cwd: Path, roots: list[Path]) -> list[str] | None:
-    """The commands a chain runs, without the ones that only say where (into the agent's own folder) and
-    with ``git -C <its folder>`` as plain ``git``. None when the chain cannot be read safely."""
-    parts = split_chain_seps(command.strip())
+def plain_commands(command: str, cwd: Path, roots: list[Path], shell: str = "", computed: bool = False) -> list[str] | None:
+    """The commands a chain runs, without the ones that only say where (into the agent's own folder), with
+    ``git -C <its folder>`` as plain ``git`` and with what an ``orq lock run`` runs instead of it (core/lanzamiento.py).
+    None when the chain cannot be read safely (``computed``: see ``_read_chain``)."""
+    parts = split_chain_seps(command.strip(), shell, computed)
     if parts is None:
         return None
     out = []
     for sep, part in parts:
-        assigned = _ASSIGN.match(part)
+        if _IDENTITY.match(part):
+            return None
+        assigned = _ASSIGN[shell].match(part) if shell in SHELLS else None
         if assigned:
             if not assigned[1]:
                 continue                    # `f="medida.md"`: a name for a literal runs nothing
             part = assigned[1]              # `$r = powershell.exe …`: what runs is the command
-        if re.fullmatch(r"\$[A-Za-z_]\w*", part):
-            continue                        # `$r`: shows what a variable holds
+        if shell == "PowerShell" and re.fullmatch(r"\$[A-Za-z_]\w*", part):
+            continue                        # `$r`: shows what a variable holds (sh runs it)
+        inner = part
+        try:
+            while (order := lanzamiento.order_of(inner)) is not None:
+                inner = order[0]
+        except lanzamiento.Unreadable:
+            return None
+        if inner != part:
+            git = _GIT_C.match(inner)
+            if git and not inside(git[2], cwd, roots):
+                return None
+            out.append(f"{git[1]} {git[3]}" if git else inner)
+            continue                        # it is a program, never a `cd` or a filter of what came before
         words = part.split()
         if sep == "|" and out and _bare(words[0]) in _FILTERS and not _PATHISH.search(part) \
                 and not _REDIRECT.search(part):
@@ -349,20 +505,25 @@ class Permissions:
             self.file.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(self.file, json.dumps({"allow": rules}, indent=2, ensure_ascii=False))
 
-    def allowed(self, tool: str, data: dict, spec: RunSpec | None = None) -> str | None:
+    def allowed(self, tool: str, data: dict, spec: RunSpec | None = None, lasting: bool = True) -> str | None:
         """The rule that allows this request, if one does: a lasting rule of this project, or one of the rules
         the agent was launched with (``spec.allowed_tools``: the profile's ``author_allowed_tools``...).
         A shell chain is allowed when each of its commands is, once a ``cd`` into the agent's own folder and
-        ``git -C <its folder>`` are read as what they are; never when one of them is denied or writes a file."""
+        ``git -C <its folder>`` are read as what they are; never when one of them is denied or writes a file.
+        ``lasting``: False to look only at the rules it was launched with, the ones ``orq lock run`` knows."""
         # the rules the agent was launched with were written by the person (the profile) or by orq: trusted as
         # they are; only the lasting ones added by «Permitir siempre» are kept to a narrow form (safe_rule)
-        rules = self.rules() + ([r for r in spec.allowed_tools if r] if spec else [])
-        found = next((rule for rule in rules if matches(rule, tool, data)), None)
+        rules = (self.rules() if lasting else []) + ([r for r in spec.allowed_tools if r] if spec else [])
+        # a rule for `orq` says nothing of what an `orq lock run` runs: only what is inside is looked at
+        wrapped = tool in SHELLS and lanzamiento.is_run(str(data.get("command") or ""), tool)
+        found = None if wrapped else next((rule for rule in rules if matches(rule, tool, data)), None)
         if found or spec is None or tool not in SHELLS:
             return found
-        plain = plain_commands(str(data.get("command") or ""), Path(spec.cwd), self.own_roots(spec))
+        plain = plain_commands(str(data.get("command") or ""), Path(spec.cwd), self.own_roots(spec), tool)
         if not plain:
             return None
+        if spec.mode == MODE_MAESTRO:       # what it runs without asking: Claude Code asks for some of it (lanzamiento.ASK)
+            rules = rules + lanzamiento.allowed_rules(spec)
         used = []
         for command in plain:
             if _REDIRECT.search(command):
@@ -376,11 +537,27 @@ class Permissions:
             used.append(rule)
         return " + ".join(dict.fromkeys(used))
 
+    def barred(self, tool: str, data: dict, spec: RunSpec) -> str | None:
+        """The rule that denies a command inside an ``orq lock run``: the engine refuses it without asking when it is
+        launched alone, and does not see it in there."""
+        command = str(data.get("command") or "")
+        if tool not in SHELLS or not lanzamiento.is_run(command, tool):
+            return None
+        rules = lanzamiento.denied_rules(spec)
+        plain = plain_commands(command, Path(spec.cwd), self.own_roots(spec), tool, computed=True) or []
+        return next((rule for one in plain if (rule := lanzamiento.denied_by(rules, one, lanzamiento.argv_of(one, tool)))),
+                    None)
+
     def own_roots(self, spec: RunSpec) -> list[Path]:
         """The folders an agent may name as its own: its working folder; for the Maestro, also the tickets'."""
         roots = [Path(spec.cwd)]
         if spec.role == "maestro":
-            roots.append(self.file.parent / "worktrees")
+            from .worktrees import bases, profile_of
+
+            state = self.file.parent
+            # agy's Maestro runs in another folder: its project comes in ORQ_PROJECT (core/caller.py stamp)
+            profile = profile_of(state, spec.cwd, os.environ.get("ORQ_PROJECT"))
+            roots += bases(profile) if profile is not None else [state / "worktrees"]
         return roots
 
     # -- one request ---------------------------------------------------------
@@ -409,8 +586,27 @@ class Permissions:
         who = f"{spec.role} de {spec.ticket_id}" if spec.ticket_id else spec.role
         roots = [spec.cwd, *[Path(r) for r in request.get("roots") or [] if r]]
         what = describe(tool, data, roots)
+        barred = self.barred(tool, data, spec)
+        if barred:
+            note(f"Denegado por la regla {barred}: {who} pide {tool} {what}")
+            return {"behavior": "deny", "message": f"La regla {barred} deniega esa orden, también dentro de orq lock run. No "
+                                                   f"busques un rodeo; si sin ella no puedes terminar, dilo al empezar tu "
+                                                   f"respuesta con `{PERMISSION_MARK} ...`."}
+        launches, unclear = [], False
+        if tool in SHELLS:
+            try:
+                launches = lanzamiento.launches(str(data.get("command") or ""), tool)
+            except lanzamiento.Unreadable:
+                unclear = True
+        if unclear and not self.allowed(tool, data, spec, lasting=False):
+            # `orq lock run` would refuse it whatever is answered: it runs only the exact words that were approved
+            note(f"Denegado sin preguntar: {who} pide un orq lock run que no se puede leer: {what}")
+            return {"behavior": "deny", "message": lanzamiento.HOW}
         rule = self.allowed(tool, data, spec)
+        if rule and any(map(lanzamiento.reads_again, launches)):
+            rule = None                     # a rule for its first words says nothing of the command after its `&`
         if rule:
+            lanzamiento.vouch(spec.agent_id, launches)
             note(f"Permiso concedido por la regla {rule}: {who} usa {tool} {what}")
             return {"behavior": "allow", "updatedInput": data}
         why = str(request.get("description") or request.get("decision_reason") or "").strip()
@@ -442,6 +638,7 @@ class Permissions:
             if answer == ALWAYS and lasting:
                 self.grant(lasting)
             self._applied(decision.id)
+            lanzamiento.vouch(spec.agent_id, launches, by=lanzamiento.ANSWERED)
             return {"behavior": "allow", "updatedInput": data}
         self._applied(decision.id)
         if answer is None:

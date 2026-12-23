@@ -17,6 +17,7 @@ STARTING = "ARRANCANDO"
 THINKING = "PENSANDO"
 TOOL = "HERRAMIENTA"
 WAIT_PROCESS = "ESPERA PROCESO"
+WAIT_LOCK = "ESPERA CERROJO"    # in the queue of a lock (core/locks.py): its clock is stopped
 SUBAGENT = "SUBAGENTE"
 RETRY = "REINTENTO"
 QUOTA = "CORTADO POR CUOTA"
@@ -26,7 +27,7 @@ DELIVERED = "ENTREGO"
 FAILED = "FALLO"
 STOPPED = "DETENIDO"
 
-LIVE_STATES = frozenset({STARTING, THINKING, TOOL, WAIT_PROCESS, SUBAGENT, RETRY})
+LIVE_STATES = frozenset({STARTING, THINKING, TOOL, WAIT_PROCESS, WAIT_LOCK, SUBAGENT, RETRY})
 DONE_STATES = frozenset({DELIVERED, FAILED, STOPPED})
 
 #: a shell command still running after this long is "waiting on a process", not "using a tool"
@@ -73,6 +74,8 @@ class AgentView:
     context_cut: tuple[int, int] | None = None
     cut_told: bool = False
     shell_running: bool = False
+    #: «espera cerrojo unity (N min, 2.º)» while it is in the queue of a lock (core/scheduler.py keeps it)
+    lock_wait: str = ""
     open_tools: dict[str, str] = field(default_factory=dict)
     recent_tools: list[str] = field(default_factory=list)
     #: files touched and skills followed, most recent last
@@ -104,11 +107,18 @@ class AgentView:
     def shown_state(self, now: float | None = None, stall_s: float = 600.0) -> str:
         """State as displayed: adds what only the clock can tell."""
         now = now or time.time()
+        if self.lock_wait and self.state in LIVE_STATES:
+            return WAIT_LOCK
         if self.state == TOOL and self.shell_running and now - self.state_since >= PROCESS_AFTER_S:
             return WAIT_PROCESS
         if self.state == THINKING and now - self.last_event >= stall_s:
             return SILENT
         return self.state
+
+    @property
+    def shown_activity(self) -> str:
+        """What it is doing, as displayed: the lock it waits for, before the command that waits."""
+        return self.lock_wait if self.lock_wait and self.state in LIVE_STATES else self.activity
 
     def looping(self, repeats: int = 5) -> bool:
         """True when the last few tool calls are all the same."""
@@ -287,6 +297,7 @@ class Fleet:
             view.error = ev.summary
         elif kind == E.EXIT:
             view.ended = now
+            view.lock_wait = ""
             view.open_tools.clear()
             view.shell_running = False
             for child in self.agents.values():
@@ -298,7 +309,7 @@ class Fleet:
                 reason = ev.data.get("reason") or ""
                 if view.conversation and ev.data.get("ok", True) and not ev.data.get("error"):
                     view.set_state(STOPPED, "sesión cerrada", now)
-                elif reason in ("detenido", "tiempo agotado"):
+                elif reason in ("detenido", "tiempo agotado") or reason.startswith("esperó un cerrojo"):
                     view.set_state(STOPPED, reason, now)
                 else:
                     view.error = ev.data.get("error") or view.error or reason

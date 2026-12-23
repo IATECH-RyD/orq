@@ -105,6 +105,8 @@ def test_a_ticket_outside_its_bucket_or_of_another_kind_is_left_as_asked(proyect
     ["--brief", "Revisa docs/legal/licencia.md"],      # [evaluacion] nunca
 ])
 def test_never_on_a_risky_reserved_or_never_path(proyecto, extra):
+    (proyecto / "src" / "nucleo").mkdir(parents=True, exist_ok=True)
+    (proyecto / "src" / "nucleo" / "motor.py").write_text("x = 1\n", encoding="utf-8")   # --context must exist
     tid = ids_in("juego")[0]
     assert new(proyecto, tid, *extra) == 0
     t = box_of(proyecto).get(tid)

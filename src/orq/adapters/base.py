@@ -34,8 +34,10 @@ PERSON_ONLY = ("ticket approve", "ticket close", "ticket cancel", "ticket integr
                "artefacto quitar", *MAESTRO_ONLY)
 
 #: ``orq`` subcommands an agent of a ticket never runs, but that are not in PERSON_ONLY because the Maestro and the
-#: person run some of them (core/caller.py ``pendientes_refusal``): the list of what the person has to do
-AGENT_NEVER = ("pendientes",)
+#: person run some of them (core/caller.py ``pendientes_refusal``): the list of what the person has to do.
+#: ``ticket alcance``, ``ticket criterios``, ``ticket despues`` and ``publicar`` too: ``orq`` tells who calls by ORQ_MODE
+#: and the folder, which an agent can change, so the engines' rules close them as well
+AGENT_NEVER = ("pendientes", "ticket alcance", "ticket criterios", "ticket despues", "publicar")
 
 #: built-in tools by what the agent is for (names as Claude Code spells them)
 READ_TOOLS = ("Read", "Grep", "Glob")

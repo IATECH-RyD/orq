@@ -5,8 +5,12 @@ key that signs orders. Pairing hands a phone a secret through a QR code; from it
 credential the phone shows the relay (``A``), the key that signs its orders (``K``) and the key that
 closes them (``E``, in ``seal.py``).
 
-``orq rc pair`` and ``orq rc revoke`` are the only writers of the device file. A running session only
-reads it, and keeps the last order number of each device in a file of its own: the two never race.
+``orq rc pair`` and ``orq rc revoke`` write the device file, and a running session only to turn into
+devices the pairings a phone completed. The session keeps the last order number of each device in a file
+of its own.
+
+A read that fails never writes over the file: a new book is only made where there is none. One that is
+there but makes no sense is put aside, under another name, before starting a new one.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -23,6 +28,7 @@ from pathlib import Path
 from .. import paths
 from ..core.mailbox import atomic_write_text
 from . import seal
+from .link import LinkError
 
 #: how long a QR code is good for
 PAIRING_TTL_S = 600
@@ -30,10 +36,27 @@ PAIRING_TTL_S = 600
 PAIRING_GRACE_S = 900
 #: an order whose clock is further than this from ours is not accepted, even if nobody saw it before
 SKEW_MS = 10 * 60 * 1000
+#: how many times the device file is read before giving up, waiting a little longer each time
+READ_ATTEMPTS = 5
 
 
 class Refused(Exception):
     """An order was not accepted; the message is what the phone shows."""
+
+
+class BookError(LinkError, ValueError):
+    """The device file is there and could not be read; nothing was written. It is both of these so that
+    whoever starts the remote control (``LinkError``) and the command line (``ValueError``) show it as it is."""
+
+
+#: what the person has not been told yet in a running session (the bridge takes it: ``take_notices``)
+_notices: list[str] = []
+
+
+def take_notices() -> list[str]:
+    taken = _notices[:]
+    del _notices[:len(taken)]
+    return taken
 
 
 def b64u(data: bytes) -> str:
@@ -92,15 +115,51 @@ class Book:
 
     @classmethod
     def load(cls) -> "Book":
-        try:
-            raw = json.loads(cls.path().read_text(encoding="utf-8"))
-            book = cls(pc=str(raw.get("pc") or ""), devices=[Device(**d) for d in raw.get("devices") or []])
-        except (OSError, ValueError, TypeError):
-            book = cls()
+        """The device file; a new one where there is none. ``BookError`` when it cannot be read: on Windows
+        that happens while another process renames over it, so it is tried a few times first."""
+        path = cls.path()
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                book = cls(pc=str(raw.get("pc") or ""), devices=[Device(**d) for d in raw.get("devices") or []])
+                break
+            except FileNotFoundError:
+                book = cls()
+                break
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                if attempt < READ_ATTEMPTS:
+                    time.sleep(0.03 * attempt)
+                    continue
+                if isinstance(exc, OSError):
+                    raise BookError(f"No se pudo leer el libro de teléfonos ({path}): {exc}. No se ha tocado; "
+                                    f"vuelve a intentarlo.") from exc
+                cls._put_aside(path)
+                book = cls()
         if not book.pc:
             book.pc = secrets.token_hex(6)
-            book.save()
+            try:
+                book.save()
+            except OSError as exc:
+                raise BookError(f"No se pudo guardar el libro de teléfonos ({path}): {exc}.") from exc
         return book
+
+    @staticmethod
+    def _put_aside(path: Path) -> None:
+        """Keep a file that makes no sense under a name of its own: the phones may still be got out of it."""
+        name = f"{path.name}.roto-{time.strftime('%Y%m%d-%H%M%S')}"
+        aside, again = path.with_name(name), 1
+        while aside.exists():
+            again += 1
+            aside = path.with_name(f"{name}-{again}")
+        try:
+            path.rename(aside)
+        except OSError as exc:
+            raise BookError(f"El libro de teléfonos ({path}) está ilegible y no se pudo apartar: {exc}. "
+                            f"No se ha tocado.") from exc
+        said = (f"El libro de teléfonos estaba ilegible: queda apartado como {aside.name}, en {path.parent}, y se "
+                f"empieza uno nuevo. Cierra orq rc, ábrelo otra vez y empareja los teléfonos (orq rc pair).")
+        _notices.append(said)
+        print(said, file=sys.stderr)
 
     def save(self) -> None:
         path = self.path()
@@ -220,33 +279,61 @@ class Gate:
     def __init__(self, sid: str) -> None:
         self.sid = sid
         self.counters = Counters(sid)
+        Book.load()                             # makes the file if there is none, so that there is one to stamp
+        # stamped before it is read: a save that lands in between is read again, not missed
+        self._stamp = self._seen()
         self._book = Book.load()
-        self._stamp = self._mtime()
+        self._stale = False                     # the file changed and could not be read
+        self._unannounced = False               # read again since the bridge last asked
 
     @staticmethod
-    def _mtime() -> float:
+    def _seen() -> tuple[int, int, int]:
+        """What tells one save of the device file from another. The time alone does not: the file clock moves
+        in steps of some milliseconds, and two saves within one step carry the same. Every save is a new file
+        renamed over the old one, so its id changes."""
         try:
-            return Book.path().stat().st_mtime
+            stat = Book.path().stat()
         except OSError:
-            return 0.0
+            return 0, 0, 0
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
     @property
     def book(self) -> Book:
-        """The device file as it is now: ``orq rc pair`` and ``revoke`` change it from another process."""
-        stamp = self._mtime()
-        if stamp != self._stamp:
-            self._book, self._stamp = Book.load(), stamp
+        """The device file as it is now: ``orq rc pair`` and ``revoke`` change it from another process. When it
+        cannot be read, the one read before, and it is tried again the next time."""
+        stamp = self._seen()
+        if stamp == self._stamp:
+            self._stale = False
+        else:
+            try:
+                self._book = Book.load()
+            except BookError:
+                self._stale = True
+            else:
+                self._stamp, self._stale, self._unannounced = stamp, False, True
         return self._book
 
     def changed(self) -> bool:
-        """True once after the device file changed on disk."""
-        before = self._stamp
+        """True once after the device file was read again, whoever asked for it first."""
         _ = self.book
-        return self._stamp != before
+        owed, self._unannounced = self._unannounced, False
+        return owed
+
+    def announce_again(self) -> None:
+        """What ``changed`` reported did not reach the relay: report it again."""
+        self._unannounced = True
+
+    def promote(self, paired: list[dict]) -> list[Device]:
+        """``Book.promote``, which saves: never on a book older than the file, that would undo what changed."""
+        book = self.book
+        return [] if self._stale else book.promote(paired)
 
     def check(self, dev: str, n: object, body: object, sig: object, now: float | None = None) -> tuple[Device, dict]:
         """The device and the parsed order, or ``Refused`` with what to tell the phone."""
         device = self.book.get(str(dev))
+        if self._stale:
+            # what could not be read may be a revocation: nobody is heard on the old book
+            raise Refused("El ordenador no pudo leer ahora su lista de teléfonos: repite la orden.")
         if device is None or device.pending or not device.seal:
             raise Refused("Este teléfono ya no está emparejado con el ordenador.")
         if not isinstance(n, int) or isinstance(n, bool) or not isinstance(body, str) or not isinstance(sig, str):

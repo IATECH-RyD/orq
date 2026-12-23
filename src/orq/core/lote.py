@@ -859,7 +859,7 @@ def orphan_text(ticket_id: str, busy: set[str]) -> str:
 
 
 def _not_tried(ticket: M.Ticket) -> bool:
-    return bool(ticket.history) and ticket.history[-1].note.startswith("no se intentó:")
+    return ticket.last_note.startswith("no se intentó:")
 
 
 def _why(ticket: M.Ticket) -> str:
@@ -870,7 +870,7 @@ def _why(ticket: M.Ticket) -> str:
         return "se cerró sin integrar"
     if ticket.state not in (M.AWAITING_HUMAN, M.MERGING):
         return f"volvió a {ticket.state_label()}"
-    note = (ticket.history[-1].note if ticket.history else "") or ticket.state_label()
+    note = ticket.last_note or ticket.state_label()
     note = note.strip().splitlines()[0] if note.strip() else ticket.state_label()
     note = re.sub(r"^no se integró:\s*", "", note)
     note = re.sub(r"^integrado en \S+ como \w+, pero (después falló:\s*)?", "", note)
@@ -963,7 +963,7 @@ def _unpublished(ticket: M.Ticket) -> bool:
     """Integrated, but the push it was asked with did not happen (its notice may be silenced inside a batch)."""
     return any(h.note.startswith(("NO se", "integrado en")) and ("NO se pudo publicar" in h.note or
                                                                    "NO se publicó" in h.note)
-               for h in ticket.history[-3:])
+               for h in ticket.events[-3:])
 
 
 def summary(members: list[M.Ticket], failed: M.Ticket | None, gone: list[str] | None = None) -> str:

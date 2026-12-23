@@ -50,6 +50,10 @@ class Hub:
         self.usage = UsageDB()
         #: the conversation with the Maestro, when a session has one (core/salud.py looks at it)
         self.maestro_session = None
+        from .avisos import Avisos
+
+        #: the one way orq's notices reach that Maestro (core/avisos.py)
+        self.avisos = Avisos(self)
         #: session id -> the last total its CLI reported (Claude counts the whole session on every result)
         self.session_totals: dict[str, float] = {}
         #: session id -> the tokens read, written, read from cache and spent thinking its CLI last reported (agy

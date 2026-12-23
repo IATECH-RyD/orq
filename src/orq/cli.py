@@ -15,13 +15,13 @@ import time
 from pathlib import Path
 
 from . import __version__, paths
-from .config import PROFILE_TEMPLATE, MaestroSpec, Profile, known_projects, load_profile
+from .config import PROFILE_TEMPLATE, MaestroSpec, Profile, known_projects, load_profile, repository
 from .core import models as M
 from .core.catalog import model_tag
 from .core.fleet import fmt_tokens
 from .core.labs import badge
 from .core.models import AgentReq, AssetSpec, Decision, ReviewReq, Scope, Ticket
-from .core.quota import POOL_LABEL, QuotaBoard, fmt_remaining
+from .core.quota import POOL_LABEL, POOL_OPENAI, QuotaBoard, fmt_remaining
 from .core.review import NOT_INDEPENDENT, SAME_LAB_KINDS
 
 
@@ -55,16 +55,31 @@ def _profile(args: argparse.Namespace) -> Profile:
     return load_profile(Path(chosen) if chosen else None)
 
 
-def _unintegrated(profile: Profile, ticket: M.Ticket) -> bool:
-    """Whether a ticket's branch exists and holds work its target branch does not have yet. A ticket that
-    escalated before a reviewer approved it has no delivered commit, but its branch does (T-020)."""
-    from .core import integrate, worktrees
+def _unintegrated(profile: Profile, ticket: M.Ticket) -> bool | None:
+    """Whether closing a ticket would leave work of its branch out of the project (core/aprobar.py); None when git
+    could not say."""
+    from .core import integrate
 
-    branch = integrate.branch_of(ticket)
-    if worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")[0] != 0:
-        return False
-    target = profile.integrate.branch or worktrees.current_branch(profile.root) or "HEAD"
-    return not worktrees.is_merged(profile.root, branch, target)
+    return integrate.left_out(profile, ticket) if ticket.kind in ("implement", "spike") else False
+
+
+def _clean_closed(profile: Profile, box, ids: list[str]) -> list[str]:
+    """What closing tickets leaves behind goes now (``worktrees.clean_closed``), unless the interface is open: it does
+    it itself, and deleting a large folder would hold up the command. Returns the ids it looked at."""
+    from .core import worktrees
+    from .core.scheduler import claimed_elsewhere
+
+    if not ids or _interface_open(profile):
+        return []
+    busy = claimed_elsewhere(profile.state_dir)
+    looked = [i for i in ids if i not in busy]
+    for ticket_id in looked:
+        try:
+            for line in worktrees.clean_closed(profile, box, ticket_id):
+                print(line)
+        except Exception as exc:        # the ticket is closed: its folder is another matter
+            print(f"{ticket_id}: no se pudo limpiar su carpeta: {exc}", file=sys.stderr)
+    return looked
 
 
 def _caller(args: argparse.Namespace) -> str:
@@ -73,14 +88,17 @@ def _caller(args: argparse.Namespace) -> str:
 
     if os.environ.get("ORQ_MODE"):
         return caller.who()
+    folders: list[str] = []
     try:
         profile = _profile(args)
+        from .core import worktrees
         from .core.mailbox import Mailbox
 
-        folders = [t.worktree for t in Mailbox(profile.state_dir / "mailbox").list() if t.worktree]
-        return caller.who(profile.state_dir, folders)
+        folders += [str(base) for base in worktrees.bases(profile)]
+        folders += [t.worktree for t in Mailbox(profile.state_dir / "mailbox").list() if t.worktree]
     except Exception:
-        return caller.who()
+        pass            # with what was read until then: failing to read never makes an agent the person
+    return caller.who(work_folders=folders)
 
 
 def _command_name(args: argparse.Namespace) -> str:
@@ -254,12 +272,16 @@ FALLBACK_REVIEWERS = ("codex:codex@high",)
 
 
 def _default_reviewer(profile: Profile, author_model: str, no_session: set[str] = frozenset(),
-                      passed_over: set[str] | None = None) -> str | None:
+                      passed_over: set[str] | None = None, board: QuotaBoard | None = None,
+                      spent: dict[str, float | None] | None = None) -> str | None:
     """The reviewer a ticket that writes code gets when nobody named one: walking each ladder
     (``[evaluacion] escalones``) from the dearest rung down, the first whose laboratory is not the author's (the
     same rule ``--review`` is checked with, core/review.lab_rule_violation), whose engine this computer has and
     whose model its catalogue knows; then the engines no ladder lists (FALLBACK_REVIEWERS). None when there is none.
-    An engine in ``no_session`` is not chosen; the ones that would have been are added to ``passed_over``."""
+    An engine in ``no_session`` is not chosen; the ones that would have been are added to ``passed_over``.
+    With ``board``, nor is one it says cannot be launched now for quota: ``spent`` gets, for each such laboratory,
+    the soonest it is back (None: not known)."""
+    from .core.reassign import has_margin
     from .core.review import lab_rule_violation
 
     for ladder in [*profile.evaluacion.escalones, list(FALLBACK_REVIEWERS)]:
@@ -273,10 +295,15 @@ def _default_reviewer(profile: Profile, author_model: str, no_session: set[str] 
             from .core.catalog import model_problem
 
             if _engine_installed(spec.engine) and model_problem(spec.engine, spec.model) is None:
-                if spec.engine not in no_session:
+                if spec.engine in no_session:
+                    if passed_over is not None:
+                        passed_over.add(spec.engine)
+                elif board is None or has_margin(board, profile, spec.engine, spec.model):
                     return label
-                if passed_over is not None:
-                    passed_over.add(spec.engine)
+                elif spent is not None:
+                    back = board.blocked_until(spec.engine, spec.model, profile.stop_for(spec.engine))
+                    if spent.get(spec.lab) is None or (back is not None and back < spent[spec.lab]):
+                        spent[spec.lab] = back
     return None
 
 
@@ -308,6 +335,11 @@ def print_quota(board: QuotaBoard) -> None:
                 parts.append(f"{name} ya se restableció (sin medir desde entonces)")
             else:
                 parts.append(f"{name} {window.used:.0%} usado, se restablece en {fmt_remaining(window.resets_in())}")
+        if not parts:
+            # Codex says nothing of its windows; any other pool without them was cut before being measured
+            parts.append("sin límite conocido" if key == POOL_OPENAI else "sin datos de sus ventanas")
+        if pool.retry_at > time.time():
+            parts.append(f"cortada; se prueba otra vez a las {time.strftime('%H:%M', time.localtime(pool.retry_at))}")
         age = int(time.time() - pool.seen) if pool.seen else None
         seen = f" (medido hace {age // 60} min)" if age is not None else ""
         print(f"  {POOL_LABEL.get(key, key):<20} " + " | ".join(parts) + seen)
@@ -316,13 +348,16 @@ def print_quota(board: QuotaBoard) -> None:
         print(f"  Excedente de Claude: {board.overage.get('status')} ({board.overage.get('reason') or 'sin motivo'}); puede facturar: {risk}")
 
 
-def print_tickets(tickets: list[Ticket], show_all: bool = False) -> None:
+def print_tickets(tickets: list[Ticket], show_all: bool = False, waits: dict | None = None) -> None:
+    """``waits``: the tickets in the queue of a lock (``locks.ticket_waits``), said next to each."""
     shown = [t for t in tickets if show_all or t.state not in (M.DONE, M.CANCELLED)]
     if not shown:
         print("  (ningún ticket abierto)")
     for t in shown:
         print(f"  {t.id:<8} {t.state_label():<15} r{t.round} {t.labs_line():<10} {t.kind:<12} {t.title}"
-              + (f"  · auditoría {NOT_INDEPENDENT}" if t.same_lab_audit else ""))
+              + (f"  · auditoría {NOT_INDEPENDENT}" if t.same_lab_audit else "")
+              + (f"  · espera a {', '.join(t.waits_on)}" if t.waits_on else "")
+              + (f"  · {waits[t.id].text}" if waits and t.id in waits else ""))
 
 
 class ConsolePrinter:
@@ -458,7 +493,9 @@ def cmd_permiso_answer(args: argparse.Namespace) -> int:
     try:
         print(maestro_permits.answer(DecisionStore(profile.state_dir / "decisions"), args.id.upper(), args.verdict,
                                      args.motivo, by="maestro" if who == caller.MAESTRO else "",
-                                     phone_holder=hold.holder if hold else None, pleno=grant,
+                                     # another project's T-001 is not this one's
+                                     phone_holder=hold.holder if hold and hold.project in ("", profile.name) else None,
+                                     pleno=grant,
                                      state_dir=profile.state_dir))
     except (ValueError, MailboxError, pleno.TrailError) as exc:
         print(str(exc), file=sys.stderr)
@@ -513,7 +550,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         from .core import salud
 
         profile = _profile(args)
-        print(salud.render(salud.outside_checks(profile.state_dir, profile.name, gates=profile.gates)), end="")
+        print(salud.render(salud.outside_checks(profile.state_dir, profile.name, gates=profile.gates,
+                                                integrate_locks=profile.integrate.locks,
+                                                integrate_gates=profile.integrate.gates,
+                                                per_launch=profile.locks_per_launch, keys=profile.lock_keys)
+                           + salud.disk_checks(profile)), end="")
         return 0
     if getattr(args, "costes", False):
         return cmd_costes(args)
@@ -856,8 +897,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     Several at once matter for asset tickets: they share one ComfyUI server, which then starts once for
     the whole batch instead of once per ticket.
     """
+    from .core import worktrees
     from .core.hub import Hub
-    from .core.scheduler import Scheduler
+    from .core.scheduler import FOLDER_KINDS, Scheduler
 
     async def go() -> int:
         profile = _profile(args)
@@ -893,7 +935,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         # it ends, as in the interface (core/scheduler.py _pleno_ended)
         watcher = asyncio.create_task(scheduler.watch_pleno())
         try:
-            from .core import locks, lote
+            from .core import despues, lote
             for ticket_id in ids:
                 # a batch of «Integrar todos» (core/lote.py): one before it that did not end integrated stops the rest,
                 # and one of it goes only in its turn
@@ -906,6 +948,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                               f"su orden (o deja que los lance la interfaz u `orq work`).")
                         let_go(ticket_id)
                         continue
+                # one that goes after another (core/despues.py) is not launched; named after it in this same run, it is
+                if not scheduler.wants_integration(now) and despues.hold(hub, now, {}):
+                    waits = [i for i, _ in despues.pending(profile, hub.mailbox, now)]
+                    print(f"{ticket_id} {despues.line(waits)}: sigue en cola.")
+                    let_go(ticket_id)
+                    continue
                 # A ticket that needs a lock someone else holds (Unity, the phone) waits for it here
                 # instead of being skipped: `orq run T-1 T-2` then runs them one after the other.
                 said = ""
@@ -916,22 +964,34 @@ def cmd_run(args: argparse.Namespace) -> int:
                 while True:
                     if not runnable():
                         break               # cancelled (or taken elsewhere) while it waited: nothing to lock
-                    needed = scheduler.locks_needed(hub.mailbox.get(ticket_id))
-                    busy = [why for ok, why in (locks.can_take(n, scheduler._lock_holder(ticket_id)) for n in needed) if not ok]
-                    if not busy:
+                    waiting, why = hub.mailbox.get(ticket_id), ""
+                    if (not waiting.merged_commit if scheduler.wants_integration(waiting) else
+                            waiting.kind in FOLDER_KINDS and not waiting.gates_again
+                            and not worktrees.folder_for(hub.profile, waiting).exists()):
+                        # no room on the disk of the work folders for a new one ([worktrees] min_free_gb)
+                        why = worktrees.short_of_space(hub.profile)
+                    if why:
+                        scheduler._leave_locks(ticket_id)       # it cannot start: it does not keep the others waiting
+                    else:
+                        why = scheduler.locks_ready(waiting)[1]
+                    if not why:
                         break
-                    if busy[0] != said:
-                        said = busy[0]
+                    if why != said:
+                        said = why
                         print(f"{ticket_id} espera: {said}", flush=True)
                     await asyncio.sleep(float(os.environ.get("ORQ_LOCK_POLL", "20")))
                 if not runnable():
+                    scheduler._leave_locks(ticket_id)
                     let_go(ticket_id)
                     continue
                 await scheduler._guard(ticket_id)
+                scheduler.leave_queue()     # one that did not get its locks after all does not wait while the rest run
             lote.settle(hub, set())             # a batch that ended here tells the person now
             await scheduler.drain()             # reviews still running while the batch generated
         finally:
             watcher.cancel()
+            for ticket_id in ids:
+                scheduler._leave_locks(ticket_id)
             await hub.stop_all()
             claim.unlink(missing_ok=True)
         finals = [hub.mailbox.get(ticket_id) for ticket_id in ids]
@@ -948,6 +1008,7 @@ def cmd_work(args: argparse.Namespace) -> int:
     Meant for unattended work, such as a night of asset generation: tickets wait for the graphics card
     and for quota on their own, reviews run alongside, and nothing needs a person until the morning.
     """
+    from .core import despues
     from .core.hub import Hub
     from .core.lock import InstanceLock
     from .core.scheduler import Scheduler
@@ -998,18 +1059,23 @@ def cmd_work(args: argparse.Namespace) -> int:
                     scheduler.tick()
                 else:
                     scheduler.look_at_pleno()   # what is under way still goes back from full power when it ends
+                    scheduler.leave_queue()     # what will not start does not keep the locks from the others
                 await asyncio.sleep(2)
                 if owner_gone and not scheduler.active and not scheduler.background:
                     left = [t.id for t in hub.mailbox.list() if t.state in (M.QUEUED, M.WAITING_LOCK, M.PAUSED_QUOTA)]
                     if left:
                         print("La sesión remota se cerró; quedan en cola para el próximo orq: " + ", ".join(left))
                     break
-                pending = [t for t in hub.mailbox.list() if t.state in waiting_states or scheduler.wants_integration(t)]
+                # one that goes after another does not keep the queue busy: what it waits for does, while it moves
+                pending = [t for t in hub.mailbox.list() if scheduler.wants_integration(t) or (
+                    t.state in waiting_states
+                    and not (t.state == M.QUEUED and despues.pending(profile, hub.mailbox, t)))]
                 if args.until_empty and not pending and not scheduler.active and not scheduler.background:
                     break
                 if deadline and time.time() > deadline:
                     print("Se acabó el tiempo pedido; lo que quede sigue en la cola.")
                     break
+            scheduler.leave_queue()
             await scheduler.drain()
             from .core import lote
 
@@ -1020,6 +1086,9 @@ def cmd_work(args: argparse.Namespace) -> int:
                 task.cancel()
             await hub.stop_all()
         print(f"Cola vacía: {len([t for t in hub.mailbox.list() if t.state == M.AWAITING_HUMAN])} tickets esperan a la persona.")
+        for t in despues.annotate(profile, hub.mailbox, hub.mailbox.list()):
+            if t.state == M.QUEUED and t.waits_on:
+                print(f"{t.id} sigue en cola: {despues.line(t.waits_on)}.")
         return 0
 
     try:
@@ -1064,6 +1133,10 @@ orq say --maestro {label} - <<'{mark}'
 """
 
 
+#: what the relay of `orq remote` may run
+REMOTE_RELAY_TOOLS = ["Bash(orq *)", "PowerShell(orq *)"]
+
+
 def remote_command(profile: Profile, spec: MaestroSpec, name: str = "") -> list[str]:
     """The Claude Code session a phone can drive (Remote Control) as this project's Maestro.
 
@@ -1072,7 +1145,7 @@ def remote_command(profile: Profile, spec: MaestroSpec, name: str = "") -> list[
     laboratory, Remote Control cannot run it, so a small Claude session relays every message to the
     Maestro kept by orq (`orq say`) and back."""
     from .adapters import get_adapter
-    from .adapters.claude import MAESTRO_ALLOWED, MAESTRO_DENIED
+    from .adapters.claude import MAESTRO_ALLOWED, MAESTRO_DENIED, lock_run_settings
     from .core.maestro import build_instructions
 
     exe = get_adapter("claude").executable() or "claude"
@@ -1086,13 +1159,41 @@ def remote_command(profile: Profile, spec: MaestroSpec, name: str = "") -> list[
         import secrets
 
         system = RELAY.format(label=spec.label(), mark="ORQ_FIN_" + secrets.token_hex(4).upper())
-        model, effort, allowed = "haiku", None, ["Bash(orq *)", "PowerShell(orq *)"]
+        model, effort, allowed = "haiku", None, list(REMOTE_RELAY_TOOLS)
         first = f"Di en una línea que eres el relé hacia el Maestro {spec.label()} de orq y que ya se le puede escribir."
     argv = [exe, "--remote-control", title, "--model", model]
     if effort:
         argv += ["--effort", effort]
-    argv += ["--append-system-prompt", system, "--disallowedTools", *MAESTRO_DENIED, "--allowedTools", *allowed, "--", first]
+    argv += ["--append-system-prompt", system, "--settings", os.fspath(lock_run_settings()),
+             "--disallowedTools", *MAESTRO_DENIED, "--allowedTools", *allowed, "--", first]
     return argv
+
+
+def remote_env(profile: Profile, spec: MaestroSpec) -> dict[str, str]:
+    """The environment of the session of ``remote_command``."""
+    from .adapters import get_adapter
+    from .adapters.base import MODE_MAESTRO, RunSpec
+    from .core import lanzamiento
+
+    relay = spec.engine != "claude"
+    env = get_adapter("claude").environment(dict(os.environ))
+    # that session is not the person, even if it runs in the project's folder: what it runs with `orq` is checked as
+    # the Maestro's (core/caller.py), so it cannot switch full power on, extend it or change its goal (core/pleno.py).
+    # The relay is not the Maestro either: with ORQ_MODE=relay it counts as an agent (`agente:relé del teléfono`), so
+    # what is the person's or the Maestro's (PERSON_ONLY, MAESTRO_ONLY) is refused to it as to any agent, and what any
+    # agent may run stays open to it (`orq status`, `orq say`, which keeps signing as the person, `orq ticket note`,
+    # `requeue`, `new`). Its instructions (RELAY) keep it to `orq say` and `orq status`
+    for key in ("ORQ_ROLE", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL"):
+        env.pop(key, None)
+    env["ORQ_MODE"] = REMOTE_RELAY_MODE if relay else MODE_MAESTRO
+    if relay:
+        env["ORQ_ROLE"] = "relé del teléfono"
+    env["ORQ_PROJECT"] = os.fspath(profile.root)
+    # what its `orq lock run` may run: nobody approves anything through orq there (core/lanzamiento.py)
+    env[lanzamiento.RULES_ENV] = lanzamiento.rules_env(RunSpec(
+        agent_id="", engine="claude", model=spec.model, cwd=profile.root, mode=env["ORQ_MODE"],
+        allowed_tools=REMOTE_RELAY_TOOLS if relay else []))
+    return env
 
 
 def cmd_remote(args: argparse.Namespace) -> int:
@@ -1100,7 +1201,6 @@ def cmd_remote(args: argparse.Namespace) -> int:
     import subprocess
 
     from .adapters import get_adapter
-    from .adapters.base import MODE_MAESTRO
     from .core.lock import InstanceLock
 
     profile = _profile(args)
@@ -1141,19 +1241,7 @@ def cmd_remote(args: argparse.Namespace) -> int:
     who = f"{spec.label()} por un relé (Claude Haiku)" if relay else spec.label()
     print(f"Maestro: {who}. Abre la app de Claude en el celular y entra en la sesión «{args.name or 'orq · ' + profile.name}».")
     print("Esta ventana tiene que seguir abierta; al cerrarla se acaba el control remoto.\n", flush=True)
-    env = get_adapter("claude").environment(dict(os.environ))
-    # that session is not the person, even if it runs in the project's folder: what it runs with `orq` is checked as
-    # the Maestro's (core/caller.py), so it cannot switch full power on, extend it or change its goal (core/pleno.py).
-    # The relay is not the Maestro either: with ORQ_MODE=relay it counts as an agent (`agente:relé del teléfono`), so
-    # what is the person's or the Maestro's (PERSON_ONLY, MAESTRO_ONLY) is refused to it as to any agent, and what any
-    # agent may run stays open to it (`orq status`, `orq say`, which keeps signing as the person, `orq ticket note`,
-    # `requeue`, `new`). Its instructions (RELAY) keep it to `orq say` and `orq status`
-    for key in ("ORQ_ROLE", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL"):
-        env.pop(key, None)
-    env["ORQ_MODE"] = REMOTE_RELAY_MODE if relay else MODE_MAESTRO
-    if relay:
-        env["ORQ_ROLE"] = "relé del teléfono"
-    env["ORQ_PROJECT"] = os.fspath(profile.root)
+    env = remote_env(profile, spec)
     try:
         code = subprocess.call(argv, cwd=os.fspath(profile.root), env=env)
     except KeyboardInterrupt:
@@ -1301,6 +1389,7 @@ def cmd_rc(args: argparse.Namespace) -> int:
     from .rc import VERSION
     from .rc.devices import Book
     from .rc.link import Link, LinkError
+    from .rc.seal import HouseUnreadable
 
     spec = load_rc()
     action = args.action or "start"
@@ -1415,7 +1504,8 @@ def cmd_rc(args: argparse.Namespace) -> int:
             declare(book)
         except LinkError as exc:
             book.drop(device)
-            print(f"No se pudo hablar con el relé: {exc}", file=sys.stderr)
+            what = "Error" if isinstance(exc, HouseUnreadable) else "No se pudo hablar con el relé"
+            print(f"{what}: {exc}", file=sys.stderr)
             return 1
         print("Abre este código con la cámara del teléfono (vale 10 minutos y una sola vez):\n")
         try:
@@ -1542,8 +1632,17 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  {a['number']:<3} {a['badge']} {a['role']:<22} {a['model']:<20} {a['ticket'] or '-':<8} {a['state']:<17} {a['activity']}")
     else:
         print("  (la interfaz de orq no está abierta: no hay agentes en marcha que mostrar)")
+    line = maestro_line(state)
+    if line:
+        print(line)
     print("Tickets:")
-    print_tickets(Mailbox(state / "mailbox").list(), show_all=args.all)
+    from .core import despues, locks
+
+    box = Mailbox(state / "mailbox")
+    print_tickets(despues.annotate(profile, box, box.list()), show_all=args.all, waits=locks.ticket_waits(profile.name))
+    from .core import worktrees
+
+    print(worktrees.disk_line(profile))
     pending = DecisionStore(state / "decisions").pending()
     if pending:
         print("Decisiones pendientes de la persona:")
@@ -1558,6 +1657,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     for line in session_limit_lines(profile):
         print(line)
     return 0
+
+
+def maestro_line(state: Path) -> str:
+    """What the current conversation's Maestro has done and reads (core/conversations.py); "" without data."""
+    from .core.conversations import ConversationStore
+
+    folder = state / "conversations"
+    conversation = ConversationStore(folder).current() if folder.is_dir() else None
+    return conversation.measured_line() if conversation else ""
 
 
 def cmd_pendientes(args: argparse.Namespace) -> int:
@@ -1647,6 +1755,27 @@ def _expand_ids(box, specs: list[str]) -> set[str] | None:
     return out
 
 
+def _check_paths(profile: Profile, args: argparse.Namespace) -> None:
+    """``orq ticket new``: refuse a ``--context`` path, or the document of a ``spec_review``, that is nowhere."""
+    from .core import worktrees
+    from .core.context import path_exists, similar_path
+
+    given = [("--context", name) for name in args.context or []]
+    if args.kind == "spec_review" and args.target:
+        # a commit or a range is not a path
+        is_ref = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{args.target}^{{commit}}")[0] == 0
+        if not is_ref:
+            given.append(("--target", args.target))
+    missing = []
+    for option, name in given:
+        if not path_exists(profile.root, name, args.base):
+            close = similar_path(profile.root, name)
+            missing.append(f"  {option} {name}" + (f"  (¿querías decir {close}?)" if close else ""))
+    if missing:
+        raise SystemExit("Ticket rechazado: estas rutas no existen (relativas a la raíz del proyecto, o completas):\n"
+                         + "\n".join(missing))
+
+
 def _integrate_all(args: argparse.Namespace, profile: Profile, box) -> int:
     """``orq ticket integrate --todos [--plan]``: the plan of everything that waits (core/lote.py); without
     ``--plan``, every ticket of it asked for in its order, as one batch."""
@@ -1706,9 +1835,11 @@ def cmd_ticket(args: argparse.Namespace) -> int:
 
     profile = _profile(args)
     box = Mailbox(profile.state_dir / "mailbox")
+    from .core import despues
+
     try:
         if args.action == "list":
-            print_tickets(box.list(), show_all=args.all)
+            print_tickets(despues.annotate(profile, box, box.list()), show_all=args.all)
             return 0
         if args.action == "show":
             t = box.get(args.id)
@@ -1717,6 +1848,10 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 return 0
             print(f"{t.id}  {t.state_label()}  ronda {t.round}/{t.max_rounds}  {t.kind}")
             print(f"  {t.title}")
+            if t.after:
+                despues.annotate(profile, box, [t])
+                print(f"  después de: {', '.join(t.after)}"
+                      + (f" · {despues.line(t.waits_on)}" if t.waits_on else ""))
             if t.author:
                 print(f"  autor:   {badge(t.author.lab)} {t.author.label()} ({t.author.role})")
             for r in t.reviews:
@@ -1754,7 +1889,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 print(f"  integrado como: {t.merged_commit[:12]}")
             elif t.merge_requested:
                 print("  integración pedida: la hace la interfaz de orq, `orq work` u `orq run`")
-            from .core import deliveries
+            from .core import deliveries, resultado
             delivered = deliveries.files_of(profile.state_dir, t.id)
             if delivered:
                 print(f"  entregas y adjuntos ({len(delivered)}) en {deliveries.folder(profile.state_dir)}:")
@@ -1762,20 +1897,18 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     print(f"    {deliveries.describe(path, profile.state_dir)}")
                 if len(delivered) > 40:
                     print(f"    ... y {len(delivered) - 40} más")
-            cost = sum(r.cost_usd or 0 for r in t.runs)
+            cost = resultado.cost_usd(t)
             if cost:
                 print(f"  coste del ticket (equivalente a API): ${cost:.2f}")
             if t.result_summary:
                 print(f"  resumen: {t.result_summary}")
             for v in t.verdicts:
-                print(f"  veredicto de {v.get('reviewer')} (ronda {v.get('round')}): {v.get('verdict')} · {v.get('findings')} "
-                      f"hallazgos, {v.get('verified')} con cita verificada · {v.get('report')}")
+                print(f"  {resultado.verdict_head(v)} · {v.get('report')}")
                 if v.get("independence"):
                     print(f"    independencia entre laboratorios: {v['independence']}")
                 for item in v.get("items") or []:
                     done = item.get("resolved")
-                    where = f"{item.get('file')}:{item.get('line')}" if item.get("line") else item.get("file") or ""
-                    print(f"    {item.get('n'):>2}. [{item.get('severity')}] {where} {item.get('problem')}"
+                    print(f"    {item.get('n'):>2}. [{item.get('severity')}] {resultado.place(item)} {item.get('problem')}"
                           + (f"\n        resuelto por {done.get('by')}: {done.get('why')}" if done else ""))
             from .core import presupuesto
 
@@ -1816,10 +1949,22 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 ticket.cancel_reason = reason
                 box.save(ticket)
             print(f"{args.id} cancelado" + (f" por {reason}" if reason else ""))
-            if ticket.worktree or ticket.kind in ("implement", "spike"):
+            _clean_closed(profile, box, [ticket.id])
+            ticket = box.get(ticket.id)
+            branch = ticket.scope.branch or "orq/" + ticket.id.lower()
+            if ticket.worktree and Path(ticket.worktree).exists():
                 # a Maestro that did not know this made backup branches
-                print(f"Su rama ({ticket.scope.branch or 'orq/' + ticket.id.lower()}) y su carpeta de trabajo se conservan: "
-                      f"nada de lo hecho se pierde. Para borrarlas cuando ya no hagan falta: orq worktree remove {ticket.id}")
+                days = profile.worktrees.keep_days
+                later = (f"La carpeta se borra sola a los {days} días (la rama se queda)" if days
+                         else "La carpeta no se borra sola")
+                print(f"Su rama ({branch}) y su carpeta de trabajo se conservan: nada de lo hecho se pierde. {later}; "
+                      f"para borrarla ya: orq worktree remove {ticket.id}")
+            else:
+                left = _unintegrated(profile, ticket)
+                if left:
+                    print(f"Su rama ({branch}) se conserva: nada de lo hecho se pierde.")
+                elif left is None:
+                    print(f"No se pudo comprobar su rama ({branch}): míralo con git branch --list {branch}")
             return 0
         if args.action == "no-explorar":
             t = box.get(args.id)
@@ -1867,6 +2012,58 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             print(done.summary)
             _warn_signed_out(done.ticket, no_session, before=before)
             return 0
+        if args.action == "alcance":
+            from .core import alcance
+
+            who = _caller(args)
+            try:
+                done = alcance.widen(profile, box, args.id, args.allow or [], caller=who, by=_by(args),
+                                     motivo=args.motivo or "", pleno=_pleno_for(args, who))
+            except MailboxError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if not done.added:
+                print(f"{done.ticket.id} ya podía modificar eso ({', '.join(done.ticket.scope.allowed_write_globs)}): "
+                      "no cambia nada.")
+                return 0
+            for warning in done.warnings:
+                print(f"Aviso: {warning}.", file=sys.stderr)
+            print(f"{done.ticket.id}: alcance ampliado con {', '.join(done.added)}. Ahora puede modificar: "
+                  f"{', '.join(done.ticket.scope.allowed_write_globs)}."
+                  + ((" Su autor la lee en su siguiente encargo, si lo hay: no abre otra ronda." if done.waits else
+                      " Su autor lleva una nota: la lee en su siguiente turno.") if done.noted else ""))
+            return 0
+        if args.action == "criterios":
+            from .core import criterios
+            from .core.caller import criterios_refusal
+
+            who = _caller(args)
+            refused = criterios_refusal(who)
+            if refused:
+                print(f"Error: {refused}", file=sys.stderr)
+                return 2
+            if not args.poner and not args.quitar:
+                lines = criterios.listing(box.get(args.id))
+                print("\n".join(lines) if lines else f"{args.id.upper()} no tiene criterios de aceptación.")
+                return 0
+            try:
+                done = criterios.change(profile, box, args.id, add=args.poner, remove=args.quitar, caller=who,
+                                        by=_by(args), motivo=args.motivo or "", pleno=_pleno_for(args, who))
+            except MailboxError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            if not done.removed and not done.added:
+                print(f"{done.ticket.id} ya tenía esos criterios: no cambia nada.")
+                return 0
+            for warning in done.warnings:
+                print(f"Aviso: {warning}.", file=sys.stderr)
+            print(f"{done.ticket.id}: criterios cambiados. Ahora son:")
+            print("\n".join(criterios.listing(done.ticket)) or "(ninguno)")
+            if done.noted:
+                print("Su autor los lee en su siguiente encargo, si lo hay: no abre otra ronda.")
+            return 0
+        if args.action == "despues":
+            return _despues(args, profile, box)
         if args.action == "note":
             from .core.scheduler import leave_note
             pieces = list(args.text or [])
@@ -1891,8 +2088,8 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if outside:
                 # a note can ask the author for something its --allow does not let it write
                 print(f"Aviso: la nota nombra {', '.join(outside[:5])}, fuera de lo que {args.id} puede tocar "
-                      f"({', '.join(noted.scope.allowed_write_globs)}). Si el autor debe cambiarlo, el ticket necesita "
-                      f"ese --allow; si no, acláralo en la nota.", file=sys.stderr)
+                      f"({', '.join(noted.scope.allowed_write_globs)}). Si el autor debe cambiarlo, amplíalo con "
+                      f"orq ticket alcance {args.id} --allow <glob>; si no, acláralo en la nota.", file=sys.stderr)
             leave_note(profile.state_dir, args.id, text, by=args.by or "humano")
             print(f"Nota para {args.id}: el autor la lee al acabar su turno (o al volver a la cola).")
             return 0
@@ -1974,15 +2171,31 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                      else "Ya no queda ninguno que bloquee la integración."))
             return 0
         if args.action == "approve":
+            from .core import aprobar
+
             ticket = box.get(args.id.upper())
-            if ticket.state == M.ESCALATED and ticket.kind in ("implement", "spike") and _unintegrated(profile, ticket):
-                # approving would close it with its branch left out: what the person means is integrating it as it is
-                print(f"Error: {ticket.id} tiene una rama sin integrar; aprobarlo lo cerraría sin ella. Para aceptarlo "
-                      f"como está: `orq ticket integrate {ticket.id}`; para cerrarlo sin integrar: "
-                      f"`orq ticket close {ticket.id}`.", file=sys.stderr)
+            if ticket.state == M.REVIEW:
+                who = _caller(args)
+                if who == "maestro" and _pleno_for(args, who) is None:
+                    print(f"Error: {ticket.id} se está revisando y aprobarlo cortaría a su revisor: sin el poder pleno, eso "
+                          f"es de la persona. Espera a que acabe la revisión o, si corre prisa, díselo en tu respuesta.",
+                          file=sys.stderr)
+                    return 2
+            left = _unintegrated(profile, ticket)
+            if left is None:        # core/aprobar.py would say its work is left out, which nobody has seen
+                from .core.integrate import branch_of
+
+                print(f"Error: no se pudo comprobar la rama {branch_of(ticket)}: {ticket.id} no se ha aprobado ni "
+                      f"cerrado. Repite la orden.", file=sys.stderr)
                 return 2
-            box.transition(ticket.id, M.DONE, args.note or "aprobado", by=_by(args))
-            print(f"{args.id} cerrado")
+            try:
+                done = aprobar.approve(profile, box, ticket.id, args.note or "", _by(args), left_out=left)
+            except aprobar.Refused as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            print(done.text)
+            if done.closed:
+                _clean_closed(profile, box, [ticket.id])
             return 0
         if args.action == "aceptar":
             from .core import autopilot, notify
@@ -2008,6 +2221,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 notify.send(profile, "done", f"Cerrado por el Maestro: {shorten(ticket.title, 60)}",
                             f"{shorten(motivo, 200)} · {ticket.id}", ticket=ticket.id, wait=True)
             print(f"{ticket.id} cerrado como hecho. Motivo en su historial; su informe sigue en {ticket.delivery}.")
+            _clean_closed(profile, box, [ticket.id])
             return 0
         if args.action == "integrate" and (args.todos or args.plan):
             return _integrate_all(args, profile, box)
@@ -2042,6 +2256,7 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if wanted is None and not args.kind and not states:
                 raise SystemExit("di qué cerrar: ids (T-001 T-005..T-020), --kind o --state")
             done = cancelled = skipped = 0
+            closed: list[str] = []
             closer = "humano" if _caller(args) == "humano" else _by(args)
             for t in box.list():
                 if wanted is not None and t.id not in wanted:
@@ -2059,11 +2274,21 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 to = M.DONE if t.state in (M.AWAITING_HUMAN, M.ESCALATED) else M.CANCELLED
                 if not args.dry_run:
                     box.transition(t.id, to, args.note or "cerrado en bloque", by=closer)
+                    closed.append(t.id)
+                left = _unintegrated(profile, t) if to == M.DONE else False
+                if left is not False:
+                    from .core.integrate import branch_of
+
+                    closing = "quedaría" if args.dry_run else "queda"
+                    what = (f"con su trabajo sin integrar, en la rama {branch_of(t)}. Para traerlo" if left else
+                            f"y no se pudo comprobar si su rama {branch_of(t)} tiene trabajo sin integrar. Si lo tiene")
+                    print(f"  Aviso: {t.id} {closing} cerrado {what}: orq ticket integrate {t.id}")
                 done += to == M.DONE
                 cancelled += to == M.CANCELLED
             verb = "se cerrarían" if args.dry_run else "cerrados"
             print(f"{done} {verb} como hechos y {cancelled} como cancelados"
                   + (f"; {skipped} en marcha sin tocar" if skipped else "") + ". Sus entregas siguen donde estaban.")
+            _clean_closed(profile, box, closed)
             return 0
         if args.action == "new":
             brief = args.brief or ""
@@ -2107,6 +2332,11 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                                      f"orq ticket note o requeue, no con otro ticket")
                 if fixed not in ticket.fixes:
                     ticket.fixes.append(fixed)
+            _check_paths(profile, args)
+            ticket.after = despues.validate(box, ticket.id, args.despues_de or [])
+            if ticket.after and ticket.base and kind in ("implement", "spike", "validator"):
+                print(f"Aviso: con --base {ticket.base} la rama nace de ahí, no de como quede la rama del proyecto cuando "
+                      f"se resuelva lo que espera: quita --base para que traiga ese trabajo.", file=sys.stderr)
             ticket.locks =[n.strip().lower() for n in (args.lock or []) if n.strip()]
             if kind == "validator" and not ticket.validates:
                 raise SystemExit("un validator escribe las pruebas de un ticket implement: di cuál con --for T-NNN")
@@ -2181,16 +2411,23 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     # command (not --by), and whether another lab could have audited it then (the default reviewer's
                     # search): it is not refused for that, only said
                     from .core.catalog import SIGN_IN, signed_out
-                    from .core.labs import UNKNOWN, lab_of
+                    from .core.labs import UNKNOWN, lab_name, lab_of
 
                     known = args.reviewed_model if args.reviewed_model and lab_of(args.reviewed_model) != UNKNOWN else ""
                     passed_over: set[str] = set()
-                    other = _default_reviewer(profile, known or base.model, signed_out(SIGN_IN), passed_over)
+                    spent: dict[str, float | None] = {}
+                    other = _default_reviewer(profile, known or base.model, signed_out(SIGN_IN), passed_over,
+                                              QuotaBoard(), spent)
                     if other:
                         others = f"había otro laboratorio instalado y con sesión que podía auditar ({other})"
                     else:
-                        others = ("no había otro laboratorio instalado y con sesión que pudiera auditar"
-                                  + (f" ({', '.join(sorted(passed_over))} sin sesión)" if passed_over else ""))
+                        lacking = [f"{lab_name(lab)} sin cuota, "
+                                   + (f"vuelve el {time.strftime('%d/%m a las %H:%M', time.localtime(back))}"
+                                      if back else "no se sabe cuándo vuelve") for lab, back in spent.items()]
+                        lacking += [f"{', '.join(sorted(passed_over))} sin sesión"] if passed_over else []
+                        others = ("no había otro laboratorio instalado"
+                                  + (", con sesión y con cuota" if spent else " y con sesión")
+                                  + " que pudiera auditar" + (f" ({'; '.join(lacking)})" if lacking else ""))
                     ticket.created_by = same_lab_by
                     ticket.history.append(M.HistoryItem(state=ticket.state, by=same_lab_by,
                                                         note=f"creado como auditoría {independence}; {others}"))
@@ -2288,6 +2525,10 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if ticket.shadow:
                 print(f"Revisor sombra: {ticket.shadow['reviewer']} revisa también, a ciegas y sin bloquear nada; solo "
                       f"sirve para medir revisores más baratos (orq ranking).")
+            waits = [i for i, _ in despues.pending(profile, box, ticket)]
+            if waits:
+                print(f"{ticket.id} {despues.line(waits)}: no se prepara ni arranca hasta que esté resuelto "
+                      f"(orq ticket despues {ticket.id}).")
             if ticket.state == M.QUEUED:
                 print("Lo lanza la interfaz de orq si está abierta; si no, ejecútalo con: orq run " + ticket.id)
             _warn_signed_out(ticket, no_session)
@@ -2298,8 +2539,59 @@ def cmd_ticket(args: argparse.Namespace) -> int:
     return 2
 
 
+def _despues(args: argparse.Namespace, profile: Profile, box) -> int:
+    """``orq ticket despues``: see, add or take away what a ticket waits for (core/despues.py)."""
+    from .core import despues
+    from .core.mailbox import MailboxError
+
+    who = _caller(args)
+    refused = despues.refusal(who)
+    if refused:
+        print(f"Error: {refused}", file=sys.stderr)
+        return 2
+    add, remove = args.de or [], args.quitar or []
+    changed = bool(add or remove)
+    try:
+        if changed:
+            done = despues.change(profile, box, args.id, add, remove, caller=who, by=_by(args),
+                                  pleno=_pleno_for(args, who))
+            changed = bool(done.added or done.removed)
+        ticket = box.get(args.id.strip().upper())
+    except MailboxError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if (add or remove) and not changed:
+        print(f"{ticket.id} ya esperaba eso: no cambia nada.")
+    if not ticket.after:
+        print(f"{ticket.id} no espera a ningún ticket.")
+        return 0
+    despues.annotate(profile, box, [ticket])
+    print(f"{ticket.id} va después de {', '.join(ticket.after)}"
+          + (f": {despues.line(ticket.waits_on)}." if ticket.waits_on else ": ya no espera a ninguno."))
+    return 0
+
+
+def cmd_publicar(args: argparse.Namespace) -> int:
+    """``orq publicar``: push the project's branch, never forced (core/publicar.py)."""
+    from .core import publicar
+
+    profile = _profile(args)
+    who = _caller(args)
+    try:
+        said = asyncio.run(publicar.publish(profile, caller=who, motivo=args.motivo or "",
+                                            pleno=_pleno_for(args, who),
+                                            wait_min=(args.timeout_min or 90) if args.wait else 0,
+                                            on_wait=lambda why: print(f"En la cola; espera: {why}.", flush=True)))
+    except publicar.Refused as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(said)
+    return 0
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     """Block until the given tickets settle. Meant for a Maestro that runs outside the interface."""
+    from .core import despues
     from .core.mailbox import Mailbox, MailboxError
 
     profile = _profile(args)
@@ -2310,7 +2602,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
     try:
         while True:
             tickets = [box.get(ticket_id) for ticket_id in args.ids]
-            if all(t.state in settled for t in tickets):
+            # one that waits for a ticket that will not get there does not move by itself either: it is settled
+            if all(t.state in settled or (t.state == M.QUEUED and any(
+                    how in despues.STUCK for _, how in despues.pending(profile, box, t))) for t in tickets):
                 break
             if not warned and any(t.state == M.QUEUED for t in tickets) and not _interface_open(profile):
                 warned = True
@@ -2324,17 +2618,32 @@ def cmd_wait(args: argparse.Namespace) -> int:
     except MailboxError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    for t in tickets:
-        note = t.history[-1].note if t.history else ""
+    for t in despues.annotate(profile, box, tickets):
+        note = despues.line(t.waits_on) or t.last_note
         print(f"{t.id}: {t.state_label()}. {note}" + (f" Entrega: {t.delivery}" if t.delivery else ""))
     return 0 if all(t.state in (M.DONE, M.AWAITING_HUMAN) for t in tickets) else 1
+
+
+def _ask_perfil(profile: Profile, wanted, text: str) -> int:
+    """A change of the profile that is the person's to decide: the decision ``orq perfil aplicar`` applies."""
+    from .core.mailbox import DecisionStore
+    from .core.models import Decision
+
+    store = DecisionStore(profile.state_dir / "decisions")
+    decision = Decision(id=store.next_id("D"), kind="perfil", asked_by="maestro",
+                        question=f"El Maestro propone cambiar el perfil de {profile.name}: {text}.\nPor qué: {wanted.why}",
+                        options=["Aplicar", "Rechazar"], recommended="Aplicar",
+                        request={"perfil": {"op": wanted.op, "key": wanted.key, "value": wanted.value, "why": wanted.why}})
+    store.save(decision)
+    print(f"{decision.id}: eso lo decide la persona ({wanted.key} afecta a la seguridad o a la revisión). "
+          f"Cuando conteste «Aplicar»: orq perfil aplicar {decision.id}")
+    return 0
 
 
 def cmd_perfil(args: argparse.Namespace) -> int:
     """``orq perfil``: see and change this project's profile, with a reason, a backup and a record."""
     from .core import caller as callers, perfil as P
     from .core.mailbox import DecisionStore
-    from .core.models import Decision
 
     profile = _profile(args)
     action = args.action
@@ -2366,6 +2675,10 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         pending = (decision.request or {}).get("perfil") if decision.kind == "perfil" else None
         if not pending:
             raise SystemExit(f"{decision.id} no es un cambio de perfil.")
+        if decision.state == "applied":
+            # one answer, one change: applying it again would bring back what the person may have undone since
+            raise SystemExit(f"{decision.id} ya está cerrada (aplicada o rechazada): no se vuelve a aplicar. Para "
+                             f"cambiarlo otra vez: orq perfil cambiar")
         try:
             # what is the person's alone is never applied by the Maestro, whoever answered (core/perfil.py PERSON_ONLY)
             P.refuse_unless_person(P.Change(**pending), who)
@@ -2385,7 +2698,7 @@ def cmd_perfil(args: argparse.Namespace) -> int:
                              f"({pending.get('op')} {P.value_text(pending.get('value'))})"[:300],
                              motivo=str(pending.get("why") or ""), decision=decision.id,
                              lasting=(f"perfil: {pending.get('key')} ({pending.get('op')} {P.value_text(pending.get('value'))})"
-                                      if P.sensitive(P.Change(**pending)) else ""))
+                                      if P.sensitive(P.Change(**pending), profile) else ""))
             except pleno.TrailError as exc:
                 raise SystemExit(str(exc)) from exc
             record = P.change(profile, P.Change(**pending), by=pleno.BY)
@@ -2409,22 +2722,24 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         return 0
     grant = _pleno_for(args, who)
     if action == "revertir":
+        try:
+            undo = P.undo_of(profile, args.n, args.por or "")
+            P.refuse_unless_person(undo, who)   # before any trail or decision
+            P.check(profile, undo)              # what would refuse it, before the trail or the decision say otherwise
+        except P.PerfilError as exc:
+            raise SystemExit(str(exc)) from exc
+        shown = f"{undo.key} = {P.value_text(undo.value)}" if undo.op == "set" else f"quitar {undo.key}"
         if grant is not None:
             from .core import pleno
 
             try:
-                undo = P.undo_of(profile, args.n, args.por or "")
-                P.refuse_unless_person(undo, who)
-                P.check(profile, undo)      # what would refuse it, before the trail says it stays in force
-            except P.PerfilError as exc:
-                raise SystemExit(str(exc)) from exc
-            shown = (f"{undo.key} = {P.value_text(undo.value)}" if undo.op == "set" else f"quitar {undo.key}")
-            try:
                 # what it leaves in force is the undo's key and value, listed as any sensitive change made with it
                 pleno.record(profile.state_dir, grant, "perfil", f"revierte el cambio {args.n}: {shown}"[:300],
-                             motivo=args.por or "", lasting=f"perfil: {shown}"[:300] if P.sensitive(undo) else "")
+                             motivo=args.por or "", lasting=f"perfil: {shown}"[:300] if P.sensitive(undo, profile) else "")
             except pleno.TrailError as exc:
                 raise SystemExit(str(exc)) from exc
+        elif who == callers.MAESTRO and P.sensitive(undo, profile):
+            return _ask_perfil(profile, undo, f"revertir el cambio {args.n} ({shown})")
         try:
             record = P.revert(profile, args.n, by=pleno.BY if grant is not None else who, why=args.por or "")
         except P.PerfilError as exc:
@@ -2454,7 +2769,7 @@ def cmd_perfil(args: argparse.Namespace) -> int:
                  "drop": f"quitar {P.value_text(value)} de {wanted.key}"}[op]
         try:
             pleno.record(profile.state_dir, grant, "perfil", shown[:300], motivo=wanted.why,
-                         lasting=f"perfil: {shown}"[:300] if P.sensitive(wanted) else "")
+                         lasting=f"perfil: {shown}"[:300] if P.sensitive(wanted, profile) else "")
         except pleno.TrailError as exc:
             raise SystemExit(str(exc)) from exc
         try:
@@ -2464,18 +2779,10 @@ def cmd_perfil(args: argparse.Namespace) -> int:
         print(f"Hecho con el poder pleno: {P.describe(record)}")
         print(f"Copia de antes: {record['backup']}. Para deshacerlo: orq perfil revertir {record['n']}")
         return 0
-    if who == callers.MAESTRO and P.sensitive(wanted):
-        store = DecisionStore(profile.state_dir / "decisions")
+    if who == callers.MAESTRO and P.sensitive(wanted, profile):
         text = {"set": f"{wanted.key} = {P.value_text(value)}", "remove": f"quitar {wanted.key}",
                 "add": f"añadir {P.value_text(value)} a {wanted.key}", "drop": f"quitar {P.value_text(value)} de {wanted.key}"}[op]
-        decision = Decision(id=store.next_id("D"), kind="perfil", asked_by="maestro",
-                            question=f"El Maestro propone cambiar el perfil de {profile.name}: {text}.\nPor qué: {wanted.why}",
-                            options=["Aplicar", "Rechazar"], recommended="Aplicar",
-                            request={"perfil": {"op": op, "key": wanted.key, "value": value, "why": wanted.why}})
-        store.save(decision)
-        print(f"{decision.id}: eso lo decide la persona ({wanted.key} afecta a la seguridad o a la revisión). "
-              f"Cuando conteste «Aplicar»: orq perfil aplicar {decision.id}")
-        return 0
+        return _ask_perfil(profile, wanted, text)
     try:
         record = P.change(profile, wanted, by=who)
     except P.PerfilError as exc:
@@ -2580,6 +2887,11 @@ def cmd_rsi(args: argparse.Namespace) -> int:
         who = _caller(args)
         if who not in (callers.PERSON, callers.MAESTRO):
             raise SystemExit("Las propuestas las aplican el Maestro o la persona.")
+        if args.lecciones:
+            if action != "descartar" or args.id:
+                raise SystemExit("--lecciones va solo con descartar y sin número: orq rsi descartar --lecciones")
+            print(rsi.discard_lessons(profile))
+            return 0
         if not args.id:
             raise SystemExit(f"di cuál: orq rsi {action} P-xxxxxx")
         if action == "descartar":
@@ -2592,6 +2904,8 @@ def cmd_rsi(args: argparse.Namespace) -> int:
         except (perfil.PerfilError, pleno.TrailError) as exc:
             raise SystemExit(str(exc)) from exc
         return 0
+    if args.lecciones:
+        raise SystemExit("--lecciones va solo con descartar: orq rsi descartar --lecciones")
     if action == "historial":
         for p in sorted(rsi.known(profile), key=lambda p: p.ts):
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.ts))
@@ -2655,7 +2969,11 @@ def cmd_self_update(args: argparse.Namespace) -> int:
     print(f"\nEn marcha, sin ventana. Espera hasta {args.esperar:g} min a que no haya nada trabajando"
           + (" (solo integraciones)" if args.ahora else "") + ".")
     print(f"Registro: {selfupdate.log_file()}")
-    print("Al terminar: orq self-update --estado. Cada Maestro se entera de lo nuevo en su siguiente mensaje.")
+    if _caller(args) == "maestro":
+        print("Al terminar te llega un mensaje con el resultado (se reabre tu sesión): no lo esperes ni lo consultes, "
+              "termina tu turno ahora.")
+    else:
+        print("Al terminar: orq self-update --estado. Cada Maestro se entera de lo nuevo en su siguiente mensaje.")
     return 0
 
 
@@ -3018,9 +3336,9 @@ def cmd_worktree(args: argparse.Namespace) -> int:
     from .core.mailbox import Mailbox
 
     profile = _profile(args)
-    base = profile.state_dir / "worktrees"
+    base = worktrees.base_dir(profile)
     if args.action in (None, "list"):
-        found = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+        found = worktrees.folders(profile)
         if not found:
             print("No hay carpetas de trabajo de orq en este proyecto.")
         box = Mailbox(profile.state_dir / "mailbox")
@@ -3044,13 +3362,25 @@ def cmd_worktree(args: argparse.Namespace) -> int:
         wanted = args.id.upper()
         # a rescued ticket has two folders (its explored attempt and the rescue): T-001 removes both, and
         # T-001-rescate only the rescue
-        targets = [base / wanted] + ([] if wanted.endswith("-RESCATE") else [base / f"{wanted}-rescate"])
+        names = [wanted] + ([] if wanted.endswith("-RESCATE") else [f"{wanted}-rescate"])
+        targets = [b / name for b in worktrees.bases(profile) for name in names]
         targets = [t for t in targets if t.exists()]
         if not targets:
             raise SystemExit(f"no existe {base / wanted}")
+        failed = False
         for target in targets:
-            for line in worktrees.remove(profile.root, target, profile.state_dir):
-                print("  " + line)
+            if worktrees.of_another(profile.root, target):
+                print(f"{target} es de otro repositorio: no se toca", file=sys.stderr)
+                failed = True
+                continue
+            try:
+                for line in worktrees.remove(profile.root, target, profile.state_dir):
+                    print("  " + line)
+            except OSError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                failed = True
+        if failed:
+            return 1
         print("Hecho. La rama sigue en el repositorio; bórrala con git branch -D si ya no sirve.")
         return 0
     if args.action == "prune":
@@ -3062,9 +3392,47 @@ def cmd_worktree(args: argparse.Namespace) -> int:
             raise SystemExit("la carpeta del proyecto no está en ninguna rama: di contra cuál comparar con --into")
         box = Mailbox(profile.state_dir / "mailbox")
         busy = claimed_elsewhere(profile.state_dir)
-        _, listed = worktrees._git(profile.root, "for-each-ref", "--format=%(refname:short)", "refs/heads/orq/")
+        code, listed = worktrees._git(profile.root, "for-each-ref", "--format=%(refname:short)", "refs/heads/orq/")
+        if code != 0:       # what it printed then is git's complaint, not the name of a branch
+            raise SystemExit(f"no se pudieron listar las ramas de orq (git salió con código {code}): no se ha borrado "
+                             f"nada. {listed}".rstrip())
         branches = [b for b in listed.splitlines() if b.strip() and not b.startswith("orq/integra-")]
         removed = kept = 0
+        if not args.dry_run:
+            for line in worktrees.retry_leftovers(profile.root, profile.state_dir):
+                print("  " + line)
+
+        def place(name: str, branch: str) -> Path:
+            """Where that folder is: in either place, or where git has its branch checked out (``dir`` changed twice)."""
+            found = [b / name for b in worktrees.bases(profile)
+                     if (b / name).exists() and not worktrees.of_another(profile.root, b / name)]
+            if found:
+                return found[0]
+            held = worktrees.folder_of_branch(profile.root, branch)
+            return held if held is not None and held.name.upper() == name.upper() else base / name
+
+        def size(folder: Path) -> str:
+            if not (args.dry_run and folder.exists()):
+                return ""
+            return f" ({worktrees.size_text(worktrees.size_bytes(folder))})"
+
+        def drop(folder: Path, branch: str = "") -> bool:
+            try:
+                worktrees.remove(profile.root, folder, profile.state_dir, branch=branch)
+                return True
+            except OSError as exc:
+                print(f"  {folder.name}: {exc}")
+                return False
+
+        def delete(branch: str) -> str:
+            """``git branch -D``; empty only when the branch is gone for sure, else what to say of it."""
+            worktrees._git(profile.root, "branch", "-D", branch)
+            exists = worktrees.branch_exists(profile.root, branch)
+            if exists is False:
+                return ""
+            return (f"no se pudo borrar la rama {branch}" if exists
+                    else f"no se pudo comprobar si la rama {branch} se borró")
+
         # what an integration that was cut left behind: its own folder and branch, never the ticket's
         from .core import integrate
         for branch in [b for b in listed.splitlines() if b.strip().startswith("orq/integra-")]:
@@ -3075,19 +3443,21 @@ def cmd_worktree(args: argparse.Namespace) -> int:
                 working = False
             if working:
                 continue
+            folder = place(f"{ticket_id}-integra", branch)
             if args.dry_run:
-                print(f"  {ticket_id}: se borrarían los restos de una integración cortada ({branch})")
+                print(f"  {ticket_id}: se borrarían los restos de una integración cortada ({branch}){size(folder)}")
                 continue
-            left = integrate.drop(profile.root, profile.state_dir, base / f"{ticket_id}-integra", branch)
+            left = integrate.drop(profile.root, profile.state_dir, folder, branch)
             print(f"  {ticket_id}: " + (f"restos de una integración cortada: {left}" if left
                                         else f"borrados los restos de una integración cortada ({branch})"))
         for branch in branches:
             ticket_id = branch.split("/", 1)[1].upper()
-            folder = base / ticket_id
+            name = ticket_id
             rescue_branch = ticket_id.endswith("-RESCATE")
             if rescue_branch:
                 ticket_id = ticket_id.removesuffix("-RESCATE")
-                folder = base / f"{ticket_id}-rescate"
+                name = f"{ticket_id}-rescate"
+            folder = place(name, branch)
             try:
                 ticket = box.get(ticket_id)
             except MailboxError:
@@ -3098,39 +3468,54 @@ def cmd_worktree(args: argparse.Namespace) -> int:
             explored_attempt = (not rescue_branch and rescued.get("branch") == branch)
             if ticket is not None and (ticket.state in M.ACTIVE_STATES or ticket.id in busy or ticket.state == M.QUEUED):
                 if not (explored_attempt and ticket.state not in M.ACTIVE_STATES and ticket.id not in busy):
-                    print(f"  {ticket_id}: en marcha o en cola; se queda")
+                    print(f"  {ticket_id}: en marcha o en cola; se queda{size(folder)}")
                     kept += 1
                     continue
             if explored_attempt:
                 if ticket.state not in M.TERMINAL_STATES:
-                    print(f"  {ticket_id}: su intento explorado ({branch}) se borra cuando se cierre el ticket")
+                    print(f"  {ticket_id}: su intento explorado ({branch}) se borra cuando se cierre el ticket{size(folder)}")
                     kept += 1
                     continue
                 if args.dry_run:
-                    print(f"  {ticket_id}: intento explorado y rescatado; se borraría su carpeta y la rama {branch}")
+                    print(f"  {ticket_id}: intento explorado y rescatado; se borraría su carpeta y la rama "
+                          f"{branch}{size(folder)}")
                     removed += 1
                     continue
-                if folder.exists():
-                    worktrees.remove(profile.root, folder, profile.state_dir)
-                worktrees._git(profile.root, "branch", "-D", branch)
+                if folder.exists() and not drop(folder, branch):
+                    kept += 1
+                    continue
+                left = delete(branch)
+                if left:
+                    print(f"  {ticket_id}: intento explorado: {left}")
+                    kept += 1
+                    continue
                 print(f"  {ticket_id}: borrados el intento explorado y su rama {branch}")
                 removed += 1
                 continue
             if not worktrees.is_merged(profile.root, branch, target):
-                print(f"  {ticket_id}: {branch} tiene trabajo que no está en {target}; se queda")
+                # a closed ticket's folder goes after [worktrees] keep_days; its branch never does
+                old = (ticket is not None and ticket.state in worktrees.CLOSED and folder.exists()
+                       and worktrees.closed_long_enough(profile, ticket) and worktrees.is_clean(folder))
+                then = ""
+                if old and args.dry_run:
+                    then = f" la rama, y se borraría solo su carpeta{size(folder)}"
+                elif old:
+                    then = "".join(f"\n    {line}" for line in worktrees.clean_closed(profile, box, ticket.id))
+                print(f"  {ticket_id}: {branch} tiene trabajo que no está en {target}; se queda{then or size(folder)}")
                 kept += 1
                 continue
             if folder.exists() and not worktrees.is_clean(folder):
-                print(f"  {ticket_id}: su carpeta tiene cambios sin confirmar; se queda")
+                print(f"  {ticket_id}: su carpeta tiene cambios sin confirmar; se queda{size(folder)}")
                 kept += 1
                 continue
             if args.dry_run:
-                print(f"  {ticket_id}: ya está en {target}; se borraría su carpeta y la rama {branch}")
+                print(f"  {ticket_id}: ya está en {target}; se borraría su carpeta y la rama {branch}{size(folder)}")
                 removed += 1
                 continue
-            if folder.exists():
-                worktrees.remove(profile.root, folder, profile.state_dir)
-            worktrees._git(profile.root, "branch", "-D", branch)
+            if folder.exists() and not drop(folder, branch):
+                kept += 1
+                continue
+            left = delete(branch)
             if ticket is not None:
                 if ticket.state in (M.AWAITING_HUMAN, M.ESCALATED):
                     box.transition(ticket.id, M.DONE, f"su contenido ya está en {target}", by=_by(args))
@@ -3138,6 +3523,10 @@ def cmd_worktree(args: argparse.Namespace) -> int:
                 if ticket.worktree and Path(ticket.worktree).name.upper() == folder.name.upper():
                     ticket.worktree = None
                     box.save(ticket)
+            if left:
+                print(f"  {ticket_id}: ya está en {target}; {left}")
+                kept += 1
+                continue
             print(f"  {ticket_id}: ya está en {target}; borradas su carpeta y la rama {branch}")
             removed += 1
         verb = "se borrarían" if args.dry_run else "borradas"
@@ -3232,50 +3621,274 @@ def cmd_notify(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def _lock_class(args: argparse.Namespace) -> int:
+    """The class whoever runs `orq lock` waits with (core/locks.py). It goes by what orq told its process, never by
+    what it says; ``--prioridad`` is the person's. ``ValueError`` for anyone else."""
+    from .core import caller, locks
+
+    who, role = _caller(args), os.environ.get("ORQ_ROLE", "")
+    ticket = os.environ.get("ORQ_TICKET", "")
+    if ticket and role == "integrador":
+        clase = locks.CLOSING           # the closing agent of an integration, its gates and its closing steps
+    elif role == "compuerta":
+        clase = locks.GATE
+    elif who == caller.PERSON:
+        return locks.CLASS_NAMES.index(args.prioridad) if args.prioridad else locks.CLOSING
+    elif ticket or who == "agente:carpeta de un ticket":
+        clase = locks.AGENT
+    else:
+        clase = locks.OTHER
+    if args.prioridad:
+        raise ValueError("--prioridad es de la persona: orq deduce la clase de quien lo pide")
+    return clase
+
+
+def _lock_project(args: argparse.Namespace) -> str:
+    """The project whoever runs `orq lock` asks for: with its ``--by``, who it is (``locks.same_holder``). The one orq
+    told an agent of a ticket, a Maestro's own (which is not that of its ``-C``), or that of the folder; a linked git
+    worktree is of the project it was made from, whose name its folder does not say."""
+    if os.environ.get("ORQ_TICKET") and os.environ.get("ORQ_LOCK_PROJECT"):
+        return os.environ["ORQ_LOCK_PROJECT"]
+    own = os.environ.get("ORQ_PROJECT")
+    profile = load_profile(Path(own)) if own else _profile(args)
+    _, checkout = (repository(profile.root) if profile.source == "por defecto" else None) or (None, None)
+    return load_profile(checkout).name if checkout else profile.name
+
+
+def _lock_asked(args: argparse.Namespace, names: list[str]) -> tuple[str, list[str]]:
+    """For whom `orq lock` asks (``_lock_project``) and the locks ``names`` are there (core/locks.py, keys): ``main``
+    is that of the project of ``-C``, of the one orq launched this process for, or of the folder. In a folder that is
+    of no project it is that of every project, and nothing says whose. So it is for what a session of before launched
+    (without ``ORQ_LOCK_OWN``): ``main`` is the only one it knows, and what it gives back when the turn ends."""
+    from .core import locks
+
+    project = _lock_project(args)
+    if os.environ.get("ORQ_TICKET") and os.environ.get("ORQ_LOCK_PROJECT"):
+        return project, locks.scoped(names, locks.load_keys(os.environ.get("ORQ_LOCK_OWN", "")))
+    profile = _profile(args)
+    launched = os.environ.get("ORQ_PROJECT")
+    if (profile.source != "por defecto" or (profile.root / ".git").exists()
+            or (launched and load_profile(Path(launched)).root == profile.root)):
+        return project, profile.lock_keys(names)
+    keys = locks.scoped(names, [])
+    return "" if set(keys) & set(profile.own_locks()) else project, keys
+
+
+def _lock_force(args: argparse.Namespace) -> str:
+    """Whether whoever runs `orq lock reserve --force` may take a lock from who has it: "" for the person, of any
+    project; the project it is limited to for the Maestro with full power on, which leaves it on its trail.
+    ``PermissionError`` for anyone else."""
+    from .core import caller, pleno
+
+    who = _caller(args)
+    if who == caller.PERSON:
+        return ""
+    if who != caller.MAESTRO:
+        raise PermissionError("--force es de la persona: un agente de un ticket espera su turno con --wait")
+    grant = _pleno_for(args, who)
+    if grant is None:
+        raise PermissionError("--force es de la persona: el Maestro solo lo usa con el poder pleno activo, y nunca con el "
+                              "cerrojo de otro proyecto. Espera el turno con --wait, o dile a la persona quién lo tiene")
+    try:
+        pleno.record(_profile(args).state_dir, grant, "orden", f"orq lock reserve --force --name {args.name}"[:300],
+                     motivo=args.purpose or "")
+    except pleno.TrailError as exc:
+        raise PermissionError(str(exc)) from exc
+    return _lock_project(args)
+
+
+#: how long an agent of a ticket has a lock it reserved without saying how long: its turn gives it back before, unless
+#: the orq that runs it is gone too
+AGENT_LOCK_MIN = 60.0
+
+
+def _lock_minutes(args: argparse.Namespace) -> float | None:
+    """``--minutes``, or ``AGENT_LOCK_MIN`` when an agent of a ticket reserves without it. Not a gate, whose process
+    also carries a ticket: like the person and the Maestro, it has it until it gives it back."""
+    from .core import caller
+
+    if args.minutes or _caller(args) in (caller.PERSON, caller.MAESTRO):
+        return args.minutes
+    gate = not os.environ.get("ORQ_AGENT") and os.environ.get("ORQ_ROLE") in ("compuerta", "integrador")
+    return None if gate else AGENT_LOCK_MIN
+
+
+def _lock_run(args: argparse.Namespace) -> int:
+    """``orq lock run --name unity -- <command>``: its turn in the queue, the locks, the command as it is, and the locks
+    back whatever happens. Ends with the code of the command, with 2 if it did not get them in time, or with 126 if an
+    agent may not run that command (``lanzamiento.refused``)."""
+    from .core import caller, lanzamiento, locks
+
+    order = getattr(args, "order", None)
+    names = args.name or []
+    if not any(n.strip() for n in names) or not order:
+        print("Uso: orq lock run --name <cerrojo> [--for <para qué>] -- <orden y sus argumentos>", file=sys.stderr)
+        return 2
+    who = _caller(args)
+    if args.force or args.renew or args.json:
+        raise ValueError("orq lock run no lleva --force, --renew ni --json")
+    clase = _lock_class(args)
+    # the person's terminal has no rules; anybody else runs only what a rule allows or what was approved
+    judged = who != caller.PERSON or bool(os.environ.get(lanzamiento.RULES_ENV))
+    why = lanzamiento.refused(order) if judged else None
+    if why:
+        print(f"No se ejecuta {order[0]}: {why}.", file=sys.stderr)
+        return lanzamiento.REFUSED
+    program = lanzamiento.find(order[0])
+    if program is None:
+        print(f"No encuentro el programa {order[0]}: orq lock run ejecuta programas, no órdenes propias de una consola "
+              f"(para una, pasa la consola entera).", file=sys.stderr)
+        return 127
+    why = lanzamiento.script_refused(program, order) if judged else None
+    if why:
+        print(f"No se ejecuta {order[0]}: {why}.", file=sys.stderr)
+        return lanzamiento.REFUSED
+    (project, names), ticket = _lock_asked(args, names), os.environ.get("ORQ_TICKET", "")
+    by, pid = args.by or "", os.getpid()
+    if ticket:                          # it ends in the ticket, as what the scheduler takes for it (core/salud.py)
+        holder = f"orq {project} {by + ' ' if by else ''}lanzamiento {pid} {ticket}"
+    else:
+        by = by or ("persona" if who == caller.PERSON else who)
+        holder = f"{by} lanzamiento {pid}"
+    purpose = args.purpose or Path(order[0]).name
+    waits = 90 if args.timeout_min is None else args.timeout_min
+    deadline, told, broken = time.monotonic() + waits * 60, None, 0.0
+    taken: list[str] = []
+    try:
+        while True:
+            # looked at each time: its ticket may have taken it, or given it back, meanwhile
+            within = locks.inside(project, ticket, lanzamiento.outer_runs(), by)
+            need = [n for n in names if not locks.covered(n, within)]
+            shown = ", ".join(map(locks.label, need))
+            if not need:
+                break
+            if lanzamiento.outer_runs():
+                # it would wait with the outer one's locks taken, and two that nest them the other way round, for ever
+                print(f"No se ejecuta {order[0]}: este orq lock run va dentro de otro que no tomó {shown}. Nombra "
+                      f"todos los cerrojos en el de fuera: orq lock run --name <uno> --name <otro> -- <orden>.", file=sys.stderr)
+                return 2
+            turn = locks.ask(need, holder, purpose, pid=pid, minutes=args.minutes, project=project, ticket=ticket,
+                             agent=os.environ.get("ORQ_AGENT", "") if ticket else "", clase=clase, run=True, within=within)
+            if turn.ok:
+                taken = turn.taken
+                break
+            if (turn.why, turn.place) != told:
+                told = (turn.why, turn.place)
+                print(f"orq lock run: {turn.place}.º en la cola; espera: {turn.why}." if turn.place else
+                      f"orq lock run: {turn.why}.", file=sys.stderr, flush=True)
+            # a file it may not write (an agent's sandbox) will not get better by waiting an hour
+            broken = 0.0 if turn.place else (broken or time.monotonic())
+            if time.monotonic() >= deadline or (broken and time.monotonic() - broken > 30):
+                print(f"No se ejecutó {order[0]}: no consiguió {shown} a tiempo.", file=sys.stderr)
+                return 2
+            time.sleep(min(2.0, max(0.05, deadline - time.monotonic())))
+        return lanzamiento.execute(program, order)
+    finally:
+        if told is not None:
+            try:
+                locks.withdraw(holder, pid)
+            except OSError:
+                pass                    # its entry goes away with this process, and so does a lock it could not return
+        locks.release_all(taken, holder)
+
+
 def cmd_lock(args: argparse.Namespace) -> int:
-    """Named locks shared with other sessions and people: unity, adb, phone, main..."""
+    """`orq lock`. Locks that could not be read or changed are said, with 1: never shown as free."""
+    if args.action == "run":
+        return _lock_run(args)
+    if getattr(args, "order", None) is not None:
+        raise ValueError("solo orq lock run lleva una orden detrás de --")
+    args.name = args.name[-1] if args.name else None
+    try:
+        return _lock(args)
+    except OSError as exc:
+        print(f"No se pudo mirar o cambiar los cerrojos: {exc}. Repítelo.", file=sys.stderr)
+        return 1
+
+
+def _lock(args: argparse.Namespace) -> int:
+    """Named locks shared with other sessions and people: unity, adb, phone, main... (core/locks.py). ``reserve`` ends
+    with 0 when it has it, 2 when its wait ran out and 1 when it was refused."""
     from .core import locks
 
     profile = _profile(args)
     action = args.action or "status"
     if action == "status":
-        lines = locks.status(profile.locks)
+        if args.json:
+            print(json.dumps(locks.snapshot(profile.lock_keys(profile.locks)), ensure_ascii=False, indent=2))
+            return 0
+        lines = locks.status(profile.lock_keys(profile.locks), profile.own_lock_keys())
         print("Cerrojos:" if lines else "No hay cerrojos tomados ni pedidos.")
         for line in lines:
             print("  " + line)
         return 0
-    if not args.name:
+    if not (args.name or "").strip():
         raise SystemExit("falta --name (unity, adb, phone...)")
+    project, [name] = _lock_asked(args, [args.name])
     if action == "reserve":
         if not args.by:
             raise SystemExit("falta --by: quién lo toma")
-        if args.wait:
-            locks.request(args.name, args.by, args.purpose or "")
-            deadline = time.time() + (args.timeout_min or 30) * 60
-            told = ""
+        if args.renew:
+            if not args.minutes:
+                raise SystemExit("falta --minutes: cuánto se alarga desde ahora")
+            ok, how = locks.renew(name, args.by, args.minutes, project)
+            print(("Hecho: " + how) if ok else f"No se pudo: {how}.", file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        try:
+            clase = _lock_class(args)
+            within = _lock_force(args) if args.force else ""
+        except (ValueError, PermissionError) as exc:
+            print(f"No se pudo: {exc}.", file=sys.stderr)
+            return 1
+        ticket = os.environ.get("ORQ_TICKET", "")
+        whose = {"ticket": ticket, "clase": clase, "project": project,
+                 "agent": os.environ.get("ORQ_AGENT", "") if ticket else ""}
+        minutes = _lock_minutes(args)
+        if not args.wait:
+            ok, how = locks.reserve(name, args.by, args.purpose or "", minutes, force=args.force,
+                                    within=within, **whose)
+            print(("Hecho: " + how) if ok else f"No se pudo: {how}. Usa --wait para pedirlo y esperar.",
+                  file=sys.stdout if ok else sys.stderr)
+            return 0 if ok else 1
+        deadline = time.time() + (args.timeout_min or 90) * 60
+        told = None
+        try:
+            while True:
+                turn = locks.ask([name], args.by, args.purpose or "", pid=os.getpid(), hold_pid=None,
+                                 minutes=minutes, **whose)
+                if turn.ok:
+                    print("Hecho: " + locks.taken_text(name))
+                    return 0
+                if turn.refused:
+                    print(f"No se pudo: {turn.why}.", file=sys.stderr)
+                    return 1
+                if (turn.why, turn.place) != told:
+                    told = (turn.why, turn.place)
+                    print(f"Pedido, {turn.place}.º en la cola; espera: {turn.why}.", flush=True)
+                if time.time() > deadline:
+                    print("Tiempo de espera agotado; la petición se retira.", file=sys.stderr)
+                    return 2
+                time.sleep(3)
+        finally:
             try:
-                while True:
-                    ok, why = locks.can_take(args.name, args.by)
-                    if ok:
-                        break
-                    if why != told:
-                        told = why
-                        print(f"Pedido; espera: {why}.", flush=True)
-                    if time.time() > deadline:
-                        print("Tiempo de espera agotado; la petición se retira.", file=sys.stderr)
-                        return 2
-                    time.sleep(3)
-                ok, how = locks.reserve(args.name, args.by, args.purpose or "", args.minutes)
-            finally:
-                locks.withdraw(args.name, args.by)
-        else:
-            ok, how = locks.reserve(args.name, args.by, args.purpose or "", args.minutes, force=args.force)
-        print(("Hecho: " + how) if ok else f"No se pudo: {how}. Usa --wait para pedirlo y esperar.",
-              file=sys.stdout if ok else sys.stderr)
-        return 0 if ok else 1
+                locks.withdraw(args.by, os.getpid())
+            except OSError:
+                pass                    # its entry goes away with this process
     if action == "release":
-        done = locks.release(args.name, args.by)
-        print("Cerrojo devuelto." if done else f"Nadie tenía el cerrojo {args.name}" + (f" a nombre de {args.by}" if args.by else "") + ".")
+        from .core import caller
+
+        # without --by it gives back anyone's: any project's only for the person
+        project = project if args.by or _caller(args) != caller.PERSON else ""
+        done = locks.release(name, args.by, project)
+        hold = None if done else locks.holder_of(name)
+        if hold is not None and hold.project != project and hold.holder == (args.by or hold.holder):
+            print(f"No se devuelve: el cerrojo {args.name} es de {hold.holder} del proyecto {hold.project}"
+                  + (f", no de {project}" if project else "")
+                  + ". Si es el tuyo, repítelo desde su carpeta (o con -C).", file=sys.stderr)
+            return 1
+        print("Cerrojo devuelto." if done else f"Nadie tenía el cerrojo {locks.label(name)}"
+              + (f" del proyecto {locks.project_name(name)}" if locks.scope(name) else "")
+              + (f" a nombre de {args.by}" if args.by else "") + ".")
         return 0
     return 1
 
@@ -3325,7 +3938,7 @@ def cmd_gpu(args: argparse.Namespace) -> int:
         if args.wait:
             # Ask for it: whoever holds it (ComfyUI, a local model) finishes its current piece and lets go.
             gpu.request(args.by, args.purpose or "")
-            deadline = time.time() + (args.timeout_min or 30) * 60
+            deadline = time.time() + (args.timeout_min or 90) * 60
             told = ""
             try:
                 while True:
@@ -3485,7 +4098,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--schema", help="archivo con un JSON Schema para la respuesta")
     a.add_argument("--max-turns", type=int)
     a.add_argument("--max-budget", type=float)
-    a.add_argument("--timeout", type=float, default=600)
+    a.add_argument("--timeout", type=float, default=3600, help="segundos como máximo (3600 por defecto)")
     a.add_argument("-v", "--verbose", action="store_true")
     a.set_defaults(func=cmd_ask)
 
@@ -3595,6 +4208,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="este ticket lo hace el agente que dices aunque le toque exploración (orq ranking); queda contado")
     tn.add_argument("--fixes", action="append", metavar="T-NNN",
                     help="ticket cerrado cuyo trabajo entregado corrige este; repetible")
+    tn.add_argument("--despues-de", action="append", metavar="T-NNN",
+                    help="queda en cola sin prepararse ni arrancar hasta que ese esté resuelto: un implement o spike, "
+                         "integrado; los demás, cerrado como hecho. Repetible")
     tn.add_argument("--brief")
     tn.add_argument("--brief-file")
     tn.add_argument("--role")
@@ -3622,6 +4238,11 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--prefix", default="T")
     tn.add_argument("--draft", action="store_true", help="no lo pone en cola todavía")
     tn.add_argument("--by", default="maestro")
+    tds = tsub.add_parser("despues", parents=[common],
+                          help="ve, añade o quita lo que espera un ticket que aún no empezó (la persona o el Maestro)")
+    tds.add_argument("id")
+    tds.add_argument("--de", action="append", metavar="T-NNN", help="espera también a este (repetible)")
+    tds.add_argument("--quitar", action="append", metavar="T-NNN", help="deja de esperar a este (repetible)")
     tl = tsub.add_parser("list", parents=[common])
     tl.add_argument("--all", action="store_true")
     ts = tsub.add_parser("show", parents=[common])
@@ -3650,6 +4271,19 @@ def build_parser() -> argparse.ArgumentParser:
     tno.add_argument("text", nargs="*", help="el texto, o - para leerlo de la entrada estándar")
     tno.add_argument("--note-file", help="lee la nota de este archivo (mejor que comillas en PowerShell)")
     tno.add_argument("--by", help="quién la deja (otra sesión, una persona)")
+    tal = tsub.add_parser("alcance", parents=[common],
+                          help="añade rutas a lo que un ticket ya creado puede modificar (la persona o el Maestro)")
+    tal.add_argument("id")
+    tal.add_argument("--allow", action="append", required=True, metavar="GLOB",
+                     help="lo que además puede modificar (repetible)")
+    tal.add_argument("--motivo", help="por qué (obligatorio para el Maestro; queda en el historial)")
+    tcr = tsub.add_parser("criterios", parents=[common],
+                          help="lista o corrige los criterios de aceptación de un ticket (la persona o el Maestro)")
+    tcr.add_argument("id")
+    tcr.add_argument("--poner", action="append", metavar="CRITERIO", help="añade un criterio (repetible)")
+    tcr.add_argument("--quitar", action="extend", nargs="+", type=int, metavar="N",
+                     help="quita los criterios con esos números, antes de añadir")
+    tcr.add_argument("--motivo", help="por qué cambian (obligatorio al cambiar; lo leen el autor y el revisor)")
     tb = tsub.add_parser("budget", parents=[common], help="ve o cambia lo que puede gastar un ticket")
     tb.add_argument("id")
     tb.add_argument("--usd", type=float, help="dólares en total (0: el del perfil por su dificultad)")
@@ -3703,6 +4337,13 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--timeout-min", type=float, help="deja de esperar tras estos minutos")
     w.set_defaults(func=cmd_wait)
 
+    pu = sub.add_parser("publicar", parents=[common],
+                        help="git push de la rama del proyecto, nunca forzado (la persona; el Maestro, solo con el poder pleno)")
+    pu.add_argument("--motivo", help="el Maestro con el poder pleno: por qué publica (queda en su rastro)")
+    pu.add_argument("--wait", action="store_true", help="si hay una integración en curso, esperar en la cola de su cerrojo")
+    pu.add_argument("--timeout-min", type=float, help="con --wait: deja de esperar tras estos minutos (90)")
+    pu.set_defaults(func=cmd_publicar)
+
     pf = sub.add_parser("perfil", parents=[common],
                         help="ve y cambia el perfil del proyecto (con motivo, copia y registro; se puede deshacer)")
     pfsub = pf.add_subparsers(dest="action", required=True)
@@ -3728,6 +4369,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="lo que orq aprendió de su uso en este proyecto, como propuestas con sus cifras")
     rs.add_argument("action", nargs="?", choices=["ver", "aplicar", "descartar", "historial"])
     rs.add_argument("id", nargs="?", help="la propuesta (P-xxxxxx)")
+    rs.add_argument("--lecciones", action="store_true", help="con descartar: todas las lecciones abiertas de una vez")
     rs.set_defaults(func=cmd_rsi)
 
     ex = sub.add_parser("examen", parents=[common],
@@ -3768,8 +4410,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     su = sub.add_parser("self-update", parents=[common],
                         help="reinstala orq desde su repositorio y reabre las sesiones que estaban abiertas")
-    su.add_argument("--esperar", type=float, default=30.0, metavar="MIN",
-                    help="minutos que espera a que no haya nada trabajando (por defecto 30)")
+    su.add_argument("--esperar", type=float, default=120.0, metavar="MIN",
+                    help="minutos que espera a que no haya nada trabajando (por defecto 120)")
     su.add_argument("--ahora", action="store_true", help="no espera a los agentes; a una integración sí")
     su.add_argument("--dry-run", action="store_true", help="dice qué haría, sin hacerlo")
     su.add_argument("--sin-app", action="store_true", help="no publica la app aunque haya una más nueva construida")
@@ -3867,22 +4509,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     wt = sub.add_parser("worktree", parents=[common], help="carpetas de trabajo de orq: listarlas y borrarlas sin riesgo")
     wt.add_argument("action", nargs="?", choices=["list", "remove", "prune"],
-                    help="prune: borra las carpetas y ramas cuyo trabajo ya está en la rama del proyecto")
+                    help="prune: borra las carpetas y ramas cuyo trabajo ya está en la rama del proyecto "
+                         "(--dry-run dice cuánto ocupa cada una)")
     wt.add_argument("id", nargs="?", help="ticket cuya carpeta borrar")
     wt.add_argument("--into", help="prune: rama contra la que se compara (por defecto, la del proyecto)")
     wt.add_argument("--merged", action="store_true", help="prune: (por defecto) solo lo ya integrado")
     wt.add_argument("--dry-run", action="store_true", help="prune: dice qué borraría, sin hacerlo")
     wt.set_defaults(func=cmd_worktree)
 
-    lk = sub.add_parser("lock", parents=[common], help="cerrojos con nombre (unity, adb, phone...) compartidos entre sesiones")
-    lk.add_argument("action", nargs="?", choices=["status", "reserve", "release"])
-    lk.add_argument("--name", help="qué cerrojo")
+    lk = sub.add_parser("lock", parents=[common], help="cerrojos con nombre (unity, adb, phone...) compartidos entre sesiones",
+                        epilog="run: orq lock run --name unity -- <orden> espera su turno, ejecuta la orden con el cerrojo "
+                               "tomado y lo devuelve al acabar. Códigos de salida: el de la orden en run (2 si no consiguió "
+                               "el cerrojo a tiempo); en reserve, 0 tomado, 2 tiempo de espera agotado, 1 rechazado.")
+    lk.add_argument("action", nargs="?", choices=["status", "reserve", "release", "run"])
+    lk.add_argument("--name", action="append", help="qué cerrojo (con run, repetible: los toma todos o ninguno)")
     lk.add_argument("--by", help="quién lo toma o lo devuelve")
-    lk.add_argument("--for", dest="purpose", help="para qué")
-    lk.add_argument("--minutes", type=float, help="caduca solo tras estos minutos")
-    lk.add_argument("--wait", action="store_true", help="pedirlo y esperar a que quien lo tenga lo suelte")
-    lk.add_argument("--timeout-min", type=float, help="con --wait: deja de esperar tras estos minutos (30)")
-    lk.add_argument("--force", action="store_true")
+    lk.add_argument("--for", "--purpose", dest="purpose", help="para qué")
+    lk.add_argument("--minutes", type=float, help="caduca solo tras estos minutos (un agente de un ticket "
+                    "que reserva sin decirlo: 60)")
+    lk.add_argument("--wait", action="store_true", help="ponerse en la cola y esperar el turno")
+    lk.add_argument("--timeout-min", type=float, help="con --wait o run: deja de esperar tras estos minutos (90)")
+    lk.add_argument("--renew", action="store_true", help="alargar --minutes uno que --by ya tiene; no cambia nada más")
+    lk.add_argument("--prioridad", choices=["cierre", "compuertas", "agente", "otro"],
+                    help="la clase con la que espera; solo la persona (por defecto la suya, cierre)")
+    lk.add_argument("--json", action="store_true", help="con status: los cerrojos tomados y la cola, en JSON")
+    lk.add_argument("--force", action="store_true",
+                    help="quitárselo a quien lo tenga: la persona, o el Maestro con el poder pleno si es de su proyecto")
     lk.set_defaults(func=cmd_lock)
 
     ad = sub.add_parser("adopt", parents=[common],
@@ -3917,7 +4569,7 @@ def build_parser() -> argparse.ArgumentParser:
     gr.add_argument("--force", action="store_true", help="quita la reserva de otro")
     gr.add_argument("--wait", action="store_true",
                     help="la pide y espera a que quien la tenga (ComfyUI, un modelo local) acabe lo que hace y la suelte")
-    gr.add_argument("--timeout-min", type=float, help="con --wait: deja de esperar tras estos minutos (30)")
+    gr.add_argument("--timeout-min", type=float, help="con --wait: deja de esperar tras estos minutos (90)")
     gl = gsub.add_parser("release", parents=[common], help="devuelve la reserva")
     gl.add_argument("--by", help="solo si es de este; sin él, la quita sea de quien sea")
     gl.add_argument("--unload", action="store_true", help="además descarga de la tarjeta los modelos de Ollama")
@@ -3945,7 +4597,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _utf8()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    words = list(argv if argv is not None else sys.argv[1:])
+    order = None
+    if words[:2] == ["lock", "run"] and "--" in words:
+        # the command of `orq lock run` is its own: none of its options is orq's. Only written like this, which is
+        # what the permission rules look for (core/lanzamiento.py)
+        at = words.index("--")
+        words, order = words[:at], words[at + 1:]
+    args = parser.parse_args(words)
+    args.order = order
     func = getattr(args, "func", None)
     try:
         if func is None:

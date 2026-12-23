@@ -247,19 +247,6 @@ def test_fleet_tells_waiting_on_a_process_from_silence():
     assert view.looping()
 
 
-def test_project_author_rules_reach_every_author_brief(tmp_path):
-    from orq.config import load_profile
-    from orq.core import context
-    from orq.core.models import AgentReq, Ticket
-
-    (tmp_path / "orq.toml").write_text('[project]\nauthor_rules = ["No escribas en .claude/relevo."]\n', encoding="utf-8")
-    profile = load_profile(tmp_path)
-    brief = context.author_brief(Ticket(id="T-1", kind="implement", title="x", author=AgentReq(model="opus")),
-                                 profile, str(tmp_path), "orq/t-1")
-    rules = brief[brief.index("## Reglas"):brief.index("## Entrega")]
-    assert "- No escribas en .claude/relevo.\n" in rules
-
-
 def test_a_profile_written_by_powershell_with_a_bom_loads(tmp_path):
     from orq.config import load_profile
 

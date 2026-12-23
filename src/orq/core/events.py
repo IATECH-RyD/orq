@@ -44,6 +44,8 @@ class Ev:
     parent: str | None = None
     agent_id: str = ""
     ts: float = field(default_factory=time.time)
+    #: the process that emitted it (core/runner.py), to tell apart two processes of one agent; never written down
+    run: object | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict:
         return {

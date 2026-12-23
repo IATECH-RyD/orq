@@ -23,6 +23,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from ..adapters.agy import run_tokens
+from ..adapters.claude import run_cost
 from . import events as E
 from .events import Ev, shorten
 from .mailbox import MailboxError, atomic_write_text
@@ -31,6 +33,16 @@ from .mailbox import MailboxError, atomic_write_text
 KEPT = (E.USER, E.TEXT, E.TOOL_START, E.RESULT)
 
 _ID = re.compile(r"^C-(\d+)$")
+
+#: a turn is heavy when its last model call read more than twice what the first turns of its stretch did, and more
+#: than this (``Stretch.heavy_threshold``, core/rsi.py): a large project's Maestro starts out reading a lot
+HEAVY_FLOOR = 250_000
+#: how many turns of a stretch say what it reads on starting
+FIRST_TURNS = 3
+#: engines whose usage report does not say what one call read (codex adds up its whole turn's)
+NO_PER_CALL = ("codex",)
+#: who opened a turn, when it was the person (orq's own messages carry their ``internal``: "aviso", "relevo"...)
+PERSON_TURN = "persona"
 
 
 class Stretch(BaseModel):
@@ -44,9 +56,69 @@ class Stretch(BaseModel):
     started: float = Field(default_factory=time.time)
     #: how it began: "nueva", "relevo" (another Maestro handed it over) or "compacta" (same Maestro, clean session)
     origin: str = "nueva"
+    # What orq measured of this stretch, one turn (RESULT) at a time: see ``measure``
+    turns: int = 0
+    #: of those, the ones a notice of orq's opened (core/avisos.py), and the ones the person did
+    notice_turns: int = 0
+    person_turns: int = 0
+    #: turns that ended well with their last call reading more than ``heavy_threshold()``, and the most one read
+    heavy_turns: int = 0
+    peak_tokens: int = 0
+    #: what the last call read on each of the first ``FIRST_TURNS`` turns
+    first_reads: list[int] = Field(default_factory=list)
+    #: the threshold ``heavy_turns`` was last counted with; 0: not yet, or with the fixed one of earlier versions
+    heavy_at: int = 0
+    #: tokens read over all the calls, what came from cache included; ``cache_tokens`` is that part
+    read_tokens: int = 0
+    cache_tokens: int = 0
+    #: only Claude Code says what it costs
+    cost_usd: float = 0.0
+    #: the session's totals as its CLI last reported them (Claude's cost, agy's input and cache tokens): each turn
+    #: counts what they grew by
+    seen_cost_usd: float | None = None
+    seen_tokens: list[int] | None = None
 
     def label(self) -> str:
         return f"{self.engine}:{self.model}" + (f"@{self.effort}" if self.effort else "")
+
+    def heavy_threshold(self) -> int:
+        """What a call of this stretch has to read more than for its turn to be a heavy one."""
+        return max(HEAVY_FLOOR, 2 * min(self.first_reads, default=0))
+
+    def measure(self, result: dict, *, opener: str | None, context: int) -> None:
+        """Count one turn from its RESULT event. ``opener``: ``PERSON_TURN``, the ``internal`` of orq's message, or
+        ``None`` when no message opened it. ``context``: what its last call read, 0 when unknown (for agy it leaves
+        out what came from cache, so it is below the real figure)."""
+        self.turns += 1
+        self.notice_turns += opener == "aviso"
+        self.person_turns += opener == PERSON_TURN
+        if context and result.get("ok"):
+            if self.turns <= FIRST_TURNS:
+                self.first_reads.append(context)
+            if not self.heavy_at:
+                self.heavy_turns = 0        # counted with the old fixed threshold: it says nothing about this one
+            self.heavy_at = self.heavy_threshold()
+            self.heavy_turns += context > self.heavy_at
+            self.peak_tokens = max(self.peak_tokens, context)
+        read, cached = int(result.get("input_tokens") or 0), int(result.get("cache_read_tokens") or 0)
+        if self.engine == "agy":
+            # its RESULT counts from the start of the process, not of the turn, and leaves the cache out of the input
+            totals = (int(result.get("input_total") or 0), int(result.get("cache_total") or 0))
+            if not any(totals):
+                read = cached = 0
+            else:
+                if self.seen_tokens is not None:
+                    read, cached = run_tokens(totals, tuple(self.seen_tokens))
+                self.seen_tokens = list(totals)
+            read += cached
+        self.read_tokens += read
+        self.cache_tokens += cached
+        total = float(result.get("cost_total_usd") or 0.0)
+        if self.engine == "claude" and total:
+            # likewise the whole session's: ``cost_usd`` is only right for the first turn of a process
+            self.cost_usd += (float(result.get("cost_usd") or 0.0) if self.seen_cost_usd is None
+                              else run_cost(total, self.seen_cost_usd))
+            self.seen_cost_usd = total
 
 
 class Conversation(BaseModel):
@@ -72,6 +144,22 @@ class Conversation(BaseModel):
 
     def shown_title(self) -> str:
         return self.title or "(sin mensajes todavía)"
+
+    def measured_line(self) -> str:
+        """What this conversation's Maestro has done and reads, in one line for ``orq status``; "" with no turns."""
+        turns = sum(s.turns for s in self.stretches)
+        if not turns:
+            return ""
+        notices = sum(s.notice_turns for s in self.stretches)
+        parts = [f"Maestro: {turns} turno{'' if turns == 1 else 's'} ({notices} por avisos)"]
+        engine = self.current.engine if self.current else ""
+        if self.context_tokens and engine not in NO_PER_CALL:
+            apart = " (sin contar la caché)" if engine == "agy" else ""
+            parts.append(f"lee {round(self.context_tokens / 1000)} k por llamada{apart}")
+        cost = sum(s.cost_usd for s in self.stretches)
+        if cost >= 0.005:
+            parts.append(f"{cost:.2f}".replace(".", ",") + " USD")
+        return ", ".join(parts)
 
 
 class ConversationStore:
@@ -180,7 +268,7 @@ class ConversationStore:
             # The request for a handover summary and its answer are orq's plumbing, not dialogue:
             # the summary travels on its own, and repeating it here would hand it over twice.
             if ev.kind == E.USER:
-                summarising = ev.data.get("internal") == "relevo"
+                summarising = ev.data.get("internal") in ("relevo", "compactar")
             elif ev.kind == E.STATUS:
                 summarising = False
             elif summarising:
@@ -206,7 +294,7 @@ def spoken(ev: Ev, tools: bool = True) -> str:
     """One transcript event as a line of dialogue, or ``""`` when it says nothing."""
     data = ev.data
     if ev.kind == E.USER:
-        if data.get("internal") == "relevo":
+        if data.get("internal") in ("relevo", "compactar"):
             return ""
         who = "orq" if data.get("internal") else "persona"
         return f"{who}: {str(data.get('text') or '').strip()}"

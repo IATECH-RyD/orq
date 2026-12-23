@@ -316,7 +316,8 @@ async def test_ticket_gets_a_column_with_a_card_per_agent(repo, monkeypatch):
         assert isinstance(app.focused, AgentCard) and app.focused.agent_key == list(column.card_map)[0]
         await pilot.press("enter")
         await until(pilot, lambda: isinstance(app.screen, AgentDetailScreen))
-        await pilot.pause(1.2)
+        await until(pilot, lambda: "nuevo_1.txt" in str(app.screen.query_one("#agent-facts").render())
+                    and len(app.screen.query_one("#agent-log").lines) > 0)
         facts = str(app.screen.query_one("#agent-facts").render())
         assert "claude --resume" in facts and "nuevo_1.txt" in facts
         assert len(app.screen.query_one("#agent-log").lines) > 0
@@ -333,7 +334,8 @@ async def test_agents_show_while_they_work(repo, monkeypatch):
         await until(pilot, lambda: "T-001" in view.col_map and view.col_map["T-001"].card_map)
         column = view.col_map["T-001"]
         card = next(iter(column.card_map.values()))
-        await pilot.pause(1.2)
+        await until(pilot, lambda: card.has_class("lab-google") and column.has_class("st-live")
+                    and "investigador" in str(card.render()) and "neon" in str(card.render()), timeout=5)
         assert card.has_class("lab-google") and not card.has_class("done") and column.has_class("st-live")
         assert "investigador" in str(card.render()) and "neon" in str(card.render())
         await until(pilot, lambda: app.hub.mailbox.get("T-001").state == M.DONE, timeout=30)
@@ -347,9 +349,10 @@ async def test_maestro_box_expands_and_the_view_choice_is_remembered(repo):
         await pilot.press(*"hola")
         await pilot.press("enter")
         await until(pilot, lambda: MAESTRO_ID in app.hub.fleet.agents and app.hub.fleet.agents[MAESTRO_ID].state == F.IDLE)
-        await pilot.pause(1.3)
         view = app.query_one(SchemaView)
         box = app.query_one("#maestro-box")
+        await until(pilot, lambda: all(word in str(app.query_one("#maestro-summary").render())
+                                       for word in ("opus", "LISTO", "respuesta 1")))
         summary = str(app.query_one("#maestro-summary").render())
         assert "opus" in summary and "LISTO" in summary and "respuesta 1" in summary
         assert box.has_class("lab-anthropic") and not view.expanded

@@ -242,7 +242,8 @@ async def test_each_person_only_command_by_the_maestro_with_it_on_and_by_an_agen
         assert code == 2, command
         assert "de la persona" in capsys.readouterr().err
     # what it did shows in each ticket's history and decision, and in the trail
-    assert hub.mailbox.get("T-001").state == M.DONE and hub.mailbox.get("T-001").history[-1].by == pleno.BY
+    # approved, not closed: its work is not integrated yet
+    assert hub.mailbox.get("T-001").state == M.AWAITING_HUMAN and hub.mailbox.get("T-001").history[-1].by == pleno.BY
     assert hub.mailbox.get("T-002").history[-1].by == pleno.BY
     assert hub.mailbox.get("T-003").history[-1].by == pleno.BY
     answered = store.get("D-001")
@@ -623,7 +624,8 @@ async def test_the_maestro_sets_aside_a_major_finding_only_with_full_power(repo,
     await _deliver(hub, scheduler)
     ticket = hub.mailbox.get("T-001")
     ticket.verdicts = [{"reviewer": "agy:gemini-4-neon", "mode": "blind", "round": ticket.round, "verdict": "APPROVE",
-                        "findings": 1, "items": review.finding_items([{"severity": "major", "problem": "divide entre cero"}])}]
+                        "commit": ticket.delivered_commit, "findings": 1,
+                        "items": review.finding_items([{"severity": "major", "problem": "divide entre cero"}])}]
     hub.mailbox.save(ticket)
     maestro(monkeypatch)
     code, said = run("ticket", "resolve", "T-001", "1", "--why", "nunca recibe cero: lo valida la UI", "-C", str(repo))
@@ -1044,7 +1046,7 @@ IDENTITY = ("ORQ_MODE", "ORQ_ROLE", "ORQ_PROJECT", "ORQ_TICKET", "ORQ_AGENT", "O
 
 def _turned_off_during_the_gates(repo, monkeypatch, scheduler) -> None:
     """The integration gates run while the person switches full power off (from another process)."""
-    async def gate(ticket_id, name, command, where, timeout, on_wait=None):
+    async def gate(ticket_id, name, command, where, timeout, on_wait=None, **_):
         person(monkeypatch)
         assert cli.main(["piloto", "pleno", "off", "-C", str(repo)]) == 0
         return 0, "bien"

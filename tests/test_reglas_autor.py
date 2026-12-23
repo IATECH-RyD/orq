@@ -11,8 +11,9 @@ from pathlib import Path
 from conftest import git
 
 from orq.config import load_profile
-from orq.core import compuertas, context, maestro
+from orq.core import compuertas, context, maestro, models as M, rsi
 from orq.core.hub import Hub
+from orq.core.mailbox import Mailbox
 from orq.core.models import AgentReq, Ticket
 from orq.core.scheduler import Scheduler
 
@@ -99,6 +100,81 @@ def test_the_maestro_is_told_not_to_ask_authors_for_the_gates_nor_to_catch_up():
     assert "No le pidas ejecutar las compuertas del proyecto ni la batería completa" in flat
     assert "orq las pasa al entregar y al integrar" in flat
     assert "Tampoco le pidas poner la rama al día" in flat
+
+
+# -- context hygiene: what an agent reads stays in its conversation and is read again on every turn ----------------------
+
+OUTPUTS = ("de pruebas y órdenes ruidosas pide la salida breve (modo silencioso, solo el final o filtrada por lo que "
+           "buscas")
+
+
+def test_every_brief_asks_for_short_outputs_whatever_the_profile_and_the_engine(tmp_path):
+    ticket = Ticket(id="T-1", kind="implement", title="x", author=AgentReq(model="opus"))
+    profile = _profile(tmp_path)
+    for engine in ("claude", "agy", "codex", "ollama"):
+        brief = context.author_brief(ticket, profile, "wt", "orq/t-1", engine=engine)
+        assert OUTPUTS in brief
+        assert "no vuelques archivos ni registros enteros: lee el trozo que necesitas" in brief
+
+
+def _delivery(tmp_path: Path) -> str:
+    brief = context.author_brief(Ticket(id="T-1", kind="implement", title="x", author=AgentReq(model="opus")),
+                                 _profile(tmp_path), "wt", "orq/t-1")
+    return brief[brief.index("## Entrega"):]
+
+
+def test_the_delivery_asked_for_is_short_and_always_the_same_shape(tmp_path):
+    asked = _delivery(tmp_path)
+    titles = re.findall(r"^- `(## [^`]+)`", asked, re.M)
+    assert titles == ["## Qué hice", "## Comprobado", "## Sin verificar", "## Decisiones y pendientes", "## Lecciones"]
+    for text in ("unas 40 líneas como orientación", "2 o 3 líneas", "con cifras (comando y resultado)",
+                 "qué queda abierto", "quien toque esta zona después", "una línea de novedades",
+                 "No repitas el encargo ni describas el diff línea a línea", "No afirmes nada que no hayas comprobado"):
+        assert text in asked
+    assert f"la línea `{context.PERMISSION_MARK}`, va la primera, antes de los apartados" in asked
+
+
+def test_orq_still_reads_from_a_delivery_of_that_shape_what_it_read_before(tmp_path):
+    """The titles the brief asks for are the ones orq looks for: the lessons (orq rsi), what was left unchecked and
+    the permission mark, which counts only on the first line."""
+    lesson = "Las pruebas de texto del encargo se rompen al mover un título de sección."
+    titles = re.findall(r"^- `(## [^`]+)`", _delivery(tmp_path), re.M)
+    bodies = {"## Sin verificar": "- la suite entera no se ejecutó", "## Lecciones": f"- {lesson}"}
+    report = "\n\n".join(f"{t}\n{bodies.get(t, 'Algo.')}" for t in titles) + "\n"
+    assert context.unverified(report) == "la suite entera no se ejecutó"
+    assert context.blocked_by(report, []) is None
+    assert context.blocked_by(f"{context.PERMISSION_MARK} usar `npm` para probar\n\n{report}", []) == "usar `npm` para probar"
+    profile = _profile(tmp_path)
+    folder = profile.state_dir / "deliveries"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "T-007-autor-r0.md").write_text(report, encoding="utf-8")
+    Mailbox(profile.state_dir / "mailbox").create(Ticket(id="T-007", title="x", state=M.DONE))    # only closed ones count
+    assert [p.memory for p in rsi.lesson_proposals(profile)] == [f"Lección de T-007: {lesson}"]
+
+
+def test_the_maestro_is_told_to_batch_small_changes_and_to_check_with_bounded_queries():
+    flat = " ".join(maestro.INSTRUCTIONS.split())
+    for text in ("Varios cambios pequeños y relacionados (misma zona, mismo riesgo) van en un solo ticket, no uno por cambio",
+                 "compruébalo con consultas acotadas (el resumen de cambios, el archivo o la función clave, una búsqueda)",
+                 "no volcando diffs ni registros enteros",
+                 "para un cambio grande o de riesgo, encarga la auditoría y lee su veredicto"):
+        assert text in flat
+    # it says how to check for less, never to stop checking: rule 4 stands as it was
+    assert ("4. Lo que afirma un agente no es un hecho hasta que lo respalda una prueba: pide evidencia y compruébala."
+            in maestro.INSTRUCTIONS)
+
+
+def test_the_maestro_starts_cheap_too_on_research_and_on_reviews_of_small_changes_without_preferring_a_laboratory():
+    text = maestro.INSTRUCTIONS
+    rule = " ".join(text[text.index("\n3. "):text.index("\n4. ")].split())
+    cost = rule[rule.index("Coste:"):rule.index("{evaluation}")]
+    added = cost[cost.index("Lo mismo en research"):]
+    assert ("Lo mismo en research y en auditorías y revisiones de cambios pequeños fuera de rutas de riesgo: empieza por "
+            "el modelo más barato de ese laboratorio; el más capaz queda para informes o auditorías de cambios grandes o "
+            "de riesgo.") in added
+    for name in ("anthropic", "google", "openai", "claude", "opus", "sonnet", "haiku", "gemini", "carbon", "neon",
+                 "codex", "agy"):
+        assert name not in added.lower()
 
 
 # -- the list the author is told is the one the scheduler runs ----------------------------------------------------------

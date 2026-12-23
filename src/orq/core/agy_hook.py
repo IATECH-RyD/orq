@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 from ..adapters.base import MODE_MAESTRO, RunSpec
+from . import lanzamiento
 from .permissions import WAIT_S, Permissions
 
 HOOK_NAME = "orq-permisos"
@@ -106,12 +107,15 @@ def decide_author(payload: dict, conf: dict) -> dict | None:
     if project.decision == "deny":
         denials.record(state_dir, agent_id, name, _what(args), project.reason)
         return {"decision": "deny", "reason": project.reason}
-    if project.decision == "allow":
-        return {"decision": "allow"}
-    if project.decision != "ask" and (name != "run_command" or autopilot_in(state_dir)):
-        return None
     command = str(args.get("CommandLine") or "").strip()
     tool = "PowerShell" if sys.platform == "win32" else "Bash"
+    # neither a hook of the project nor agy's automatic mode says what an `orq lock run` may run: it needs the approval
+    # that ``Permissions.ask`` leaves (core/lanzamiento.py)
+    launch = name == "run_command" and lanzamiento.is_run(command, tool)
+    if project.decision == "allow" and not launch:
+        return {"decision": "allow"}
+    if project.decision != "ask" and not launch and (name != "run_command" or autopilot_in(state_dir)):
+        return None
     from .mailbox import DecisionStore
 
     permissions = Permissions(state_dir, DecisionStore(state_dir / "decisions"))
@@ -572,12 +576,15 @@ def decide(payload: dict, *, state_dir: Path, agent_id: str, model: str) -> dict
     person working with agy by hand; the deny rules of the adapter's settings still win. Measured on
     1.5.20: a hook that prints nothing leaves the call to agy, while ``{}`` denies it."""
     from .autopilot import autopilot_in
+    from .permissions import one_command
 
-    if autopilot_in(state_dir):
-        return None
     call = payload.get("toolCall") or {}
     name = str(call.get("name") or "")
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    shell = "PowerShell" if sys.platform == "win32" else "Bash"
+    launch = name == "run_command" and lanzamiento.is_run(str(args.get("CommandLine") or "").strip(), shell)
+    if autopilot_in(state_dir) and not launch:      # an `orq lock run` needs the approval ``Permissions.ask`` leaves
+        return None
     project_root = next((Path(w) for w in payload.get("workspacePaths") or []
                          if isinstance(w, str) and (Path(w) / ".claude").is_dir()), None)
     if project_root is not None:
@@ -591,10 +598,9 @@ def decide(payload: dict, *, state_dir: Path, agent_id: str, model: str) -> dict
         return {"decision": "allow"}
     if name == "run_command":
         command = str(args.get("CommandLine") or "").strip()
-        if _ROUTINE.match(command) and not _CHAIN.search(command):
+        if _ROUTINE.match(command) and not _CHAIN.search(command) and one_command(command, shell) and not launch:
             return {"decision": "allow"}
-        request = {"tool_name": "PowerShell" if sys.platform == "win32" else "Bash",
-                   "input": {"command": command}, "description": args.get("toolSummary") or ""}
+        request = {"tool_name": shell, "input": {"command": command}, "description": args.get("toolSummary") or ""}
     elif name in ("write_file", "edit_file"):
         path = args.get("TargetFile") or args.get("Path") or args.get("AbsolutePath") or ""
         if _plain_project_write(str(path), payload):

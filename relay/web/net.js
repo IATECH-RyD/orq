@@ -4,6 +4,7 @@
 // opened here: nothing about the session is believed unless it opened with the house key.
 
 import { S, apply, emit, on, setPhase, setLink, setSid, online } from './state.js';
+import { capEvents } from './actividad.js';
 import * as keys from './keys.js';
 import * as seal from './seal.js';
 import * as doors from './door.js';
@@ -826,7 +827,8 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     if (!S.has || !S.sid) return;
     const snapshot = {
       t: 'snapshot', v: VERSION, sid: S.sid, at: S.at, project: S.project, maestro: S.maestro,
-      conversation: { ...S.conversation, events: S.conversation.events.slice(-120) },
+      // as a picture of the computer: the last 120 and the messages before them (with no relay, this is all there is)
+      conversation: { ...S.conversation, events: capEvents(S.conversation.events, 180) },
       tickets: S.tickets, fleet: S.fleet, decisions: S.decisions, quota: S.quota, auto: S.auto, spend: S.spend, notice: S.notice, artifacts: S.artifactsMark,
     };
     keys.idbSet('last', { sid: S.sid, sessions: S.sessions, snapshot }).catch(() => {});

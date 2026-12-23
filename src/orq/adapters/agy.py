@@ -39,12 +39,14 @@ from ..core.kit import agy_command_rule  # noqa: E402
 # - deny wins over allow, and narrower patterns such as "command(git *)" did not match,
 #   so commands can be all on or all off, nothing in between.
 READONLY_SETTINGS = {"permissions": {"deny": ["command(*)", "write_file(*)"]}}
+#: what closes, approves, integrates or deletes is the person's: an author or a reviewer never runs it
+ORQ_DENY = [agy_command_rule(f"orq {command}*") for command in (*PERSON_ONLY, *AGENT_NEVER)]
 # Since 1.5.20 a PreToolUse hook can refuse case by case: a reader with orq's read-only hook
 # (core/agy_hook.install_reader) runs what only reads (dir, rg, git log...) like a Claude reviewer's Grep
 # and Glob. The hook refuses everything else; these rules are a second line for what must never run.
 READONLY_HOOK_SETTINGS = {"permissions": {"deny": ["write_file(*)", "edit_file(*)"] + [
     agy_command_rule(c) for c in ("git push*", "git commit*", "git reset*", "git checkout*", "rm *", "del *",
-                                  "Remove-Item*", "curl*", "Invoke-WebRequest*", "npm*", "pip*", "uv *")]}}
+                                  "Remove-Item*", "curl*", "Invoke-WebRequest*", "npm*", "pip*", "uv *")] + ORQ_DENY}}
 # Measured on agy 1.5.14 for an author in an orq worktree:
 # - with --mode accept-edits every command needs an allow rule, and on Windows a command that runs in
 #   PowerShell only matches a rule written exactly like it: "command(git *)" does not let `git status` run;
@@ -58,14 +60,14 @@ READONLY_HOOK_SETTINGS = {"permissions": {"deny": ["write_file(*)", "edit_file(*
 # nothing (the * is literal, there is no prefix match); "command(regex:^git push.*)" stops it, and wins over a
 # PreToolUse hook that allows. So every narrow rule is written as a regex (core/kit.py agy_command_rule).
 
-AUTHOR_DENY = [agy_command_rule(c) for c in ("git push*", "git merge*", "git rebase*", "git reset --hard*",
-                                              # what closes, approves, integrates or deletes is the person's
-                                              *(f"orq {command}*" for command in (*PERSON_ONLY, *AGENT_NEVER)))]
+AUTHOR_GIT_DENY = ("git push*", "git merge*", "git rebase*", "git reset --hard*")
+MAESTRO_GIT_DENY = ("git push*", "git reset --hard*")
+AUTHOR_DENY = [agy_command_rule(c) for c in AUTHOR_GIT_DENY] + ORQ_DENY
 #: the Maestro must be able to run `orq`, so its commands cannot be closed; only file writes are
 MAESTRO_SETTINGS = {"permissions": {"deny": ["write_file(*)"]}}
 #: a Maestro whose tools orq gates through its PreToolUse hook (core/agy_hook.py): writes and commands are
 #: asked to the person there; only what is never the Maestro's own stays closed here
-MAESTRO_ASK_SETTINGS = {"permissions": {"deny": [agy_command_rule(c) for c in ("git push*", "git reset --hard*")]}}
+MAESTRO_ASK_SETTINGS = {"permissions": {"deny": [agy_command_rule(c) for c in MAESTRO_GIT_DENY]}}
 
 
 class AgyAdapter:

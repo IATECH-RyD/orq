@@ -20,7 +20,7 @@ import urllib.request
 
 from ..core.events import Ev
 from .base import MODE_MAESTRO, MODE_READONLY, READ_TOOLS, WRITE_TOOLS, RunSpec
-from .claude import _SCRUB, MAESTRO_ALLOWED, ClaudeAdapter, ClaudeParser
+from .claude import _SCRUB, LOCK_RUN, MAESTRO_ALLOWED, ClaudeAdapter, ClaudeParser
 
 DEFAULT_URL = "http://localhost:11434"
 #: a local model has a small window and no use for subagents: the Maestro gets the plain list
@@ -143,7 +143,7 @@ class OllamaAdapter(ClaudeAdapter):
                 argv += ["--allowedTools", *spec.allowed_tools]
         elif spec.mode == MODE_MAESTRO:
             argv += ["--permission-mode", "dontAsk", "--tools", ",".join(LOCAL_MAESTRO_TOOLS)]
-            argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools]
+            argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools, "--disallowedTools", *LOCK_RUN]
         else:
             argv += ["--permission-mode", "acceptEdits", "--tools", ",".join(WRITE_TOOLS)]
             if spec.allowed_tools:

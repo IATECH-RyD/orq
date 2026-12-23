@@ -19,7 +19,6 @@ had to raise three of them by hand. Now:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import time
@@ -129,6 +128,15 @@ def spent(ticket: M.Ticket) -> tuple[float, int]:
     """Dollars and tokens the ticket's own runs spent (not its shadow reviewer's)."""
     own = [r for r in ticket.runs if r.role != SHADOW_ROLE]
     return (sum(r.cost_usd or 0 for r in own), sum((r.tokens_in or 0) + (r.tokens_out or 0) for r in own))
+
+
+def against(ticket: M.Ticket, limits: Limits, usd: float, used: int) -> str:
+    """What was spent against what may be spent, in one line (core/resultado.py)."""
+    b = of(ticket, limits)
+    out = f"coste: {_money(usd)}" + (f" de {_money(b.usd)} de presupuesto" if b.usd else " (sin límite en dólares)")
+    if b.tokens:
+        out += f"; {_tokens(used)} de {_tokens(b.tokens)}"
+    return out
 
 
 def view(ticket: M.Ticket, limits: Limits) -> dict:
@@ -334,12 +342,8 @@ def warn_maestro(hub, ticket: M.Ticket, b: Budget, usd: float, used: int, told: 
     maestro = getattr(hub, "maestro_session", None)
     if maestro is None or getattr(maestro, "run", None) is None:
         return False
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return False
     told.add(key)
-    loop.create_task(maestro.send(near_text(ticket, b, usd, used), internal="aviso"))
+    hub.avisos.add(near_text(ticket, b, usd, used))
     return True
 
 

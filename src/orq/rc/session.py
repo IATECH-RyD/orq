@@ -24,10 +24,13 @@ from . import VERSION, wake
 from .bridge import Bridge, Host
 from .devices import Book
 from .link import Channel, Link
-from .seal import House
+from .seal import House, HouseUnreadable
 
 #: ticket states the Maestro is told about when a ticket it created reaches them
 SETTLED = (M.AWAITING_HUMAN, M.ESCALATED, M.FAILED, M.DONE, M.PAUSED_QUOTA)
+
+#: after the house key could not be read, how long until it is asked for again
+KEY_RETRY_S = 2.0
 
 
 def session_id(pc: str, root: Path) -> str:
@@ -57,31 +60,53 @@ class Remote:
         self.bridge = Bridge(host, self.sid, send=self._send, put_file=self._put_file, redeclare=self._redeclare)
         self._told = ""
         #: the house key and this start's own key; both change when a phone is revoked
-        self._house = House.load()
+        # stamped before it is read: a save that lands in between is read again, not missed
         self._house_stamp = House.stamp()
+        self._house = House.load()
         self._boot = self._house.boot()
+        #: why the key could not be read the last time (empty: it could), and what of that was already said
+        self._key_trouble = self._trouble_told = ""
+        self._key_retry_at = 0.0
+        #: when the device list has to be told again because the key could not be read for it (0: not owed)
+        self._declare_at = 0.0
+        #: something may have been left unsent: once the key is read, the phones are sent a whole picture
+        self._picture_owed = False
 
     # -- what the bridge is given ------------------------------------------
 
-    def _keys(self) -> None:
+    def _keys(self) -> bool:
         """Follow the house key on disk: ``orq rc revoke`` changes it from another process, and from that
-        moment nothing may be closed with the old one."""
+        moment nothing may be closed with the old one. False while the file changed and cannot be read: the
+        change may be that revocation, so nothing is sent. The key in hand is only kept so as not to make one
+        up, and the file is asked for again a moment later."""
         stamp = House.stamp()
-        if stamp != self._house_stamp:
-            self._house_stamp = stamp
+        if stamp == self._house_stamp:
+            return True
+        if time.monotonic() < self._key_retry_at:
+            return False
+        try:
             house = House.load()
-            if house.kid != self._house.kid:
-                self._house, self._boot = house, house.boot()
+        except HouseUnreadable as exc:
+            # no hub.note here: this may run off the loop, and a note is itself sent to the phones
+            self._key_trouble = str(exc)
+            self._key_retry_at = time.monotonic() + KEY_RETRY_S
+            self._picture_owed = True
+            return False
+        if house.kid != self._house.kid:
+            self._house, self._boot = house, house.boot()
+        # last: another thread that sees this stamp must already find the key that goes with it
+        self._house_stamp, self._key_trouble = stamp, ""
+        return True
 
     def _send(self, to: str, message: dict) -> None:
-        if self.channel is not None:
-            self._keys()
+        if self.channel is not None and self._keys():
             self.channel.send(to, self._boot.envelope(self.sid, message))
 
     def _put_file(self, key: str, path: Path) -> str:
         """Upload a file sealed with the house key. Returns the name the relay knows it by, which changes
         with the key: what was sealed for a revoked phone is never served again."""
-        self._keys()
+        if not self._keys():
+            raise HouseUnreadable("la clave de la casa cambió y no se puede leer: no se manda nada hasta leerla")
         house = self._house
         # keyed with the house's key: the relay, which sees the size and about when, cannot try names against it
         sealed_key = house.file_name(key)
@@ -90,12 +115,21 @@ class Remote:
         return sealed_key
 
     def _redeclare(self) -> dict:
-        return self.channel.redeclare() if self.channel is not None else {}
+        if self.channel is None:
+            return {}
+        try:
+            return self.channel.redeclare()
+        except HouseUnreadable as exc:
+            # the bridge drops a failed declaration until the next reconnection: tick asks for it again
+            self._key_trouble = str(exc)
+            self._declare_at = time.monotonic() + KEY_RETRY_S
+            raise
 
     def _announce(self) -> tuple[dict, dict]:
         from .projects import is_home
 
         book, house = Book.load(), House.load()
+        self._key_trouble = ""              # read again: the next failure is said again
         devices = {"v": VERSION, **book.declared(house)}
         card = {"name": self.spec.name, "project": self.host.hub.profile.name}
         title = session_title(self.host.hub.profile)
@@ -124,6 +158,18 @@ class Remote:
             self.host.hub.note(f"Control remoto: {text}." + ("" if online else " orq sigue trabajando y reconecta solo."))
 
     def tick(self) -> None:
+        if self._key_trouble != self._trouble_told:
+            self._trouble_told = self._key_trouble
+            if self._trouble_told:
+                held = " Hasta leerla no se manda nada a los teléfonos." if self._picture_owed else ""
+                self.host.hub.note(f"Control remoto: {self._trouble_told}. orq lo vuelve a intentar.{held}")
+        # asked from here too: with nothing to send, nobody else would read the key again
+        if self._picture_owed and self._keys():
+            self._picture_owed = False
+            self.bridge.send_snapshot("*")
+        if self._declare_at and time.monotonic() >= self._declare_at:
+            self._declare_at = 0.0
+            self.bridge._spawn(self.bridge._redeclare())
         self.bridge.tick()
 
     def status(self) -> str:
@@ -239,18 +285,7 @@ class Session:
             self._states[ticket.id] = ticket.state
             if before is None or before == ticket.state or ticket.state not in SETTLED:
                 continue
-            if self._session is not None and ticket.created_by == "maestro":
-                note = ticket.history[-1].note if ticket.history else ""
-                self._spawn(self._aside(f"[aviso de orq] El ticket {ticket.id} («{ticket.title}») pasó a "
-                                        f"{ticket.state_label()}. {note} Consulta el detalle con `orq ticket show {ticket.id}`."))
-
-    async def _aside(self, text: str) -> None:
-        if self._session is None:
-            return
-        try:
-            await self._session.send(text, internal="aviso")
-        except LaunchRefused as exc:
-            self.hub.note(f"El Maestro no arrancó: {exc}")
+            self.hub.avisos.ticket_settled(ticket)
 
     def _write_fleet_file(self, now: float) -> None:
         """What ``orq status`` reads from another terminal (the Maestro uses it)."""
@@ -343,6 +378,7 @@ class Session:
             task.cancel()
         for task in list(self._jobs):
             task.cancel()
+        self.hub.avisos.close()
         try:
             await self.remote.stop()
         except Exception:

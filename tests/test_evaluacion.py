@@ -95,8 +95,20 @@ def test_cache_is_cheap_and_counted_the_way_each_cli_reports_it():
     assert neon.cost[0] == pytest.approx((0.3 + 0.015 + 0.135) * 0.85)
 
 
+def test_waiting_for_a_lock_is_not_time_of_whoever_waited():
+    waited = _run("autor", "claude", "opus", "high", 0, 60, cost=1.0)
+    waited.lock_wait_s = 45 * 60
+    over = _run("autor", "claude", "opus", "high", 5000, 1, cost=1.0)
+    over.lock_wait_s = 90                                   # measured by another clock: never under zero
+    t = Ticket(id="T-001", kind="implement", title="x", author=AgentReq(engine="claude", model="opus", role="autor"),
+               runs=[waited, over])
+    assert [r.minutes for r in ev.run_facts(t, usage={})] == [15, 0]
+    assert ev.ticket_cost(ev.ticket_facts(t, usage={}))[1] == 15
+
+
 def test_f1_a_claude_run_that_died_did_not_cost_nothing():
     assert ev.run_cost("claude", "opus", 0.0, False, 0, 0, 0, 0).high is None          # killed by a timeout, no cost reported
+    assert ev.run_cost("claude", "opus", 0.0, None, 0, 0, 0, 0).high is None           # nor one cut waiting for a lock
     assert ev.run_cost("claude", "opus", 1.25, True, 0, 0, 0, 0).as_list() == [1.25, 1.25]
     assert ev.run_cost("agy", "gpt-oss-120b-medium", 0.0, True, 10, 10, 0, 0).kinds == {"sin precio"}
     assert ev.run_cost("ollama", "qwen", 0.0, True, 10, 10, 0, 0).as_list() == [0.0, 0.0]
@@ -362,6 +374,26 @@ def test_the_evaluation_of_a_project_is_the_same_every_time(proyecto):
     assert calibration["pairs"] == 4 and calibration["agreement"] == 0.0 and calibration["bias"] == 1.0
     assert all(r["verdict"] in ("", "resumen: los veredictos van por banda") or r["verdict"].startswith("pocos")
                for r in first["cells"]["autor|codigo|todas"])
+
+
+def test_a_turn_cut_while_it_waited_for_a_lock_is_neither_a_failure_nor_a_success_of_its_author(proyecto):
+    profile = load_profile(proyecto)
+    box = Mailbox(profile.state_dir / "mailbox")
+
+    def opus() -> dict:
+        cells = ev.evaluate([profile], cut_off=LATER, usage={}).as_dict()["cells"]
+        return next(r for r in cells["autor|codigo|S"] if r["label"] == "claude:opus@high")
+
+    before = opus()
+    ticket = box.get("T-002")
+    cut = _run("autor", "claude", "opus", "high", 1900, 60, cost=0.5, rnd=0, ok=None)
+    cut.lock_wait_s = 3600
+    ticket.runs.append(cut)
+    box.save(ticket)
+    after = opus()
+    assert after["runs"] == before["runs"] + 1              # it is there, and changes nothing of how its author did
+    for same in ("n", "successes", "clean", "quality", "rework", "minutes", "failed_runs"):
+        assert after[same] == before[same], same
 
 
 def test_recent_tickets_are_shown_but_not_judged(proyecto):

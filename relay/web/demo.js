@@ -375,7 +375,8 @@ function demoPdf() {
  * which does not need the index does not wait for it).
  */
 // what the walk (relay/test/e2e/recorrido.mjs) reads and steers: files asked for, how long the index takes, how
-// many times the fingerprint was asked (`presence`), a fingerprint that fails, and a plan that changes under the person
+// many times the fingerprint was asked (`presence`), a fingerprint that fails, and a plan that changes under the person.
+// `ev(agent, kind, summary, data)` is set by the demo: the walk uses it to make something arrive when it wants it.
 export const demoLog = { files: [], indexWaitMs: 0, presence: 0, presenceFails: false, planChange: false };
 
 export function createDemo(variant) {
@@ -777,12 +778,19 @@ export function createDemo(variant) {
     ev('orq', 'status', text, { orq: true });
   }
 
+  demoLog.ev = ev;
+
   // -- the conversation so far ------------------------------------------------
+  // With one of everything the chat leaves to «Actividad»: what the Maestro ran, orq's notices to it, a message from
+  // another session and the Maestro's log (lines that start with «[registro]»).
 
   function past(ago, agentId, kind, summaryText, data = {}, parent = null) {
     D.conversation.events.push({ ts: t0 - ago, agent_id: agentId, kind, summary: summaryText, parent, data });
   }
 
+  past(5400, 'maestro', 'user', '', { text: 'Antes de empezar: ¿qué tiene ya el proyecto?' });
+  past(5380, 'maestro', 'text', '', { text: 'Hay poco y está ordenado:\n\n- La página de inicio y el registro con correo, ya publicados.\n- La base de datos, con las tablas de usuarios y de salas.\n- Pruebas unitarias y un recorrido en el navegador que pasan.\n\nFalta todo lo de reservar: el calendario, el cobro y los avisos.' });
+  past(5378, 'maestro', 'result', 'turno terminado', { ok: true });
   past(4300, 'maestro', 'user', '', { text: 'Quiero la primera versión de las reservas esta semana: calendario con horas libres, cobro con la pasarela en modo de pruebas y recordatorios por correo. ¿Cómo lo repartes?' });
   past(4280, 'maestro', 'text', '', { text: 'Lo parto en **tres tickets** que no se pisan, cada uno con un autor y un revisor de laboratorios distintos:\n\n| Ticket | Escribe | Revisa |\n| --- | --- | --- |\n| Calendario sin reservas dobles | neon (Google) | gpt-5.5 (OpenAI) |\n| Cobro con la pasarela | sonnet (Anthropic) | gpt-5.5 (OpenAI) |\n| Recordatorios por correo | flash (Google) | qwen local (Alibaba) |\n\nEl calendario y el cobro tocan la base de datos y sus migraciones, así que van **uno detrás de otro** con el cerrojo `db`. Los recordatorios pueden ir en paralelo.' });
   past(4260, 'maestro', 'tool_start', 'Bash orq ticket new --kind implement --title "Calendario de horas libres sin reservas dobles"', { id: 'tu_01', name: 'Bash', input: { command: 'orq ticket new --kind implement --title "Calendario de horas libres sin reservas dobles" --author agy:gemini-4-neon@high --review codex:gpt-5.5@high --lock db --gate lint --gate tests --gate e2e' } });
@@ -807,6 +815,14 @@ export function createDemo(variant) {
   past(679, 'maestro', 'tool_end', '', { id: 'tu_06', name: 'Bash', is_error: false, output: '3 agentes en marcha, 5 tickets abiertos' });
   past(640, 'orq', 'status', 'T-013: AUTOR. toma db', { orq: true });
   past(630, 'maestro', 'result', 'turno terminado', { ok: true });
+  past(430, 'maestro', 'user', '', { text: '[aviso de orq] T-013 lleva 4 min con el autor y T-014 está en revisión.', internal: 'aviso' });
+  past(428, 'maestro', 'tool_start', 'Bash orq ticket show T-014', { id: 'tu_08', name: 'Bash', input: { command: 'orq ticket show T-014' } });
+  past(427, 'maestro', 'tool_end', '', { id: 'tu_08', name: 'Bash', is_error: false, output: 'T-014 · REVISION · ronda 0' });
+  past(425, 'maestro', 'text', '', { text: '[registro] Miré T-014: sigue su revisión, sin nada que decidir.' });
+  past(424, 'maestro', 'result', 'turno terminado', { ok: true });
+  past(330, 'maestro', 'user', '', { text: '[mensaje de Inicio] El ordenador se reinicia mañana a las 8 por una actualización.', internal: 'aviso' });
+  past(326, 'maestro', 'text', '', { text: '[registro] Anoté el aviso de Inicio en la memoria del proyecto.\nAviso: **el ordenador se reinicia mañana a las 8**. Lo que esté trabajando sigue solo al volver; no tienes que hacer nada.' });
+  past(325, 'maestro', 'result', 'turno terminado', { ok: true });
   past(240, 'orq', 'status', 'T-012: TE ESPERA. veredicto APPROVE: 1 hallazgos, 1 con cita verificada', { orq: true });
   past(8, 'maestro', 'user', '', { text: '¿Cómo va todo? ¿Me toca decidir algo?' });
 
@@ -952,6 +968,7 @@ export function createDemo(variant) {
         history: [{ ts: now(), state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' }],
       });
       ev('maestro', 'tool_end', '', { id: 'tu_20', name: 'Bash', is_error: false, output: 'T-016 creado' });
+      ev('maestro', 'text', '', { text: '[registro] Encargué T-016: comparar las dos bases de datos antes del cobro.' });
       orqNote('T-016: EN COLA');
       dirty.add('tickets');
       setMaestro('LISTO', 'espera tu mensaje', false);

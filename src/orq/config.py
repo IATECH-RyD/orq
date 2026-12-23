@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -86,9 +88,15 @@ class MaestroSpec(BaseModel):
 class GateSpec(BaseModel):
     #: shell command, run in the worktree; {wt}, {root} and {base} (the ticket's starting commit) are replaced
     cmd: str
-    timeout_min: float = 30
+    #: orq cuts the gate here: several times what it takes on a loaded machine
+    timeout_min: float = 60
     ok_exit: list[int] = Field(default_factory=lambda: [0])
     needs: list[str] = Field(default_factory=list)
+    #: what orq runs once, with no model, when ``cmd`` fails (not when its time ran out): a whole command that
+    #: repeats what failed, with {wt}, {root} and {base} as ``cmd``. If it passes, the gate counts as passed and is
+    #: written down as unstable (core/reintento.py); empty: no retry. Changing it is the person's call
+    #: (core/perfil.py): one that checks nothing would empty the gate
+    retry_cmd: str = ""
     #: run on every implement ticket without being named (``--gate``)
     default: bool = False
     #: only when the change touches one of these globs (``**/*.cs``, ``tools/**``); empty: always
@@ -143,6 +151,22 @@ class Limits(BaseModel):
     #: where no window is known, the Maestro is handed over to a clean session at this many tokens read per
     #: call, so a Gemini Maestro is protected as a Claude one is; 0 turns it off
     context_compact_tokens: int = 500_000
+    #: an author's correction (a gate that failed, a reviewer's findings, notes after it delivered) starts in a clean
+    #: session with its brief and a handoff, instead of resuming its conversation, when the last call of its last run
+    #: read more than this many tokens (``RunRecord.context_tokens``); 0 = never (every correction resumes)
+    fresh_correction_at: int = 0
+    #: the minutes an agent spends in the queue of a lock (``orq lock reserve --wait``) do not count against the time
+    #: of its turn, up to these in all; past them the turn ends and its ticket goes back to the queue. 0 = the
+    #: fixed top (core/runner.py ``LOCK_WAIT_FIXED_MIN``): no turn is without end
+    lock_wait_max_min: float = Field(default=240, ge=0)
+
+    @field_validator("fresh_correction_at")
+    @classmethod
+    def _tokens_or_off(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError(f"fresh_correction_at: {value} no vale; son tokens de contexto por llamada (por ejemplo "
+                             "200000, por encima de lo que lee una sesión nueva), o 0 para no usarlo nunca")
+        return value
 
     @field_validator("budget_factor")
     @classmethod
@@ -178,7 +202,7 @@ class ContextSpec(BaseModel):
     #: glob of project files -> files to read when the ticket touches them
     paths: dict[str, list[str]] = Field(default_factory=dict)
     #: estimated size of a brief plus its reading list above which orq warns
-    warn_tokens: int = 6000
+    warn_tokens: int = 25_000
 
 
 class LocalSpec(BaseModel):
@@ -218,6 +242,14 @@ class WorktreeSpec(BaseModel):
     copy_files: list[str] = Field(default_factory=list)
     #: folders copied once so an engine does not rebuild them (Unity's Library/PackageCache)
     seed: list[str] = Field(default_factory=list)
+    #: where new work folders go (an absolute path, checked on loading: ``_worktrees_dir``); empty: in orq's state.
+    #: ``[worktrees] dir`` of the global configuration gives every project a subfolder of its own there
+    dir: str = ""
+    #: a closed ticket whose branch has commits the project's does not loses its folder (never the branch) this many
+    #: days after closing; 0: never by itself
+    keep_days: int = Field(default=7, ge=0)
+    #: with less free space than this on the disk of the work folders, no new one is prepared; 0: off
+    min_free_gb: float = Field(default=0, ge=0)
 
 
 class KitSpec(BaseModel):
@@ -345,6 +377,8 @@ class IntegrateSpec(BaseModel):
     risky_reviewers: int = 2
     #: branch that receives the work; empty: the one checked out in the project folder
     branch: str = ""
+    #: the longest subject the integration commit may have, checked when the integration is asked for; 0: no limit
+    subject_max: int = Field(default=0, ge=0)
     #: gates run on the squashed result, in a folder of its own, before the branch moves
     gates: list[str] = Field(default_factory=list)
     #: gates run in the project folder once the branch has moved (a closing pass, a build, installing it)
@@ -361,8 +395,9 @@ class IntegrateSpec(BaseModel):
     #: only when the change touches one of these globs (``Assets/**``); empty: always. A ticket that only
     #: touched documents needs nobody to copy a report and write a line
     agent_when: list[str] = Field(default_factory=list)
-    #: before its gates, a ticket's branch is put on top of the project's branch when that one moved (a rebase
-    #: that only happens if it applies cleanly; if not, the ticket stops with the files that clash)
+    #: before its gates, a ticket's branch is brought up to date when the project's branch moved: a linear one is
+    #: rebased on top of it; one that already has a merge, or whose rebase clashes, gets the project's branch merged
+    #: into it. Only if that clashes too does the ticket stop, with the files that clash (``Scheduler._catch_up``)
     catch_up: bool = True
     #: a cheaper agent for a small change (``claude:haiku``); empty: always ``agent``
     agent_small: str = ""
@@ -408,6 +443,14 @@ class EvaluacionSpec(BaseModel):
     #: rounds a shadow reviewer follows, from round 0 (0: every round). Most findings come in round 0; the
     #: later ones cost as much and add little to the measurement (in T-024, two thirds of the shadow's cost)
     sombra_rondas: int = 1
+
+
+class RsiSpec(BaseModel):
+    """``[rsi]``: what ``orq rsi`` reads besides what orq records."""
+
+    #: globs of the project's manuals: a lesson one of them already says is not proposed (besides what the profile
+    #: gives to read, CLAUDE.md and AGENTS.md)
+    manuals: list[str] = Field(default_factory=list)
 
 
 class NotifySpec(BaseModel):
@@ -459,10 +502,13 @@ class Profile(BaseModel):
     never_read: list[str] = Field(default_factory=lambda: list(DEFAULT_NEVER_READ))
     maestro: MaestroSpec | None = None
     maestro_must_read: list[str] = Field(default_factory=list)
-    #: ``[maestro] compact_at``: share of its window past which the Maestro is moved to a clean session with a
-    #: summary, in a pause with nothing running (a long session re-reads its whole context on every call);
+    #: ``[maestro] compact_at``: share of its window past which the Maestro is compacted (by its CLI, or into a clean
+    #: session with a summary), in a pause with nothing running (a long session re-reads its whole context on every call);
     #: 0: only when its CLI or orq's limit requires it
     maestro_compact_at: float = 0.0
+    #: ``[maestro] compact_tokens``: the same, by size: once its last call read more than this many tokens. Either of
+    #: the two is enough; 0: off
+    maestro_compact_tokens: int = Field(default=0, ge=0, strict=True)
     #: ``[maestro] answer_permissions``: the Maestro may answer the agents' permission requests (core/maestro_permits.py)
     maestro_answers_permissions: bool = False
     #: extra tool permissions for agents that write (Claude ``--allowedTools`` syntax)
@@ -481,6 +527,7 @@ class Profile(BaseModel):
     integrate: IntegrateSpec = Field(default_factory=IntegrateSpec)
     evaluacion: EvaluacionSpec = Field(default_factory=EvaluacionSpec)
     notify: NotifySpec = Field(default_factory=NotifySpec)
+    rsi: RsiSpec = Field(default_factory=RsiSpec)
     pleno: PlenoSpec = Field(default_factory=PlenoSpec)
     limits: Limits = Field(default_factory=Limits)
     #: models that ask for a second confirmation before each launch
@@ -491,10 +538,45 @@ class Profile(BaseModel):
     kit: KitSpec = Field(default_factory=KitSpec)
     #: named locks this project uses (unity, adb, phone, main...): a ticket that names one waits for it
     locks: list[str] = Field(default_factory=list)
+    #: ``[locks] per_launch``: those of them a ticket does not hold while it works: each command that needs one takes it
+    #: for as long as it runs (``orq lock run``, core/locks.py), and so does each gate that declares it
+    locks_per_launch: list[str] = Field(default_factory=list)
+    #: ``[locks] per_project``: more locks that are this project's alone, besides those of ``[integrate]`` (``own_locks``)
+    locks_per_project: list[str] = Field(default_factory=list)
     #: paths left out of the patch a reviewer reads (generated or binary-like files, such as Unity's
     #: .anim or .meta); they stay in the reviewer's copy of the commit
     review_exclude: list[str] = Field(default_factory=list)
     worktrees: WorktreeSpec = Field(default_factory=WorktreeSpec)
+
+    @field_validator("locks_per_launch", "locks_per_project")
+    @classmethod
+    def _lock_names(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(n.strip().lower() for n in value if n.strip()))
+
+    def held_locks(self, names: list[str]) -> list[str]:
+        """Of the locks a ticket names, those it holds while it works: not the ones taken by launch."""
+        return [n for n in names if n.strip().lower() not in self.locks_per_launch]
+
+    def own_locks(self) -> list[str]:
+        """The locks another project does not wait for: those of ``[integrate]``, which guard this repository's branch,
+        and ``[locks] per_project``. Not one that is a resource of the computer although the integration takes it too:
+        a known one (``MACHINE_LOCKS``) or one of ``[project] locks`` or ``per_launch`` (``main`` is a branch anyway)."""
+        shared = {*MACHINE_LOCKS, *(n.strip().lower() for n in [*self.locks, *self.locks_per_launch])} - {"main"}
+        taken = [n.strip().lower() for n in self.integrate.locks if n.strip()]
+        return list(dict.fromkeys([*self.locks_per_project, *(n for n in taken if n not in shared)]))
+
+    def own_lock_keys(self) -> list[str]:
+        """``own_locks`` as core/locks.py knows them: each with the repository it is of (``repository_key``)."""
+        from .core import locks
+
+        repository, shown = repository_key(self)
+        return [locks.key(name, repository, shown) for name in self.own_locks()]
+
+    def lock_keys(self, names: Iterable[str]) -> list[str]:
+        """The locks ``names`` are when this project says them (core/locks.py ``scoped``)."""
+        from .core import locks
+
+        return locks.scoped(names, self.own_lock_keys())
 
     @property
     def state_dir(self) -> Path:
@@ -607,6 +689,114 @@ def _global_raw() -> dict:
         return {}
 
 
+#: locks that are never of a single project unless ``[locks] per_project`` says so: what they guard is one per computer
+MACHINE_LOCKS = ("unity", "godot", "unreal", "adb", "phone", "gpu")
+
+
+def repository(folder: Path) -> tuple[Path, Path | None] | None:
+    """The git repository that contains ``folder``: its common folder, the same from every subfolder and every linked
+    worktree (what ``git rev-parse --git-common-dir`` says), and its main checkout, if it has one. None outside git."""
+    top = next((f for f in (folder, *folder.parents) if (f / ".git").exists()), None)
+    if top is None:
+        return None
+    try:
+        link = (top / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):       # a folder: this is the main checkout
+        return top / ".git", top
+    entry = Path(os.path.normpath(top / link.removeprefix("gitdir:").strip()))
+    if entry.parent.name != "worktrees":        # a submodule: a repository of its own
+        return entry, top
+    common = entry.parent.parent
+    return common, common.parent if common.name == ".git" and common.exists() else None
+
+
+def repository_key(profile: Profile) -> tuple[str, str]:
+    """The repository whose branch the locks of ``profile`` guard, and how its project is called. It goes by where the
+    repository is, not by the name of the profile: a profile in a subfolder and one of a linked worktree share its
+    branches, whatever they are called."""
+    found = repository(profile.root)
+    if found is None:
+        return paths.project_key(profile.root), profile.name
+    common, checkout = found
+    key = paths.project_key((common.parent if common.name == ".git" else common).resolve())
+    if checkout is None:                        # a bare one: named by its folder, or by the one that holds a ``.bare``
+        return key, common.parent.name if common.name.startswith(".") else common.name
+    if checkout == profile.root:
+        return key, profile.name
+    try:
+        return key, load_profile(checkout).name
+    except (OSError, ValueError):               # its orq.toml is half written: only the name is lost
+        return key, checkout.name
+
+
+#: minutes in the queue of a lock after which an entry goes up one class ([locks] aging_min, core/locks.py)
+LOCKS_AGING_MIN = 45.0
+
+
+def locks_aging_min() -> float:
+    """``[locks] aging_min`` of the person's own configuration, never of a project's: the queue is one for every
+    project on the computer. 0 turns it off."""
+    raw = _global_raw().get("locks", {})
+    value = raw.get("aging_min", LOCKS_AGING_MIN) if isinstance(raw, dict) else LOCKS_AGING_MIN
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    return float(value) if ok else LOCKS_AGING_MIN
+
+
+def _inside(folder: Path, parent: Path) -> bool:
+    a, b = os.path.normcase(os.path.realpath(folder)), os.path.normcase(os.path.realpath(parent))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
+def _worktrees_dir(value: str, root: Path) -> str:
+    """``[worktrees] dir`` once checked: absolute, somewhere orq can make folders, outside the project's repository and
+    outside any other work folder. ``ValueError`` (in Spanish) if not."""
+    def no(why: str) -> ValueError:
+        return ValueError(f"[worktrees] dir = {value!r}: {why}")
+
+    folder = Path(value)
+    if not folder.is_absolute():
+        raise no("tiene que ser una ruta absoluta")
+    if _inside(folder, root):
+        raise no(f"está dentro del repositorio del proyecto ({root}); pon una carpeta de fuera")
+    for part in (folder, *folder.parents):
+        try:
+            marker = (part / ".git").read_text(encoding="utf-8") if (part / ".git").is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            marker = ""
+        if marker.startswith("gitdir:") and "/worktrees/" in marker.replace("\\", "/"):
+            raise no(f"está dentro de otra carpeta de trabajo ({part})")
+    states = paths.data_dir() / "state"
+    if _inside(folder, states):
+        parts = Path(os.path.realpath(folder)).parts[len(Path(os.path.realpath(states)).parts):]
+        if len(parts) > 2 and parts[1] == "worktrees":
+            raise no("está dentro de otra carpeta de trabajo de orq")
+    existing = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    if existing is None or not existing.is_dir():
+        raise no("no se puede crear: " + ("no existe su disco" if existing is None else f"{existing} no es una carpeta"))
+    if existing != folder:
+        try:
+            os.rmdir(tempfile.mkdtemp(prefix=".orq-", dir=existing))     # that something can be made there
+        except OSError as exc:
+            raise no(f"no se puede crear ({exc.strerror or exc})") from None
+    return str(folder)
+
+
+def _worktrees_raw(raw: dict, root: Path, base: dict) -> dict:
+    """``[worktrees]`` of a profile, with the global configuration's ``dir``, ``keep_days`` and ``min_free_gb``."""
+    own, shared = raw.get("worktrees", {}), base.get("worktrees", {})
+    out = {**{k: shared[k] for k in ("keep_days", "min_free_gb") if k in shared},
+           **{k: v for k, v in own.items() if k != "copy"}, "copy_files": own.get("copy", [])}
+    where = str(own.get("dir") or "").strip()
+    if not where and str(shared.get("dir") or "").strip():
+        # one folder for every project, each in a subfolder named as its state is
+        where = str(shared["dir"]).strip()
+        if not Path(where).is_absolute():
+            raise ValueError(f"[worktrees] dir = {where!r} (configuración global): tiene que ser una ruta absoluta")
+        where = str(Path(where) / paths.project_key(root))
+    out["dir"] = _worktrees_dir(where, root) if where else ""
+    return out
+
+
 def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile:
     project = raw.get("project", {})
     maestro = {**base.get("maestro", {}), **raw.get("maestro", {})}
@@ -636,6 +826,7 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
         "maestro_must_read": maestro.get("must_read", []),
         "maestro_answers_permissions": bool(maestro.get("answer_permissions", False)),
         "maestro_compact_at": float(maestro.get("compact_at", 0.0) or 0.0),
+        "maestro_compact_tokens": maestro.get("compact_tokens", 0),
         "author_allowed_tools": agents.get("author_allowed_tools", []),
         "extra_tools": agents.get("extra_tools", []),
         "all_tools": bool(agents.get("all_tools", False)),
@@ -648,15 +839,20 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
         "integrate": raw.get("integrate", {}),
         "evaluacion": {**base.get("evaluacion", {}), **raw.get("evaluacion", {})},
         "pleno": {**base.get("pleno", {}), **raw.get("pleno", {})},
+        "rsi": {**base.get("rsi", {}), **raw.get("rsi", {})},
         "notify": notify,
         "limits": limits,
         "labs": {str(k): str(v) for k, v in declared.items()},
         "kit": raw.get("kit", {}),
         "review_exclude": list(raw.get("review", {}).get("exclude", [])),
-        "worktrees": {**{k: v for k, v in raw.get("worktrees", {}).items() if k != "copy"},
-                      "copy_files": raw.get("worktrees", {}).get("copy", [])},
+        "worktrees": _worktrees_raw(raw, root, base),
         "locks": list(raw.get("project", {}).get("locks", []) or raw.get("locks", {}).get("names", [])),
+        "locks_per_launch": raw.get("locks", {}).get("per_launch", []),
+        "locks_per_project": raw.get("locks", {}).get("per_project", []),
     }
+    if isinstance(data["locks_per_launch"], list):      # one of the project's locks too, without saying it twice
+        known = {str(n).strip().lower() for n in data["locks"]}
+        data["locks"] += [n for n in data["locks_per_launch"] if str(n).strip().lower() not in known]
     lab_table.declare(data["labs"])
     if "never_read" in project:
         data["never_read"] = list(DEFAULT_NEVER_READ) + [p for p in project["never_read"] if p not in DEFAULT_NEVER_READ]
@@ -746,14 +942,18 @@ name = "{name}"
 # memory_file = "docs/ORQ.md"        # memoria del proyecto dentro del repositorio; sin esto, vive fuera, con el estado de orq
 # never_read  = ["Logs/**"]          # rutas que ningun agente debe leer (se suman a las de por defecto)
 # locks = ["unity", "phone"]         # recursos que no se comparten: un ticket con --lock los espera y los toma
+#                                    # (salvo los de [locks] per_launch, mas abajo)
 # author_rules = ["..."]             # reglas de este proyecto que van en el encargo de todo autor
 # attachments_dir = ".orq-adjuntos"  # donde un autor deja capturas y GIF para ti; orq los recoge y no entran en git
 
 [maestro]
 # default   = "claude:opus@high"     # motor:modelo@esfuerzo para la primera vez; despues orq recuerda el ultimo que usaste
 # must_read = ["CONTRIBUTING.md"]    # lo que el Maestro lee antes de empezar
-# compact_at = 0.3                   # pasado este trozo de su ventana, y sin nada en marcha, el Maestro sigue en una
-#                                    # sesión limpia con un resumen: cada llamada lee mucho menos
+# compact_at = 0.3                   # pasado este trozo de su ventana, y sin nada en marcha, se compacta: Claude Code
+#                                    # su propia sesión; los demás siguen en una limpia con un resumen
+# compact_tokens = 250000            # lo mismo por tamaño: cuando su última llamada leyó más que estos tokens (mejor que
+#                                    # compact_at con ventanas enormes); basta una de las dos; 0 = apagado. Ponlo en al
+#                                    # menos el doble de lo que lee al empezar una sesión
 # answer_permissions = true          # el Maestro puede contestar los permisos que piden los agentes (nunca la red,
 #                                    # instalar, push, fuera de la carpeta del ticket, ajustes ni claves)
 
@@ -770,7 +970,7 @@ name = "{name}"
 # author   = ["docs/como-compilar.md"]        # quien escribe
 # reviewer = ["docs/criterios-revision.md"]   # quien revisa
 # research = []
-# warn_tokens = 6000                          # aviso si el encargo y su lectura pesan mas que esto
+# warn_tokens = 25000                         # aviso si el encargo y su lectura pesan mas que esto
 # [context.roles]
 # auditor = ["docs/seguridad.md"]             # por nombre de rol
 # [context.paths]
@@ -803,8 +1003,17 @@ stall_minutes = 10
 # context_compact_at = 0.85          # relevo automatico a una sesion limpia (modelos que no compactan solos)
 # context_windows = {{ "gemini-4-neon" = 1000000 }}   # ventana de los modelos cuya CLI no la dice (agy)
 # context_compact_tokens = 500000    # sin ventana conocida: relevo al leer tantos tokens por llamada
+# fresh_correction_at = 200000       # un autor que ya entregó corrige en una sesión limpia (su encargo y un relevo de
+#                                    # lo que hay en su rama) si su ultima llamada leia mas que esto; 0: siempre reanuda.
+#                                    # Ponlo por encima de lo que lee una sesión nueva
+# lock_wait_max_min = 240            # lo que un agente espera en la cola de un cerrojo no cuenta en el tiempo de su turno,
+#                                    # hasta estos minutos; pasados, el turno acaba y el ticket vuelve a la cola. 0: 240, el
+#                                    # maximo fijo. Solo por cerrojos declarados (del perfil, del ticket o sus compuertas)
+#                                    # ([locks] aging_min, cuanto se espera antes de subir de clase, va en el config.toml
+#                                    # de orq: la cola es la misma para todos los proyectos)
 # ticket_budget_usd = 15             # lo que puede gastar un ticket antes de que decidas si sigue (--budget)
-# ticket_budget_tokens = 5000000     # lo mismo en tokens, para los motores que no dan coste (agy)
+# ticket_budget_tokens = 50000000    # lo mismo en tokens, para los motores que no dan coste (agy). La suma de todas las
+#                                    # llamadas incluye la caché (en Claude; agy no la cuenta): crece muy deprisa
 # budget_factor = {{ S = 1, M = 2, L = 3 }}   # esos dos, por la dificultad del ticket (declarada o la previa de orq)
 # maestro_budget_max = 3             # el Maestro sube un presupuesto hasta tantas veces el del ticket; mas, tu
 
@@ -813,12 +1022,27 @@ stall_minutes = 10
 # {{base}} es el commit de partida del ticket.
 # [gates.tests]
 # cmd = "npm test"
-# timeout_min = 20
+# retry_cmd = "npm test"             # si cmd falla (no por tiempo), orq lo ejecuta una vez antes de devolver el ticket
+#                                    # a su autor; si pasa, sigue y queda marcada como inestable. Orden entera, la que
+#                                    # repita lo fallido (o todo). Cambiarla la decide la persona
+#                                    # pytest: cmd = "pytest --cache-clear"  retry_cmd = "pytest --lf"
+#                                    # (con --lf, cmd sin -x ni --maxfail: si corta al primer fallo, lo que no
+#                                    # llego a correr no se prueba; en ese caso repite la orden entera)
+# timeout_min = 60                   # 60 por defecto; pon varias veces lo que tarda con la máquina cargada
 # default = true                     # corre en todo ticket implement sin nombrarla con --gate
 # when = ["src/**"]                  # solo si el cambio toca estas rutas
 # locks = ["unity"]                  # cerrojos que toma mientras corre, y solo si corre (una que abre el editor)
 # reusable = false                   # con [integrate] reuse_gates: si su paso vale por otro sobre el mismo contenido
 #                                    # (por defecto si, salvo las que declaran locks o needs)
+
+# Cerrojos por lanzamiento: el ticket que los nombra con --lock no los retiene mientras trabaja. Los toma cada orden que
+# los usa, solo mientras corre: el autor la envuelve en «orq lock run --name unity -- <orden>», y una compuerta o un paso
+# de cierre los declara en su locks. Quien no este en la lista se retiene durante todo el ticket, como siempre.
+# [locks]
+# per_launch = ["unity"]
+# per_project = ["entrega"]          # cerrojos solo de este proyecto: el mismo nombre en otro no hace esperar. Los de
+#                                    # [integrate] locks ya lo son, salvo los recursos del ordenador (unity, adb, phone...
+#                                    # y los de [project] locks)
 
 # Integrar un ticket aprobado en la rama del proyecto (orq ticket integrate).
 # [integrate]
@@ -827,8 +1051,10 @@ stall_minutes = 10
 # risky = ["src/nucleo/**"]          # con by = "maestro": aqui hacen falta dos revisores que aprueben (risky_reviewers)
 # push = true                        # publica la rama cuando los pasos de cierre pasan (git push, nunca forzado)
 # gates = ["tests"]                  # sobre el commit fusionado, en una carpeta aparte, antes de mover la rama
+# subject_max = 72                   # largo maximo del asunto del commit; se comprueba al pedir la integracion (0: sin tope)
 # after = ["build"]                  # en la carpeta del proyecto, con la rama ya movida
-# locks = ["main"]                   # durante toda la integracion; los de cada compuerta, en [gates.X] locks
+# locks = ["main"]                   # durante toda la integracion, tambien si es por lanzamiento; los de cada
+#                                    # compuerta, en [gates.X] locks. main es de este proyecto: el de otro no lo espera
 # agent = "claude:sonnet@medium"     # agente de cierre en la carpeta del proyecto (brief = "...")
 # agent_when = ["Assets/**"]         # sin agente si el cambio no toca estas rutas
 # agent_small = "claude:haiku"       # para un cambio pequeno (small_files = 3, small_lines = 80)
@@ -852,6 +1078,11 @@ stall_minutes = 10
 #   ["agy:gemini-4-carbon@high", "agy:gemini-4-neon@high", "agy:gemini-4-neon@medium", "agy:gemini-4-hydrogen@high", "agy:gemini-4-hydrogen@medium"],
 # ]
 
+# Lecciones de los autores (orq rsi): no propone la que ya este en la memoria, en lo que el perfil manda leer,
+# en CLAUDE.md o AGENTS.md, ni en estos manuales.
+# [rsi]
+# manuals = ["docs/manual/**/*.md"]
+
 # Avisos fuera de la pantalla cuando algo te espera. Nada se envia si no pones adonde.
 # [notify]
 # url = "https://ntfy.mi-servidor.example/orq"   # un POST al estilo ntfy
@@ -862,6 +1093,11 @@ stall_minutes = 10
 # [worktrees]
 # link = [".claude/relevo"]          # carpetas compartidas con el checkout principal
 # seed = ["Library/PackageCache"]    # carpetas copiadas una vez para que el motor no las rehaga
+# dir = "D:/orq-worktrees/mi-proyecto"  # donde van las carpetas nuevas (ruta absoluta, fuera del repositorio); sin esto,
+#                                    # con el estado de orq. Las que ya existen no se mueven
+# keep_days = 7                      # al cerrar un ticket con commits sin integrar, su carpeta (la rama no) se borra
+#                                    # pasados estos dias; 0: nunca sola
+# min_free_gb = 20                   # con menos espacio libre que esto no se preparan carpetas nuevas (0: apagado)
 
 # [review]
 # exclude = ["**/*.meta"]            # archivos generados que no van en el parche que lee un revisor

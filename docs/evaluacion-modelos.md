@@ -30,6 +30,11 @@ La tabla imprime el método, su huella y la fecha de corte (`método v3 (<huella
 huella es un hash de las fórmulas, los umbrales y los precios. Con la misma huella, los mismos tickets y el
 mismo corte, dos tablas son idénticas.
 
+Cada ejecución guarda también cuánto leía su última llamada (`context_tokens`, cuando su motor lo dice) y si fue
+una corrección del autor en sesión limpia (`fresh`, `[limits] fresh_correction_at`). La ficha de `retro.jsonl`
+lo repite (`fresh_corrections` y cada ejecución). El método v3 aún no lo usa. Sirve para comparar después qué
+cuesta y cómo sale corregir en limpio frente a reanudar.
+
 La ambigüedad no desaparece; queda en un solo sitio y a la vista: en cómo un ticket se convierte en hechos. Por
 eso cada hecho que antes era una interpretación ahora se pide explícitamente (motivo de cancelación, `--fixes`,
 dificultad declarada).
@@ -113,7 +118,8 @@ riesgo sus instrucciones le piden el primer escalón de un modelo más barato qu
 (Sonnet alto, Neon alto); el modelo más capaz queda para L, esas rutas o un intento barato que falló.
 `orq ticket new` se lo recuerda si pide ese modelo, con cualquier esfuerzo (con el coste por éxito de ambos cuando
 la tabla los tiene), sin cambiar nada. La exploración sigue igual: parte de lo que se pidió y baja un escalón; el
-rescate vuelve a lo pedido.
+rescate vuelve a lo pedido. Desde T-059, en `research` y en auditorías y revisiones de cambios pequeños fuera de rutas
+de riesgo sus instrucciones le piden además el modelo más barato del laboratorio (sin recordatorio al crear).
 
 **Cuándo se explora un ticket.** Al crearlo, si se cumple todo:
 
@@ -226,7 +232,7 @@ con `orq examen registrar`.
 | Motor | Coste | Tipo |
 |---|---|---|
 | Claude | Lo que informa el CLI | `real` |
-| Claude, ejecución fallida sin coste informado | Al menos 0 $, sin cota superior | `incompleto` (se muestra `≥`) |
+| Claude, ejecución fallida (o cortada esperando un cerrojo) sin coste informado | Al menos 0 $, sin cota superior | `incompleto` (se muestra `≥`) |
 | agy | (lectura sin caché × precio + caché × precio de caché + (escrito + razonamiento) × precio de escritura), con su banda: ±15 % si el precio tiene varias fuentes, ±30 % si tiene una | `estimado` |
 | agy, modelo sin precio | Sin cota superior | `sin precio` |
 | Ollama | 0 | `local` |
@@ -317,6 +323,10 @@ Para cada configuración en su casilla (papel × tipo de trabajo × banda):
 - **tasa de éxito limpio** sobre los tickets maduros, con su **intervalo de Wilson al 90 %**;
 - calidad media, correcciones medias, ejecuciones fallidas, minutos, WT y coste por éxito limpio.
 
+Los **minutos** de una ejecución no incluyen lo que esperó en la cola de un cerrojo (`RunRecord.lock_wait_s`):
+esperar a Unity no es lentitud del modelo. Un turno cortado por esperar demasiado un cerrojo (`ok` sin valor) no
+cuenta como fallo ni como éxito. Es un parámetro del método (`minutes_without_lock_wait`), así que cambia la huella.
+
 Reglas:
 
 1. Menos de **3** tickets maduros → «pocos datos».
@@ -366,7 +376,7 @@ Así el sesgo del Maestro es un dato más que se puede ver, y no entra en la tab
   paralelo.
 - **Hay pocos datos, y además recientes.** Un ticket madura 14 días después de cerrarse: en un proyecto que
   empieza, la tabla solo describe hasta entonces.
-- **El modelo detrás de un alias puede cambiar** (`opus` hoy es Opus 5.5). Para separar épocas: `--desde`.
+- **El modelo detrás de un alias puede cambiar** (`orq models` dice qué versión respondió la última vez a cada uno). Para separar épocas: `--desde`.
 
 ## Por dónde seguiría (v3 y después)
 

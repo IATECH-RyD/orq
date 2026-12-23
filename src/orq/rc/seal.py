@@ -20,7 +20,9 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,15 +30,25 @@ from typing import BinaryIO
 
 from .. import paths
 from ..core.mailbox import atomic_write_text
+from .link import LinkError
 
 #: clear bytes in each piece of a sealed file
 CHUNK = 1024 * 1024
 MAGIC = b"ORQF2\n"
 TAG = 16
 
+#: how many times the house key is read while the disk says no, and the first wait between two tries
+READ_ATTEMPTS = 5
+READ_WAIT_S = 0.03
+
 
 class Unsealed(Exception):
     """Something sealed did not open: wrong key, wrong context, or tampered with."""
+
+
+class HouseUnreadable(LinkError, ValueError):
+    """The house key is there and cannot be had, and nothing was written over it. A ``LinkError`` and a
+    ``ValueError``: whoever starts the remote control, and the command line, show it as it is."""
 
 
 def b64u(data: bytes) -> str:
@@ -95,14 +107,46 @@ class House:
 
     @classmethod
     def load(cls) -> "House":
+        """The house key on disk; a new one only when there is no file. A read that fails is tried again and
+        then said (``HouseUnreadable``), never answered with another key: the paired phones would stop opening
+        what the computer sends. A file that holds no key is set aside, not written over."""
+        path = cls.path()
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                data = path.read_bytes()
+                break
+            except FileNotFoundError:
+                return cls.rotate()
+            except OSError as exc:      # on Windows, a read that meets another process's rename
+                if attempt == READ_ATTEMPTS - 1:
+                    raise HouseUnreadable(f"no se pudo leer la clave de la casa ({path}): {exc.strerror or exc}. "
+                                          "No se ha cambiado ni escrito nada") from exc
+                time.sleep(READ_WAIT_S * (attempt + 1))
         try:
-            raw = json.loads(cls.path().read_text(encoding="utf-8"))
+            raw = json.loads(data.decode("utf-8"))
             house = cls(kid=str(raw["kid"]), key=unb64u(str(raw["key"])))
             if len(house.key) == 32 and len(house.kid) == 8:
                 return house
-        except (OSError, ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError):
             pass
+        cls._set_aside(path)
         return cls.rotate()
+
+    @staticmethod
+    def _set_aside(path: Path) -> None:
+        """Keep a file that holds no key under another name, one that nothing else has."""
+        name = f"{path.name}.roto-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            aside, n = path.with_name(name), 1
+            while aside.exists():
+                n += 1
+                aside = path.with_name(f"{name}-{n}")
+            path.rename(aside)
+        except OSError as exc:
+            raise HouseUnreadable(f"la clave de la casa ({path}) no se puede entender y no se pudo apartar: "
+                                  f"{exc.strerror or exc}. No se ha cambiado ni escrito nada") from exc
+        print(f"orq: {path} no tenía una clave de la casa legible; queda apartado como {aside.name} "
+              "y se crea una clave nueva.", file=sys.stderr)
 
     @classmethod
     def rotate(cls) -> "House":
@@ -118,11 +162,14 @@ class House:
         return house
 
     @classmethod
-    def stamp(cls) -> float:
+    def stamp(cls) -> tuple[int, int, int]:
+        """What tells one save of the key from another. The time alone does not: the file clock moves in steps
+        of some milliseconds. Every save is a new file renamed over the old one, so its id changes."""
         try:
-            return cls.path().stat().st_mtime
+            stat = cls.path().stat()
         except OSError:
-            return 0.0
+            return 0, 0, 0
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
     def wrap(self, pc: str, dev: str, device_key_: bytes) -> str:
         """The house key for one phone, closed with that phone's key."""

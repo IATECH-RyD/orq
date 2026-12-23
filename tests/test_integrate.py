@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 from conftest import fake_argv, git
 
 from orq import cli
@@ -115,11 +116,11 @@ async def test_a_failing_closing_step_keeps_the_work_integrated_and_only_that_st
 async def test_a_conflict_with_the_branch_says_who_must_fix_it(repo):
     hub, scheduler = _approved(repo)
     await _deliver(hub, scheduler)
+    cli.main(["ticket", "integrate", "T-001", "-C", str(repo)])     # asked for while it still fits
     (repo / "nuevo_1.txt").write_text("otra cosa en main\n", encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "main se movió")
     before = git(repo, "rev-parse", "HEAD")
-    cli.main(["ticket", "integrate", "T-001", "-C", str(repo)])
     await scheduler._guard("T-001")
     final = hub.mailbox.get("T-001")
     assert final.state == M.AWAITING_HUMAN and "choca con main" in final.history[-1].note and "nuevo_1.txt" in final.history[-1].note
@@ -372,7 +373,8 @@ def test_the_maestro_is_told_who_integrates_and_who_pushes(repo):
 def _reviewed(hub: Hub, ticket_id: str = "T-001", *, findings: int = 0, reviewers: tuple[str, ...] = ("agy:gemini-4-neon",)) -> None:
     """What a reviewer from another laboratory leaves on a ticket it approved."""
     ticket = hub.mailbox.get(ticket_id)
-    ticket.verdicts = [{"reviewer": r, "mode": "blind", "round": ticket.round, "verdict": "APPROVE", "findings": findings}
+    ticket.verdicts = [{"reviewer": r, "mode": "blind", "round": ticket.round, "verdict": "APPROVE", "findings": findings,
+                        "commit": ticket.delivered_commit}
                        for r in reviewers]
     hub.mailbox.save(ticket)
 
@@ -485,7 +487,7 @@ async def test_only_an_open_blocker_or_major_stops_the_maestro_and_it_may_set_as
     found = [{"severity": "minor", "file": "a.py", "line": 3, "problem": "errata en un comentario"},
              {"severity": "major", "file": "b.py", "line": 9, "problem": "divide entre cero"}]
     ticket.verdicts = [{"reviewer": "agy:gemini-4-neon", "mode": "blind", "round": ticket.round, "verdict": "APPROVE",
-                        "findings": 2, "items": review.finding_items(found)}]
+                        "commit": ticket.delivered_commit, "findings": 2, "items": review.finding_items(found)}]
     hub.mailbox.save(ticket)
     monkeypatch.setenv("ORQ_MODE", "maestro")
 
@@ -627,3 +629,65 @@ async def test_approving_an_escalated_ticket_with_a_branch_points_to_integrate_i
     git(repo, "branch", "-q", "-D", "orq/t-001")
     assert cli.main(["ticket", "approve", "T-001", "-C", str(repo)]) == 0
     assert hub.mailbox.get("T-001").state == M.DONE
+
+
+# -- what would fail is told when the integration is asked for, not when its turn comes ---------------------------
+
+def _refusal_of(repo: Path, *extra: str) -> str:
+    try:
+        cli.main(["ticket", "integrate", "T-001", *extra, "-C", str(repo)])
+    except SystemExit as exc:
+        return str(exc.code)
+    return ""
+
+
+def _commit_msg_hook(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    hook = folder / "commit-msg"
+    hook.write_text('#!/bin/sh\ns=$(head -n 1 "$1")\nif [ ${#s} -gt 100 ]; then echo "asunto de ${#s}: el tope es 100"; '
+                    'exit 1; fi\n', encoding="utf-8", newline="\n")
+    hook.chmod(0o755)
+
+
+async def test_a_branch_that_clashes_is_refused_when_asked_for_and_nothing_changes(repo):
+    hub, scheduler = _approved(repo)
+    await _deliver(hub, scheduler)
+    (repo / "nuevo_1.txt").write_text("otra cosa en main\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "main se movió")
+    before, kept = git(repo, "rev-parse", "HEAD"), hub.mailbox.get("T-001")
+    said = _refusal_of(repo)
+    assert "choca con main" in said and "nuevo_1.txt" in said and "orq ticket requeue T-001" in said
+    now = hub.mailbox.get("T-001")
+    assert now.state == M.AWAITING_HUMAN and not now.merge_requested and now.history == kept.history
+    assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain", "-uno") == ""
+
+
+@pytest.mark.parametrize("hooks_path", ["", ".ganchos"])
+async def test_a_message_the_commit_msg_hook_refuses_is_refused_when_asked_for(repo, hooks_path):
+    hub, scheduler = _approved(repo)
+    await _deliver(hub, scheduler)
+    if hooks_path:
+        git(repo, "config", "core.hooksPath", hooks_path)
+    _commit_msg_hook(repo / (hooks_path or ".git/hooks"))
+    head = git(repo, "rev-parse", "HEAD")
+    said = _refusal_of(repo, "--message", "feat: " + "a" * 100)
+    assert "commit-msg" in said and "el tope es 100" in said and "--message" in said
+    assert not hub.mailbox.get("T-001").merge_requested and git(repo, "rev-parse", "HEAD") == head
+    assert _refusal_of(repo, "--message", "feat: corto") == ""
+    assert hub.mailbox.get("T-001").merge_requested
+
+
+async def test_without_a_hook_any_message_passes_and_subject_max_limits_it(repo):
+    hub, scheduler = _approved(repo)
+    await _deliver(hub, scheduler)
+    assert _refusal_of(repo, "--message", "a" * 150) == ""
+
+
+async def test_subject_max_of_the_profile_is_checked_when_asked_for(repo):
+    hub, scheduler = _approved(repo, "[integrate]\nsubject_max = 72\n")
+    await _deliver(hub, scheduler)
+    said = _refusal_of(repo, "--message", "a" * 80)
+    assert "80 caracteres" in said and "subject_max es 72" in said
+    assert not hub.mailbox.get("T-001").merge_requested
+    assert _refusal_of(repo, "--message", "a" * 72) == ""

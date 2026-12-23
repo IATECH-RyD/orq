@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,13 +34,16 @@ def agy_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for an agy orq starts: ``base`` (by default this process's) with agy's own updater off."""
     return {**(os.environ if base is None else base), **AGY_NO_AUTO_UPDATE}
 
-#: Claude Code has no command that lists models; these are its documented aliases.
+#: Claude Code has no command that lists models; these are its documented aliases. No version is written here: the one
+#: an alias shows is that of the last model orq saw answer it (served_claude_models)
 CLAUDE_MODELS: list[tuple[str, str]] = [
-    ("fable", "Claude Fable 5.2"),
-    ("opus", "Claude Opus 5.5"),
-    ("sonnet", "Claude Sonnet 5.5"),
-    ("haiku", "Claude Haiku 5.5"),
+    ("fable", "Claude Fable"),
+    ("opus", "Claude Opus"),
+    ("sonnet", "Claude Sonnet"),
+    ("haiku", "Claude Haiku"),
 ]
+#: ``claude-sonnet-5-6``, ``claude-haiku-5-5-20260101``, ``claude-opus-5-6[1m]``: the family and the version of a full id
+_CLAUDE_ID = re.compile(r"^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?!\d)")
 
 _EFFORT_SUFFIX = re.compile(r"^(?P<family>.+)-(?P<effort>low|medium|high|xhigh|max)$")
 _EFFORT_END = re.compile(r"-(low|medium|high|xhigh|max)$")
@@ -104,7 +109,112 @@ def group_agy(models: list[tuple[str, str]]) -> list[ModelChoice]:
 
 
 def claude_choices() -> list[ModelChoice]:
-    return [ModelChoice("claude", m, label, list(EFFORTS)) for m, label in CLAUDE_MODELS]
+    seen = served_claude_models()
+    return [ModelChoice("claude", m, f"{label} {seen[m]}" if m in seen else label, list(EFFORTS))
+            for m, label in CLAUDE_MODELS]
+
+
+def _claude_file():
+    return paths.data_dir() / "cache" / "claude-models.json"
+
+
+def _claude_seen() -> dict:
+    """``{"seen": {alias: {"id", "ts"}}, "scanned": ts}`` as kept in orq's data folder."""
+    try:
+        data = json.loads(_claude_file().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("seen", {}), dict):
+            return {"seen": data.get("seen", {}), "scanned": float(data.get("scanned") or 0)}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"seen": {}, "scanned": 0.0}
+
+
+def _keep_claude(data: dict) -> None:
+    from .mailbox import atomic_write_text
+
+    try:
+        _claude_file().parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(_claude_file(), json.dumps(data))
+    except OSError:
+        pass                        # a label is never worth stopping anything for
+
+
+def _note_claude(data: dict, alias: str, model_id: str, ts: float) -> bool:
+    """Put into ``data`` that ``model_id`` answered ``alias`` at ``ts``, when it says something newer: a run that
+    asked for a full id, or for another family, says nothing about what an alias serves."""
+    found = _CLAUDE_ID.match(model_id or "")
+    if alias not in [m for m, _ in CLAUDE_MODELS] or not found or found[1] != alias:
+        return False
+    if ts < float((data["seen"].get(alias) or {}).get("ts") or 0):
+        return False
+    data["seen"][alias] = {"id": model_id, "ts": ts}
+    return True
+
+
+def record_claude_model(alias: str, model_id: str, ts: float | None = None) -> None:
+    """A run that asked for ``alias`` reported ``model_id`` as its model."""
+    data = _claude_seen()
+    if _note_claude(data, alias, model_id, time.time() if ts is None else ts):
+        _keep_claude(data)
+
+
+def _init_model(log) -> str:
+    """The model of the last ``system/init`` event of a run's raw log (a resumed run appends to it)."""
+    model = ""
+    with log.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if '"init"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "system" and obj.get("subtype") == "init":
+                model = str(obj.get("model") or model)
+    return model
+
+
+def _scan_claude_runs(data: dict) -> None:
+    """What the runs accounted since the last look say: their alias from the usage record, the model that answered
+    from the run's own log. Both are local: nothing is launched and nothing goes to the network."""
+    db = paths.data_dir() / "usage.sqlite"
+    if not db.is_file():
+        return
+    names = [m for m, _ in CLAUDE_MODELS]
+    conn = sqlite3.connect(db, timeout=5)
+    try:
+        rows = conn.execute(
+            f"SELECT ts, agent_id, model FROM runs WHERE engine = 'claude' AND ok = 1 AND ts > ? AND model IN "
+            f"({', '.join('?' for _ in names)}) ORDER BY ts DESC LIMIT 200", (data["scanned"], *names)).fetchall()
+    finally:
+        conn.close()
+    done: set[str] = set()
+    for ts, agent_id, alias in rows:
+        if alias in done or not agent_id:
+            continue                # only the newest run of each alias counts
+        logs = paths.data_dir().glob(f"state/*/logs/runs/{glob.escape(str(agent_id))}.ndjson")
+        for log in sorted(logs, key=lambda p: abs(p.stat().st_mtime - ts)):
+            if _note_claude(data, alias, _init_model(log), ts):
+                done.add(alias)
+                break
+    if rows:
+        data["scanned"] = max(row[0] for row in rows)
+        _keep_claude(data)
+
+
+def served_claude_models() -> dict[str, str]:
+    """``{alias: version}`` of the last model orq saw answer each Claude alias; an alias never seen is not there."""
+    data = _claude_seen()
+    try:
+        _scan_claude_runs(data)
+    except (OSError, sqlite3.Error):
+        pass
+    out = {}
+    for alias, seen in data["seen"].items():
+        found = _CLAUDE_ID.match(str((seen or {}).get("id") or ""))
+        if found:
+            out[alias] = f"{found[2]}.{found[3]}" if found[3] else found[2]
+    return out
 
 
 def _cache_file():
@@ -398,7 +508,7 @@ def model_tag(model: str, effort: str | None = None) -> str:
 
 def model_problem(engine: str, model: str) -> str | None:
     """Why ``engine:model`` cannot run, with what it probably meant; None when it can, or when orq cannot
-    tell (agy's list not fetched yet, Ollama off). Without it, a wrong name in a profile (``claude:sonnet-5-5``)
+    tell (agy's list not fetched yet, Ollama off). Without it, a wrong name in a profile (``claude:sonnet-5``)
     is found only when the agent that uses it fails with api_error."""
     import difflib
 
@@ -408,7 +518,7 @@ def model_problem(engine: str, model: str) -> str | None:
             return None
         near = difflib.get_close_matches(model.split("-")[0], names, n=1) or difflib.get_close_matches(model, names, n=1)
         return (f"Claude no conoce el modelo «{model}»: usa un alias ({', '.join(names)}) o un id completo "
-                f"(claude-opus-5-5)" + (f". ¿Querías «{near[0]}»?" if near else ""))
+                f"(claude-<modelo>-<versión>)" + (f". ¿Querías «{near[0]}»?" if near else ""))
     if engine == "agy":
         known = cached_agy_models(max_age_s=10 * 365 * 24 * 3600) or []
         if not known:

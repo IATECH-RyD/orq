@@ -105,7 +105,17 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
 - **Espacio.** La misma información como un sistema: el Maestro en el centro, los tickets orbitando y
   los agentes como lunas. Se cambia con el botón de vista. La leyenda (botón ⓘ) va arriba; la tarjeta de
   lo que tocas sale abajo, sin taparla.
-- **Conversación.** Hablas con el Maestro, escribiendo o dictando.
+- **Conversación.** Hablas con el Maestro, escribiendo o dictando. En el chat solo está la conversación:
+  lo que tú le dices, lo que él te dice a ti, lo que publica para que leas y, si un turno falla, por qué.
+  Si has subido a leer, lo nuevo no mueve la pantalla: la flecha de abajo dice cuántos mensajes hay (tócala
+  para ir al último), y al cambiar de pestaña y volver sigues donde estabas.
+  - **Actividad** (en el menú «…» de la tarjeta del Maestro): todo lo demás, en orden. Las órdenes que
+    ejecutó (tócalas para ver el resultado), los avisos que orq le dio, los mensajes de otras sesiones, las
+    notas de orq y el registro del Maestro, con la ficha de cada ticket que aparece. La tarjeta enseña
+    cuántas entradas nuevas hay desde la última vez que la abriste; no llega ningún aviso al teléfono.
+  - **El Maestro escribe menos.** Te escribe cuando debes saber, decidir o aprobar algo, cuando termina lo
+    que pediste o cuando preguntas. Si un aviso de orq no trae nada para ti, deja una línea que empieza por
+    «[registro]»: va a Actividad y no suena. En el ordenador esa línea se ve atenuada.
 - **Te esperan.** Lo que necesita tu decisión: aprobar, devolver, cancelar o integrar un ticket, y las
   preguntas que te dejó el Maestro. **Devolver al autor** vuelve a poner el ticket en la cola con tu nota
   para el mismo agente; **Pasar al Maestro** le cuenta al Maestro qué falló o qué quieres (escrito o
@@ -113,6 +123,9 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
   Lo ves en la conversación. Al pedir **Integrar**, el ticket sale de aquí y queda «POR INTEGRAR»
   hasta que orq lo fusiona (puede esperar su turno o el cerrojo de Unity); mientras tanto no se puede
   aprobar, porque eso lo cerraría sin integrar.
+  «Aprobar sin integrar» cierra lo que no tiene nada que integrar (un informe, algo ya integrado). Con
+  trabajo sin integrar, el ticket queda aprobado pero sigue aquí, y orq te dice cómo integrarlo; si está
+  escalado, no lo aprueba: se integra tal como está o se cancela (su rama se conserva).
   - **Te toca**, fijada arriba: lo que el Maestro te dejó por hacer a ti (probar algo en el móvil,
     contestar una pregunta, mirar un ticket), con una casilla por paso. Tocas la fila entera para marcarlo
     hecho y otra vez para deshacerlo; el Maestro lo ve al momento. Si el Maestro cambió la lista mientras

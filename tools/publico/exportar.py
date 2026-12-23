@@ -471,6 +471,19 @@ RESTOS_EXCEPTIONS: tuple[RestosException, ...] = (
         pattern=r"^(?:alice|bob|carol|dave|usuario smith|o'connor \(dev\))$",
         reason="Pruebas sintéticas del saneador de fixtures: usan rutas ficticias para verificar su reemplazo.",
     ),
+    # The class [/] keeps this script from matching its own pattern, like [O]rin above.
+    RestosException(
+        path="docs/arquitectura.md",
+        category="unidad-local",
+        pattern=r"^D:[/]o$",
+        reason="Ejemplo genérico de [worktrees] dir en otro disco (orq-worktrees/mi-proyecto): no es una ruta real.",
+    ),
+    RestosException(
+        path="src/orq/config.py",
+        category="unidad-local",
+        pattern=r"^D:[/]o$",
+        reason="El mismo ejemplo genérico de [worktrees] dir, en la plantilla comentada del perfil.",
+    ),
 )
 
 

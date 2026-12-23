@@ -2,14 +2,17 @@
 
 Two failures (the Maestro «busy» forever; a closing agent whose process outlived its answer with its
 integration's locks held) went unnoticed for a long time, and the Maestro had to find them with a
-stopwatch. These checks look for that kind of thing, without any model:
+stopwatch. These checks look for that kind of thing, without any model. Locks are shared by every project on the
+computer, so only one that this project holds (a ticket of its own, its Maestro) or waits for is looked at:
 
 - a lock held by a ticket of this project that is not doing anything that needs it;
-- a lock held much longer than usual;
+- a lock held much longer than usual (a working ticket of this project: than its gates may take, and 2 h more);
 - an integration step running past what it can take (a gate: its ``timeout_min`` plus a margin; another
   step: what that step usually takes here);
+  one that is in the queue of a lock is waiting, not stuck, and its time starts when it gets it;
 - an agent process still alive long after it delivered its result;
-- a Maestro whose turn counter says «busy» while its process says it is waiting.
+- a Maestro whose turn counter says «busy» while its process says it is waiting;
+- the disk of the work folders below ``[worktrees] min_free_gb``: no new folder is prepared until it has room.
 
 In a session they run every minute and each new problem is said once (to the person and to the Maestro);
 ``orq doctor --vivo`` runs the ones that can be seen from outside.
@@ -18,13 +21,16 @@ In a session they run every minute and each new problem is said once (to the per
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import models as M
 
-#: a lock held longer than this is pointed out, whoever holds it
+#: a lock held longer than this is pointed out, whoever holds it...
 LOCK_LONG_S = 90 * 60
+#: ... except a working ticket of this project: the sum of its gates' ``timeout_min`` plus this
+LOCK_WORK_S = 120 * 60
 #: an integration without history to compare with: this long is too long
 MERGE_DEFAULT_S = 45 * 60
 #: an agent alive this long after its final result is stuck (orq reaps one at 20 s)
@@ -66,16 +72,55 @@ def _step_limit(key: str, usual: dict[str, float], gates: dict | None) -> tuple[
     name = key.split(":", 1)[1] if key.startswith(("gate:", "after:")) else None
     gate = (gates or {}).get(name) if name else None
     if gate is not None:
-        limit = gate.timeout_min * 60 + GATE_MARGIN_S
-        return limit, f"el límite de la compuerta, {gate.timeout_min:g} min, más {GATE_MARGIN_S // 60} min de margen"
+        # an integration gate with retry_cmd may run twice, each with the whole limit (never a closing step)
+        runs = 2 if gate.retry_cmd and key.startswith("gate:") else 1
+        limit = gate.timeout_min * 60 * runs + GATE_MARGIN_S
+        said = f"el límite de la compuerta, {gate.timeout_min:g} min" + (", dos veces por su reintento" if runs == 2 else "")
+        return limit, f"{said}, más {GATE_MARGIN_S // 60} min de margen"
     if key in usual:
         return usual[key], "el doble de lo que suele tardar este paso aquí"
     return MERGE_DEFAULT_S, "el valor por defecto, sin historial de este paso"
 
 
-def outside_checks(state_dir: Path, project: str, now: float | None = None, gates: dict | None = None) -> list[Problem]:
+def _lock_limit(ticket: M.Ticket | None, gates: dict, integrate_gates: list[str]) -> float:
+    """How long a lock may be held before it is pointed out. ``ticket``: the working one of this project that holds
+    it, or ``None``."""
+    if ticket is None:
+        return LOCK_LONG_S
+    from .compuertas import named
+
+    names = set(named(ticket, gates))
+    if ticket.state == M.MERGING:
+        names |= set(integrate_gates)
+    return sum(gates[n].timeout_min for n in names if n in gates) * 60 + LOCK_WORK_S
+
+
+def _waited(tickets: dict[str, M.Ticket], integrate_locks: list[str], waiting: dict[str, set[str]],
+            per_launch: list[str]) -> list[str]:
+    """The locks a ticket of this project waits for: one in the queue (or to be integrated) by what it needs, as the
+    files say; a working one (its round, its gate) by what the scheduler says in ``waiting``."""
+    from . import locks
+
+    names: list[str] = []
+    for ticket in tickets.values():
+        if ticket.state in (M.QUEUED, M.WAITING_LOCK):
+            names += [n for n in ticket.locks if locks.norm(n) not in per_launch]       # those it does not wait for
+        elif ticket.state == M.AWAITING_HUMAN and ticket.merge_requested:
+            names += [*(n for n in ticket.locks if locks.norm(n) not in per_launch), *integrate_locks]
+        elif ticket.state in M.ACTIVE_STATES:
+            names += waiting.get(ticket.id) or ()
+    return names
+
+
+def outside_checks(state_dir: Path, project: str, now: float | None = None, gates: dict | None = None,
+                   integrate_gates: list[str] | None = None, integrate_locks: list[str] | None = None,
+                   waiting: dict[str, set[str]] | None = None, per_launch: list[str] | None = None,
+                   keys: Callable[[list[str]], list[str]] | None = None) -> list[Problem]:
     """What can be seen from the files: locks and integrations. ``gates`` are the profile's (name -> GateSpec):
-    a gate step is judged by its own ``timeout_min``; without them every step is judged by its history."""
+    a gate step is judged by its own ``timeout_min``; without them every step is judged by its history.
+    ``integrate_gates``, ``integrate_locks``: those of ``[integrate]``. ``waiting``: ticket -> the locks its work
+    under way waits for. ``per_launch``: the locks no ticket holds while it works (``[locks] per_launch``).
+    ``keys``: ``Profile.lock_keys``, which of those names are this project's own; without it, those of every project."""
     from . import locks
     from .mailbox import Mailbox
 
@@ -86,22 +131,35 @@ def outside_checks(state_dir: Path, project: str, now: float | None = None, gate
     except Exception:
         tickets = {}
     data = locks._load()
-    for name, raw in (data.get("holds") or {}).items():
+    # and what is in the queue in its name: an agent of it, or a person, with ``orq lock reserve --wait``
+    waited = _waited(tickets, integrate_locks or [], waiting or {}, per_launch or [])
+    waited = {*(keys or locks._names)(waited),
+              *(name for wait in locks.waits(project) for name in wait.entry.names)}
+    for key, raw in (data.get("holds") or {}).items():
+        name = locks.label(key)
         holder = str(raw.get("holder") or "")
         since = float(raw.get("since") or now)
         mine = holder.startswith(f"orq {project} ")
+        owner = str(raw.get("project") or "")
+        if not mine and owner != project and not any(locks.clash(key, n) for n in waited):
+            continue                    # another project's, and nothing here waits for it
         ticket = tickets.get(holder.rsplit(" ", 1)[-1]) if mine else None
-        if mine and ticket is not None and ticket.state not in M.ACTIVE_STATES and ticket.state != M.WAITING_LOCK:
+        # what an ``orq lock run`` has is in use as long as its process lives (``locks._load`` drops the rest): a closing step
+        # runs with its ticket already done
+        if mine and ticket is not None and ticket.state not in M.ACTIVE_STATES and ticket.state != M.WAITING_LOCK \
+                and not raw.get("run"):
             out.append(Problem(f"lock-idle:{name}:{holder}",
                                f"El cerrojo «{name}» lo tiene {ticket.id}, que está {ticket.state_label()}: no hace nada "
-                               f"que lo necesite. Si sigue así, suéltalo con orq lock release {name}."))
-        elif now - since > LOCK_LONG_S:
+                               f"que lo necesite. Si sigue así, suéltalo con orq lock release --name {name}."))
+        elif now - since > _lock_limit(ticket, gates or {}, integrate_gates or []):
             out.append(Problem(f"lock-long:{name}:{holder}:{int(since)}",
                                f"El cerrojo «{name}» lleva {int((now - since) / 60)} min tomado por {holder}"
+                               + (f", del proyecto {owner}" if owner and not holder.startswith(f"orq {owner} ") else "")
                                + (f" ({raw.get('purpose')})" if raw.get("purpose") else "") + "."))
     usual = None
+    waiting = locks.ticket_waits(project)
     for ticket in tickets.values():
-        if ticket.state != M.MERGING:
+        if ticket.state != M.MERGING or ticket.id in waiting:
             continue
         started = next((h.ts for h in reversed(ticket.history) if h.state == M.MERGING), now)
         step = next((s for s in ticket.merge_steps if s.get("state") == "run"), None)
@@ -119,10 +177,25 @@ def outside_checks(state_dir: Path, project: str, now: float | None = None, gate
     return out
 
 
+#: the key of a problem that may come back: it is said again if it went away and returned
+DISK_LOW = "disk-low"
+
+
+def disk_checks(profile) -> list[Problem]:
+    from .worktrees import short_of_space
+
+    why = short_of_space(profile)
+    return [Problem(DISK_LOW, f"{why[0].upper()}{why[1:]}. Los tickets que necesitan una esperan en la cola y salen "
+                              "solos cuando vuelva a haber sitio.")] if why else []
+
+
 def session_checks(hub, maestro=None, now: float | None = None) -> list[Problem]:
     """What only the session can see: its own processes and its Maestro."""
     now = now or time.time()
-    out = outside_checks(hub.state_dir, hub.profile.name, now, hub.profile.gates)
+    out = outside_checks(hub.state_dir, hub.profile.name, now, hub.profile.gates, hub.profile.integrate.gates,
+                         hub.profile.integrate.locks, getattr(hub, "lock_waits", None), hub.profile.locks_per_launch,
+                         hub.profile.lock_keys)
+    out += disk_checks(hub.profile)
     for agent_id, run in list(hub.runs.items()):
         outcome = getattr(run, "outcome", None)
         if outcome is None or not outcome.results or not getattr(run, "running", False):
@@ -159,6 +232,8 @@ class Watch:
 
     def new(self, problems: list[Problem]) -> list[Problem]:
         fresh = [p for p in problems if p.key not in self.told]
+        if not any(p.key == DISK_LOW for p in problems):
+            self.told.discard(DISK_LOW)
         self.told |= {p.key for p in problems}
         return fresh
 

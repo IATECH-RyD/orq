@@ -11,13 +11,15 @@ from conftest import fake_argv
 
 from orq import cli
 from orq.config import MaestroSpec, load_profile
-from orq.core import events as E, gpu, models as M
+from orq.core import events as E, gpu, locks, models as M
 from orq.core.hub import Hub, LaunchRefused
 from orq.core.maestro import MaestroSession
 from orq.core.models import AgentReq, Ticket
 from orq.core.scheduler import Scheduler
 from orq.tui import render
 
+#: the real one (conftest replaces it in every test)
+FIND_BLOCKERS = gpu.find_blockers
 UNITY = gpu.Blocker("Unity", 4242, "en batch, ejecutando tests, proyecto Plataformas3D")
 QWEN = AgentReq(engine="ollama", model="qwen3.8:27b", effort="low", role="investigador")
 
@@ -213,3 +215,23 @@ def test_a_request_makes_everyone_else_wait_and_reserve_wait_takes_the_card(repo
     # With the card free, --wait takes it at once and leaves no request behind.
     assert cli.main(["gpu", "reserve", "--by", "estudio", "--for", "unity", "--wait", "-C", str(repo)]) == 0
     assert gpu.read_lease().holder == "estudio" and not gpu.pending_requests()
+
+
+def test_a_unity_without_graphics_keeps_nobody_from_the_card_but_is_an_open_unity(repo, card, capsys, monkeypatch):
+    exe = "C:/Program Files/Unity/Hub/Editor/6000.0/Editor/Unity.exe"
+    running = [(1, exe, f"{exe} -batchmode -nographics -projectPath C:/p/Juego -runTests")]
+    monkeypatch.setattr(gpu, "_processes", lambda: running)
+    monkeypatch.setattr(gpu, "find_blockers", FIND_BLOCKERS)
+    assert gpu.can_use("orq x") == (True, "") and gpu.state().blockers == []
+    assert cli.main(["gpu", "-C", str(repo)]) == 0
+    said = capsys.readouterr().out
+    assert "Unity (en batch, ejecutando tests, proyecto Juego): sin gráficos, no usa la tarjeta" in said
+    assert "podría arrancar ahora" in said and "en uso por" not in said
+    assert "sin reserva" in locks._outside_holder("unity")             # the lock is of the project, not of the card
+    running.append((2, exe, f"{exe} -batchmode -projectPath C:/p/Otro"))
+    gpu.clear_cache()
+    free, why = gpu.can_use("orq x")
+    assert not free and "Otro" in why and "Juego" not in why
+    running[:] = [(3, exe, f"{exe} -projectPath C:/p/Juego -NoGraphics")]          # an Editor with its window
+    gpu.clear_cache()
+    assert not gpu.can_use("orq x")[0] and gpu.state().idle == []

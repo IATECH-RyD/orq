@@ -19,7 +19,7 @@ from orq.core import autopilot, catalog, evaluacion as ev, integrate, models as 
 from orq.core.hub import Hub
 from orq.core.mailbox import Mailbox
 from orq.core.models import AgentReq, HistoryItem, ReviewReq, RunRecord, Ticket
-from orq.core.quota import POOL_ANTHROPIC, POOL_GEMINI, Pool, Window
+from orq.core.quota import POOL_ANTHROPIC, POOL_ARGON, POOL_GEMINI, Pool, Window, QuotaBoard
 from orq.core.review import NOT_INDEPENDENT, render_verdict, same_lab_independence
 from orq.core.scheduler import Scheduler
 from orq.rc.bridge import ticket_full, ticket_summary
@@ -427,6 +427,41 @@ def test_2_the_history_says_whether_another_lab_could_have_audited(repo, monkeyp
     _labs(monkeypatch, {"claude"})
     assert _new(repo, *ASK) == 0
     assert "no había otro laboratorio instalado y con sesión" in _box(repo).get("T-003").history[0].note
+
+
+def _gemini_quota(used: float, resets_at: float | None) -> None:
+    """What the quota board on disk says of both of agy's Gemini pools."""
+    board = QuotaBoard()
+    for name in (POOL_GEMINI, POOL_ARGON):
+        board.pools[name] = Pool(name, windows={"7d": Window(used, resets_at)})
+    board._save()
+
+
+@pytest.mark.parametrize("used", [1.0, 0.9])                       # spent, and past the profile's stop limit
+def test_a_lab_with_a_session_but_no_quota_could_not_have_audited(repo, monkeypatch, capsys, used):
+    person(monkeypatch)
+    _labs(monkeypatch, {"claude", "agy"})
+    back = time.time() + 3 * 86400
+    _gemini_quota(used, back)
+    assert _new(repo, *ASK) == 0
+    note = _box(repo).get("T-001").history[0].note
+    assert "podía auditar" not in note and "no había otro laboratorio" in note
+    assert f"Google sin cuota, vuelve el {time.strftime('%d/%m a las %H:%M', time.localtime(back))}" in note
+    assert note.split("; ", 1)[1] in capsys.readouterr().err
+    _gemini_quota(used, None)                                      # nothing says when
+    assert _new(repo, *ASK) == 0
+    assert "Google sin cuota, no se sabe cuándo vuelve" in _box(repo).get("T-002").history[0].note
+
+
+def test_a_lab_with_quota_left_could_have_audited_as_before(repo, monkeypatch):
+    person(monkeypatch)
+    _labs(monkeypatch, {"claude", "agy"})
+    for resets_at, used in [(time.time() + 3600, 0.5), (time.time() - 60, 1.0)]:     # margin, and a window reset since
+        _gemini_quota(used, resets_at)
+        assert _new(repo, *ASK) == 0
+    for ticket in _box(repo).list():
+        assert "había otro laboratorio instalado y con sesión que podía auditar (agy:gemini-4-carbon@high)" in \
+            ticket.history[0].note
 
 
 def test_3_a_marked_audit_that_says_it_fixes_a_ticket_does_not_count_against_it(repo):

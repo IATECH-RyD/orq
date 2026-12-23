@@ -2,7 +2,7 @@
 
 When a ticket ends (done, cancelled or failed) one line goes to ``state/<proyecto>/retro.jsonl`` with what orq
 already knows of it, gathered in one place: rounds and how the blocking findings evolved, the corrected cost
-and tokens per role, why it escalated, notes, minutes waiting for permissions, gates that failed and how long
+and tokens per role, which corrections of its author started in a clean session, why it escalated, notes, minutes waiting for permissions, gates that failed and how long
 each took, and the models of each role. Nothing is asked of any model. A ticket that is reopened and closed
 again gets a new card.
 """
@@ -46,6 +46,22 @@ def _notes(state_dir: Path, ticket_id: str) -> int:
     return total
 
 
+def _gates(ticket: Ticket) -> list[dict]:
+    """The gates of its last pass and, under ``unstable``, every time one of them passed only when run again
+    (``retry_cmd``), whenever that was; one that was unstable only in the integration gets its own entry. A pass that
+    needed a retry has no duration (it adds up two runs: not how long the gate usually takes,
+    ``compuertas.usual_seconds``)."""
+    out = [{"gate": g.get("gate"), "ok": g.get("ok"), "seconds": None if g.get("retry") else g.get("seconds")}
+           for g in ticket.evidence]
+    for event in ticket.unstable:
+        entry = next((g for g in out if g["gate"] == event.get("gate")), None)
+        if entry is None:
+            entry = {"gate": event.get("gate"), "ok": True, "seconds": None}
+            out.append(entry)
+        entry.setdefault("unstable", []).append({k: event.get(k) for k in ("tests", "code", "where", "at")})
+    return out
+
+
 def card(ticket: Ticket, state_dir: Path) -> dict:
     from .review import blocking_by_round
 
@@ -64,7 +80,7 @@ def card(ticket: Ticket, state_dir: Path) -> dict:
         for item in verdict.get("items") or []:
             severities[item.get("severity") or "?"] = severities.get(item.get("severity") or "?", 0) + 1
             resolved += 1 if item.get("resolved") else 0
-    escalations = [h.note for h in ticket.history if h.state == "ESCALATED"]
+    escalations = [h.note for h in ticket.events if h.state == "ESCALATED"]
     waits, waited = _permission_waits(state_dir, ticket.id)
     closed = ticket.history[-1].ts if ticket.history else time.time()
     return {
@@ -80,8 +96,8 @@ def card(ticket: Ticket, state_dir: Path) -> dict:
         "blocking_by_round": blocking_by_round(ticket.verdicts),
         "findings": severities, "resolved": resolved,
         "escalations": escalations[-5:],
-        "gate_failures": sorted({m for h in ticket.history for m in _GATE_FAIL.findall(h.note or "")}),
-        "gates": [{"gate": g.get("gate"), "ok": g.get("ok"), "seconds": g.get("seconds")} for g in ticket.evidence],
+        "gate_failures": sorted({m for h in ticket.events for m in _GATE_FAIL.findall(h.note or "")}),
+        "gates": _gates(ticket),
         "notes": _notes(state_dir, ticket.id),
         "permission_requests": waits, "permission_wait_min": round(waited / 60, 1),
         "merge_steps": [{"step": s.get("key"), "state": s.get("state"),
@@ -93,9 +109,14 @@ def card(ticket: Ticket, state_dir: Path) -> dict:
         "created_by_model": ticket.created_by_model, "fixes": list(ticket.fixes),
         "cancel_reason": ticket.cancel_reason, "diff": ticket.diff,
         "criteria": len(ticket.acceptance_criteria),
+        # corrections of its author that started in a clean session ([limits] fresh_correction_at), to compare what
+        # correcting cost that way with resuming (each run says which it was and how much its calls read at the end)
+        "fresh_corrections": sum(1 for r in ticket.runs if r.fresh),
         "runs": [{"role": r.role, "label": f"{r.engine}:{r.model}" + (f"@{r.effort}" if r.effort else ""),
-                  "round": r.round, "minutes": round(((r.ended or r.started) - r.started) / 60, 2),
-                  "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "cost_usd": r.cost_usd, "ok": r.ok}
+                  "round": r.round,
+                  "minutes": round(max(0.0, (r.ended or r.started) - r.started - r.lock_wait_s) / 60, 2),
+                  "tokens_in": r.tokens_in, "tokens_out": r.tokens_out, "cost_usd": r.cost_usd, "ok": r.ok,
+                  "fresh": r.fresh, "context_tokens": r.context_tokens}
                  for r in ticket.runs],
     }
 

@@ -17,7 +17,7 @@ from textual.css.query import NoMatches
 from textual.widgets import DataTable, Footer, Input, RichLog, Static
 
 from ..config import MaestroSpec, Profile
-from ..core import events as E, memory, models as M, pendientes
+from ..core import despues, events as E, locks, memory, models as M, pendientes
 from ..core.catalog import ModelChoice, all_choices
 from ..core.events import Ev, shorten
 from ..core.fleet import fmt_tokens
@@ -138,7 +138,7 @@ class OrqApp(App[int]):
         self._fleet_keys: list[str] = []
         self._fleet_cells: dict[str, list[str]] = {}
         self._ticket_keys: list[str] = []
-        self._ticket_stamp: dict[str, float] = {}
+        self._ticket_stamp: object = None
         self._tickets: dict[str, M.Ticket] = {}
         self._states: dict[str, str] = {}
         self._first_ticket_pass = True
@@ -330,8 +330,9 @@ class OrqApp(App[int]):
         return self._exit or not self.is_running
 
     def _can_draw(self) -> bool:
-        """False once the app has ended or the main screen has lost its widgets. A timer can still fire then:
-        Textual takes the screens down before it stops the app's timers, and query_one raises NoMatches."""
+        """False once the app has ended or the main screen has lost its widgets. A timer can still fire then,
+        and a table's notice of its highlighted row still arrive: Textual takes the screens down before it stops the
+        app's timers and empties its queue, and query_one raises NoMatches (or ScreenStackError, with no screen left)."""
         if self._ended() or not self.screen_stack:
             return False
         try:
@@ -477,7 +478,7 @@ class OrqApp(App[int]):
         agents = [{
             "number": v.number, "badge": badge(v.lab) if v.engine != "-" else " - ", "role": v.role,
             "model": v.model + (f" {v.effort}" if v.effort else ""), "ticket": v.ticket_id,
-            "state": v.shown_state(now, stall), "activity": shorten(v.activity, 80),
+            "state": v.shown_state(now, stall), "activity": shorten(v.shown_activity, 80),
         } for v in views if v.live or (v.ended and now - v.ended < 300) or v.conversation]
         try:
             atomic_write_text(self.hub.state_dir / "fleet.json", json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
@@ -486,11 +487,12 @@ class OrqApp(App[int]):
 
     @drawing
     def _refresh_tickets(self) -> None:
-        stamps = self.hub.mailbox.mtimes()
+        waits = {k: w.text for k, w in locks.ticket_waits(self.profile.name).items()}
+        stamps = (self.hub.mailbox.mtimes(), waits)
         if stamps == self._ticket_stamp and not self._first_ticket_pass:
             return
         self._ticket_stamp = stamps
-        tickets = self.hub.mailbox.list()
+        tickets = despues.annotate(self.hub.profile, self.hub.mailbox, self.hub.mailbox.list())
         self._tickets = {t.id: t for t in tickets}
         shown = [t for t in tickets if t.state != M.CANCELLED]
         shown.sort(key=lambda t: (t.state in (M.DONE,), -t.created))
@@ -499,7 +501,7 @@ class OrqApp(App[int]):
         focused_key = self._shown_ticket
         table.clear()
         for ticket in shown:
-            table.add_row(*render.ticket_row(ticket), key=ticket.id, height=2)
+            table.add_row(*render.ticket_row(ticket, waits.get(ticket.id, "")), key=ticket.id, height=2)
         self._ticket_keys = keys
         if table.has_focus and focused_key in keys:
             table.move_cursor(row=keys.index(focused_key))
@@ -573,14 +575,11 @@ class OrqApp(App[int]):
         self._inbox_picked(("decision", item))
 
     def _ticket_settled(self, ticket: M.Ticket) -> None:
-        note = ticket.history[-1].note if ticket.history else ""
+        note = ticket.last_note
         severity = "error" if ticket.state == M.FAILED else ("warning" if ticket.state != M.DONE else "information")
         self.notify(f"{ticket.title}\n{note}", title=f"{ticket.id}: {ticket.state_label()}", severity=severity, timeout=10)
         self.bell()
-        if self.maestro is not None and ticket.created_by == "maestro":
-            message = (f"[aviso de orq] El ticket {ticket.id} («{ticket.title}») pasó a {ticket.state_label()}. {note} "
-                       f"Consulta el detalle con `orq ticket show {ticket.id}`.")
-            self._spawn(self._send_to_maestro(message, quiet=True, internal="aviso"))
+        self.hub.avisos.ticket_settled(ticket)
 
     # -- detail pane -----------------------------------------------------
 
@@ -615,7 +614,7 @@ class OrqApp(App[int]):
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
         """Moving into a table shows the row under its cursor, without waiting for an arrow key."""
         widget = event.widget
-        if not isinstance(widget, DataTable) or not widget.row_count:
+        if not isinstance(widget, DataTable) or not widget.row_count or not self._can_draw():
             return
         try:
             key = widget.coordinate_to_cell_key(widget.cursor_coordinate).row_key.value
@@ -630,13 +629,13 @@ class OrqApp(App[int]):
 
     @on(DataTable.RowHighlighted, "#fleet")
     def _fleet_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if self._main("#fleet", DataTable).has_focus and event.row_key and event.row_key.value:
+        if self._can_draw() and self._main("#fleet", DataTable).has_focus and event.row_key and event.row_key.value:
             if event.row_key.value != self.selected or self.detail_mode != "agent":
                 self._show_agent(event.row_key.value)
 
     @on(DataTable.RowHighlighted, "#tickets")
     def _ticket_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if self._main("#tickets", DataTable).has_focus and event.row_key and event.row_key.value:
+        if self._can_draw() and self._main("#tickets", DataTable).has_focus and event.row_key and event.row_key.value:
             if event.row_key.value != self._shown_ticket:
                 self._show_ticket(event.row_key.value)
 
@@ -665,14 +664,13 @@ class OrqApp(App[int]):
             self._show_agent(GENERAL)
         self._spawn(self._send_to_maestro(text))
 
-    async def _send_to_maestro(self, text: str, quiet: bool = False, internal: str | None = None) -> None:
+    async def _send_to_maestro(self, text: str) -> None:
         if self.maestro is None:
             return
         try:
-            await self.maestro.send(text, internal=internal)
+            await self.maestro.send(text)
         except LaunchRefused as exc:
-            if not quiet:
-                self.notify(str(exc), title="El Maestro no arrancó", severity="error", timeout=10)
+            self.notify(str(exc), title="El Maestro no arrancó", severity="error", timeout=10)
             self.hub.note(f"El Maestro no arrancó: {exc}")
 
     def _command(self, text: str) -> None:
@@ -1014,11 +1012,7 @@ class OrqApp(App[int]):
             decision.answer, decision.state = answer, "answered"
             self.hub.decisions.save(decision)
             self.hub.note(f"Decisión {decision.id} contestada: {answer}")
-            # a permission is answered to the agent that waits for it, not told to the Maestro
-            if self.maestro is not None and decision.kind != "permiso":
-                self._spawn(self._send_to_maestro(
-                    f"[aviso de orq] La persona contestó la decisión {decision.id} («{decision.question}»): {answer}",
-                    quiet=True, internal="aviso"))
+            self.hub.avisos.decision_answered(decision, answer)
 
         self.push_screen(DecisionScreen(decision), answered)
 
@@ -1027,6 +1021,7 @@ class OrqApp(App[int]):
             ticket = self.hub.mailbox.get(ticket_id)
         except MailboxError:
             return
+        despues.annotate(self.profile, self.hub.mailbox, [ticket])
 
         def acted(action: str | None) -> None:
             if not action:
@@ -1039,36 +1034,64 @@ class OrqApp(App[int]):
                 return
             if action == "integrate":
                 def confirmed(yes: bool | None) -> None:
-                    if not yes:
-                        return
-                    from ..core import integrate
-
-                    try:
-                        # the same checks as `orq ticket integrate`, on the ticket as it is now: it may have
-                        # moved while the dialogs were open
-                        integrate.request(self.profile, self.hub.mailbox, ticket_id)
-                    except (integrate.Stop, MailboxError) as exc:
-                        self.notify(str(exc), severity="warning", markup=False, timeout=12)
-                        return
-                    self.hub.note(f"{ticket_id}: integración pedida; orq fusiona, pasa las compuertas y no hace push.")
+                    if yes:
+                        self._spawn(self._request_integration(ticket_id))
 
                 self._spawn(self._ask_integrate(ticket_id, confirmed))
                 return
-            target = {"approve": M.DONE, "requeue": M.QUEUED, "cancel": M.CANCELLED}[action]
+            if action == "approve":
+                self._spawn(self._approve(ticket_id))
+                return
+            target = {"requeue": M.QUEUED, "cancel": M.CANCELLED}[action]
             try:
-                self.hub.mailbox.transition(ticket_id, target, {"approve": "aprobado por la persona",
-                                                                "requeue": "devuelto a la cola",
+                self.hub.mailbox.transition(ticket_id, target, {"requeue": "devuelto a la cola",
                                                                 "cancel": "cancelado por la persona"}[action], by="humano")
             except MailboxError as exc:
                 self.notify(str(exc), severity="error")
                 return
-            self._states[ticket_id] = target      # the user did this: no need to announce it back
-            self._ticket_stamp = {}
-            self._refresh_tickets()
+            self._person_moved(ticket_id, target)
 
         from ..core import deliveries, lote
         self.push_screen(TicketScreen(ticket, delivered=len(deliveries.files_of(self.hub.state_dir, ticket_id)),
                                       waiting=lote.count(self.profile, self.hub.mailbox.list())), acted)
+
+    def _person_moved(self, ticket_id: str, state: str) -> None:
+        self._states[ticket_id] = state           # the user did this: no need to announce it back
+        self._ticket_stamp = None
+        self._refresh_tickets()
+
+    def _say(self, text: str, severity: str = "warning") -> None:
+        """A notice from work that waited for a thread: the app may have ended meanwhile."""
+        if self._can_draw():
+            self.notify(text, severity=severity, markup=False, timeout=12)
+
+    async def _approve(self, ticket_id: str) -> None:
+        """The same as `orq ticket approve` (core/aprobar.py): work not integrated yet is not closed, and it says so.
+        What git has to say is asked out of the interface's thread."""
+        from ..core import aprobar
+
+        box = self.hub.mailbox
+        try:
+            left_out = await asyncio.to_thread(aprobar.unintegrated, self.profile, box.get(ticket_id))
+            done = aprobar.approve(self.profile, box, ticket_id, "aprobado por la persona", by="humano", left_out=left_out)
+        except (aprobar.Refused, MailboxError) as exc:
+            self._say(str(exc), severity="error")
+            return
+        self._person_moved(ticket_id, box.get(ticket_id).state)
+        if not done.closed:
+            self._say(done.text)
+
+    async def _request_integration(self, ticket_id: str) -> None:
+        """The same checks as `orq ticket integrate`, on the ticket as it is now: it may have moved while the dialogs
+        were open. Out of the interface's thread: the early look may run the project's commit-msg hook."""
+        from ..core import aprobar, integrate
+
+        try:
+            await asyncio.to_thread(integrate.request, self.profile, aprobar.Unmoved(self.hub.mailbox), ticket_id)
+        except (integrate.Stop, MailboxError) as exc:
+            self._say(str(exc))
+            return
+        self.hub.note(f"{ticket_id}: integración pedida; orq fusiona, pasa las compuertas y no hace push.")
 
     async def _ask_integrate(self, ticket_id: str, confirmed) -> None:
         """The question before integrating one ticket, with what it should know first (core/lote.py): it never stops
@@ -1087,8 +1110,8 @@ class OrqApp(App[int]):
     async def _integrate_all_async(self) -> None:
         """«Integrar todos»: the plan in the question, and on a yes the batch asked for as `orq ticket integrate --todos`
         does (core/lote.py). If the plan changed while the question was open (another ticket, another order or another
-        commit), nothing is asked for. The plan is worked out of the interface's thread."""
-        from ..core import integrate, lote
+        commit), nothing is asked for. The plan is worked out, and the batch asked for, out of the interface's thread."""
+        from ..core import aprobar, integrate, lote
         from ..core.scheduler import claimed_elsewhere
 
         mine = set(self.scheduler.active)
@@ -1104,28 +1127,32 @@ class OrqApp(App[int]):
             self.notify(text, severity="warning", markup=False, timeout=15)
             return
 
-        async def ask(now: lote.Plan) -> None:
+        def check_and_ask() -> tuple[lote.Plan, tuple[str, list[str], str] | None]:
+            # the plan of now and the request in one step of the same worker, as the phone does (rc/bridge.py)
+            now = lote.plan(self.profile, self.hub.mailbox.list())
             if not lote.same_plan(shown, now):
-                self.notify("El plan cambió mientras lo leías: no se pidió nada. Ábrelo otra vez.\n" + "\n".join(now.lines()),
-                            severity="warning", markup=False, timeout=15)
-                return
+                return now, None
+            return now, lote.request_all(self.profile, aprobar.Unmoved(self.hub.mailbox), now)
+
+        async def ask() -> None:
             try:
-                batch, asked, stopped = lote.request_all(self.profile, self.hub.mailbox, now)
+                now, asked_for = await asyncio.to_thread(check_and_ask)
             except (integrate.Stop, MailboxError) as exc:
-                self.notify(str(exc), severity="warning", markup=False, timeout=12)
+                self._say(str(exc))
                 return
+            if asked_for is None:
+                self._say("El plan cambió mientras lo leías: no se pidió nada. Ábrelo otra vez.\n" + "\n".join(now.lines()))
+                return
+            batch, asked, stopped = asked_for
             if asked:
                 self.hub.note(f"{batch}: integración pedida de {', '.join(asked)}, en ese orden y de una en una; si una "
                               f"no se integra, las que quedan no se intentan.")
             if stopped:
-                self.notify(f"No se pidió el resto: {stopped}", severity="warning", markup=False, timeout=12)
-
-        async def again() -> None:
-            await ask(await asyncio.to_thread(lote.plan, self.profile, self.hub.mailbox.list()))
+                self._say(f"No se pidió el resto: {stopped}")
 
         def confirmed(yes: bool | None) -> None:
             if yes:
-                self._spawn(again())
+                self._spawn(ask())
 
         self.push_screen(ConfirmScreen(f"¿Integrar todos en este orden? Cada uno, un commit con sus compuertas; si uno "
                                        f"no se integra, los que quedan no se intentan.\n\n{text}",
@@ -1179,6 +1206,7 @@ class OrqApp(App[int]):
                 pass
         for task in list(self.scheduler.active.values()):
             task.cancel()
+        self.hub.avisos.close()         # before the Maestro closes: what it has not heard goes to the notes
         if self.maestro is not None:
             try:
                 await self.maestro.close()

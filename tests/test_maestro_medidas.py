@@ -1,0 +1,364 @@
+"""What orq measures of its Maestro (turns, tokens, cost), ``orq status``'s line about it, ``[maestro]
+compact_tokens`` and the proposal of ``orq rsi`` to switch it on."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import tomllib
+
+import pytest
+from conftest import deliver_notices, fake_argv
+
+from orq import cli
+from orq.config import PROFILE_TEMPLATE, MaestroSpec, load_profile
+from orq.core import events as E, pendientes, perfil, rsi
+from orq.core.conversations import PERSON_TURN, ConversationStore, Stretch
+from orq.core.events import Ev
+from orq.core.hub import Hub
+from orq.core.maestro import MAESTRO_ID, MaestroSession
+from orq.core.models import Decision, Ticket
+from orq.core.scheduler import Scheduler
+
+OPUS = "claude:opus@high"
+NEON = "agy:gemini-4-neon@high"
+SPARK = "codex:gpt-5.3-codex@high"
+
+
+@pytest.fixture(autouse=True)
+def no_real_quota_calls(monkeypatch):
+    async def nothing():
+        return None
+    monkeypatch.setattr("orq.core.hub.fetch_agy_quota", nothing)
+
+
+def new_hub(repo) -> tuple[Hub, list[str]]:
+    hub = Hub(load_profile(repo))
+    hub.argv_factory = fake_argv({"*": "ok"})
+    notes: list[str] = []
+    hub.subscribe(lambda ev: notes.append(ev.summary) if ev.kind == E.STATUS and ev.data.get("orq") else None)
+    return hub, notes
+
+
+async def say(session: MaestroSession, text: str) -> None:
+    await session.send(text)
+    await session.run.wait_turn()
+
+
+def status_line(repo, capsys) -> list[str]:
+    assert cli.main(["status", "-C", str(repo)]) == 0
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("Maestro:")]
+
+
+# -- measuring ---------------------------------------------------------------
+
+async def test_a_conversation_counts_its_turns_tokens_and_cost_and_keeps_them_when_reopened(repo, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_INPUT_TOKENS", "180000")
+    monkeypatch.setenv("FAKE_SESSION", "la-misma-sesion")
+    assert status_line(repo, capsys) == []                              # nothing measured: no line
+    hub, _ = new_hub(repo)
+    maestro = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(maestro, "empieza")
+    hub.avisos.add("T-001 te espera")
+    await deliver_notices(hub)
+    await maestro.run.wait_turn()
+    hub.avisos.add("T-002 te espera")
+    await say(maestro, "y ahora esto")             # the notice travels inside the person's message: their turn
+    stretch = maestro.conversation.stretches[-1]
+    assert (stretch.turns, stretch.notice_turns, stretch.person_turns) == (3, 1, 2)
+    assert stretch.read_tokens == 3 * 180_000 and stretch.cache_tokens == 0
+    assert stretch.cost_usd == pytest.approx(0.03)      # the CLI reports 0.01, 0.02, 0.03: the session's totals
+    assert stretch.heavy_turns == 0 and stretch.peak_tokens == 180_000      # what it read on starting is not heavy
+    maestro.detach()
+    await maestro.close()
+
+    monkeypatch.setenv("FAKE_COST_USD", "0.05")
+    hub, _ = new_hub(repo)                              # orq closed and opened again
+    back = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(back, "sigo")
+    saved = ConversationStore(hub.state_dir / "conversations").current().stretches[-1]
+    assert (saved.turns, saved.person_turns) == (4, 3) and saved.cost_usd == pytest.approx(0.05)
+    back.detach()
+    await back.close()
+    assert status_line(repo, capsys) == ["Maestro: 4 turnos (1 por avisos), lee 180 k por llamada, 0,05 USD"]
+
+
+def test_claude_and_agy_report_running_totals_and_each_turn_counts_what_they_grew_by():
+    claude = Stretch(engine="claude", model="opus")
+    # one process: ``cost_usd`` is what was spent since it started, ``cost_total_usd`` the session's
+    for spent, total in ((0.5, 0.5), (1.5, 1.5)):
+        claude.measure({"ok": True, "cost_usd": spent, "cost_total_usd": total, "input_tokens": 1000,
+                        "cache_read_tokens": 800}, opener=PERSON_TURN, context=900)
+    assert claude.cost_usd == pytest.approx(1.5) and (claude.read_tokens, claude.cache_tokens) == (2000, 1600)
+
+    agy = Stretch(engine="agy", model="gemini-4-neon")
+    # agy: totals of the conversation, the cache left out of the input; the first of a resumed one brings its share
+    agy.measure({"ok": True, "input_tokens": 100, "cache_read_tokens": 300, "input_total": 5000, "cache_total": 9000},
+                opener="aviso", context=100)
+    agy.measure({"ok": True, "input_tokens": 250, "cache_read_tokens": 700, "input_total": 5150, "cache_total": 9400},
+                opener=None, context=100)
+    assert (agy.read_tokens, agy.cache_tokens) == (400 + 550, 300 + 400) and agy.cost_usd == 0
+    assert (agy.turns, agy.notice_turns, agy.person_turns) == (2, 1, 0)
+
+    local = Stretch(engine="ollama", model="qwen3.8:27b")           # Claude Code prices it at a list rate: not money
+    local.measure({"ok": True, "cost_usd": 0.0, "cost_total_usd": 3.0, "input_tokens": 10}, opener=None, context=10)
+    assert local.cost_usd == 0 and local.read_tokens == 10
+
+    failed = Stretch(engine="claude", model="opus")                  # a turn that failed is a turn, not a heavy one
+    failed.measure({"ok": False}, opener=PERSON_TURN, context=900_000)
+    assert (failed.turns, failed.heavy_turns) == (1, 0)
+
+
+@pytest.mark.parametrize("spec, turns", [(OPUS, [PERSON_TURN]), (NEON, [PERSON_TURN, "aviso"])])
+async def test_a_message_sent_mid_turn_is_its_own_turn_only_where_the_cli_opens_one(repo, spec, turns):
+    hub, _ = new_hub(repo)
+    maestro = MaestroSession(hub, MaestroSpec.parse(spec))
+    hub.emit(Ev(E.USER, "hola", {"text": "hola"}, agent_id=MAESTRO_ID))
+    hub.emit(Ev(E.USER, "aviso", {"text": "aviso", "internal": "aviso"}, agent_id=MAESTRO_ID))
+    seen = []
+    measure = Stretch.measure
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Stretch, "measure", lambda self, data, **kw: (seen.append(kw["opener"]), measure(self, data, **kw)))
+        for _ in turns:
+            hub.emit(Ev(E.RESULT, "turno terminado", {"ok": True}, agent_id=MAESTRO_ID))
+    assert seen == turns and maestro._openers == []
+    maestro.detach()
+
+
+def test_the_line_leaves_out_what_the_engine_does_not_say(repo):
+    store = ConversationStore(repo / "conversations")
+    conversation = store.new("agy", "gemini-4-neon", None)
+    conversation.stretches[-1].turns, conversation.context_tokens = 1, 80_000
+    assert conversation.measured_line() == "Maestro: 1 turno (0 por avisos), lee 80 k por llamada (sin contar la caché)"
+    conversation.stretches[-1].engine = "codex"                     # its figure is a whole turn's sum
+    assert conversation.measured_line() == "Maestro: 1 turno (0 por avisos)"
+
+
+# -- compacting by size ------------------------------------------------------
+
+@pytest.mark.parametrize("keys, tokens, causes", [
+    ("compact_tokens = 150000", 150_001, ["compact_tokens = 150000"]),
+    ("compact_tokens = 150000", 150_000, []),                                       # «more than»
+    ("compact_at = 0.3\ncompact_tokens = 500000", 420_000, ["compact_at = 0.3"]),   # either one is enough
+    ("compact_at = 0.9\ncompact_tokens = 150000", 420_000, ["compact_tokens = 150000"]),
+    ("compact_at = 0.3\ncompact_tokens = 150000", 420_000, ["compact_at = 0.3", "compact_tokens = 150000"]),
+    ("compact_at = 0.9\ncompact_tokens = 500000", 420_000, []),
+    ("", 990_000, []),                                                              # both off: as before
+    ("compact_at = 0\ncompact_tokens = 0", 990_000, []),
+])
+async def test_a_maestro_is_compacted_in_a_pause_by_either_key(repo, monkeypatch, keys, tokens, causes):
+    (repo / "orq.toml").write_text(f"[maestro]\n{keys}\n", encoding="utf-8")
+    assert await compactions(repo, monkeypatch, OPUS, tokens) == causes
+
+
+async def test_codex_is_not_compacted_by_size(repo, monkeypatch):
+    (repo / "orq.toml").write_text("[maestro]\ncompact_tokens = 150000\n", encoding="utf-8")
+    assert await compactions(repo, monkeypatch, SPARK, 900_000) == []
+
+
+async def compactions(repo, monkeypatch, spec: str, tokens: int) -> list[str]:
+    """What the note names as causes when an idle Maestro that reads ``tokens`` is looked at; [] if it is left."""
+    hub, notes = new_hub(repo)
+    scheduler = Scheduler(hub)
+    maestro = MaestroSession(hub, MaestroSpec.parse(spec))
+    await say(maestro, "empieza")
+    asked = []
+
+    async def compact():
+        asked.append(True)
+        return "hecho"
+
+    monkeypatch.setattr(maestro, "compact_in_a_pause", compact)
+    monkeypatch.setattr(maestro, "context", lambda: (tokens, 1_000_000))
+    view = hub.fleet.agents[MAESTRO_ID]
+    view.state, view.state_since = "LISTO", time.time() - 300
+    scheduler._compact_in_a_pause()
+    await asyncio.sleep(0.05)
+    maestro.detach()
+    await maestro.close()
+    said = [n for n in notes if "no hay nada en marcha" in n]
+    assert len(said) == len(asked) <= 1
+    return [c.strip() for c in said[0].split("([maestro] ")[1].removesuffix(").").split(" y [maestro] ")] if said else []
+
+
+def test_the_key_is_in_the_template_validated_and_the_maestros_to_change(repo):
+    (repo / "orq.toml").write_text("[project]\nname = \"juego\"\n", encoding="utf-8")
+    profile = load_profile(repo)
+    assert profile.maestro_compact_tokens == 0 and "# compact_tokens = 250000" in PROFILE_TEMPLATE
+    for wrong in (-1, "mucho", 1.5, True):
+        with pytest.raises(perfil.PerfilError, match="maestro_compact_tokens"):
+            perfil.change(profile, perfil.Change("set", "maestro.compact_tokens", wrong, why="una prueba del tope"),
+                          "maestro")
+    what = perfil.Change("set", "maestro.compact_tokens", 200_000, why="lee demasiado en cada llamada")
+    assert not perfil.sensitive(what)
+    perfil.change(profile, what, "maestro")
+    assert load_profile(repo).maestro_compact_tokens == 200_000
+
+
+# -- how it is compacted ------------------------------------------------------
+
+SUMMARY = "RESUMEN-DEL-SALIENTE: la persona quiere una calculadora y falta revisar la división."
+
+
+@pytest.fixture
+def heard(tmp_path, monkeypatch):
+    """What the scripted CLI is sent, message by message."""
+    path = tmp_path / "recibido.jsonl"
+    monkeypatch.setenv("FAKE_LOG", str(path))
+    monkeypatch.setenv("FAKE_SUMMARY", SUMMARY)
+
+    def messages() -> list[str]:
+        return [json.loads(line)["text"] for line in path.read_text(encoding="utf-8").splitlines()]
+    return messages
+
+
+async def pause(scheduler: Scheduler) -> None:
+    """The pause the scheduler waits for, and whatever it starts in it."""
+    view = scheduler.hub.fleet.agents[MAESTRO_ID]
+    view.state_since = time.time() - 300
+    scheduler._compact_checked = 0.0
+    before = asyncio.all_tasks()
+    scheduler._compact_in_a_pause()
+    started = asyncio.all_tasks() - before
+    if started:
+        await asyncio.wait(started, timeout=60)
+
+
+async def big_maestro(repo, monkeypatch, spec: str) -> tuple[Scheduler, MaestroSession, list[str]]:
+    monkeypatch.setenv("FAKE_INPUT_TOKENS", "180000")
+    (repo / "orq.toml").write_text("[maestro]\ncompact_tokens = 150000\n", encoding="utf-8")
+    hub, notes = new_hub(repo)
+    scheduler = Scheduler(hub)
+    maestro = MaestroSession(hub, MaestroSpec.parse(spec))
+    await say(maestro, "empieza")
+    return scheduler, maestro, notes
+
+
+async def test_a_claude_maestro_compacts_its_own_session_once(repo, monkeypatch, heard):
+    scheduler, maestro, notes = await big_maestro(repo, monkeypatch, OPUS)
+    session = maestro.session_id
+    await pause(scheduler)
+    assert heard()[-1] == "/compact" and maestro.session_id == session
+    assert len(maestro.conversation.stretches) == 1                              # no hand-over
+    assert any("su CLI compacta la sesión ([maestro] compact_tokens = 150000)" in n for n in notes)
+    assert maestro.context()[0] == 0 and maestro.conversation.context_tokens == 0
+    stretch = maestro.stretch
+    assert (stretch.turns, stretch.person_turns, stretch.heavy_turns) == (2, 1, 0)
+    assert stretch.cost_usd == pytest.approx(0.02)                               # what compacting cost counts
+    await pause(scheduler)
+    assert heard().count("/compact") == 1                                        # the old figure is gone: no loop
+    text = maestro.store.text(maestro.conversation.id)
+    assert "contexto compactado por su CLI" in text and "/compact" not in text
+    maestro.detach()
+    await maestro.close()
+
+
+async def test_a_claude_that_does_not_compact_is_handed_over_instead(repo, monkeypatch, heard):
+    monkeypatch.setenv("FAKE_COMPACT", "fail")
+    scheduler, maestro, notes = await big_maestro(repo, monkeypatch, OPUS)
+    await pause(scheduler)
+    assert [s.origin for s in maestro.conversation.stretches] == ["nueva", "compacta"]
+    assert heard()[-2] == "/compact" and "[orq: relevo]" in heard()[-1] and maestro.conversation.handoff == SUMMARY
+    assert any("no compactó su sesión" in n for n in notes)
+    assert "Not enough messages" not in maestro.store.text(maestro.conversation.id)
+    maestro.detach()
+    await maestro.close()
+
+
+async def test_a_compaction_that_ends_in_error_leaves_the_session_as_it_was(repo, monkeypatch, heard):
+    monkeypatch.setenv("FAKE_COMPACT", "error")           # no quota, the API: a summary could not be asked for either
+    scheduler, maestro, notes = await big_maestro(repo, monkeypatch, OPUS)
+    await pause(scheduler)
+    assert len(maestro.conversation.stretches) == 1 and heard()[-1] == "/compact"
+    assert any("no llegó a compactar" in n for n in notes)
+    maestro.detach()
+    await maestro.close()
+
+
+async def test_another_engine_is_handed_over_and_slash_compactar_still_is(repo, monkeypatch, heard):
+    scheduler, maestro, _ = await big_maestro(repo, monkeypatch, NEON)
+    await pause(scheduler)
+    assert [s.origin for s in maestro.conversation.stretches] == ["nueva", "compacta"] and "/compact" not in heard()
+    maestro.detach()
+    await maestro.close()
+    hub, _ = new_hub(repo)
+    claude = MaestroSession(hub, MaestroSpec.parse(OPUS), resume=False)
+    await say(claude, "empieza")
+    await claude.compact()                                                       # /compactar, as before
+    assert claude.stretch.origin == "compacta" and "/compact" not in heard()
+    claude.detach()
+    await claude.close()
+
+
+@pytest.mark.parametrize("spec", [OPUS, NEON])
+async def test_without_quota_nothing_is_compacted(repo, monkeypatch, heard, spec):
+    scheduler, maestro, notes = await big_maestro(repo, monkeypatch, spec)
+    monkeypatch.setattr(scheduler.hub.quota, "can_dispatch", lambda *a, **kw: (False, "sin cuota"))
+    await pause(scheduler)
+    assert len(heard()) == 1 and len(maestro.conversation.stretches) == 1
+    assert not any("no hay nada en marcha" in n for n in notes)
+    maestro.detach()
+    await maestro.close()
+
+
+@pytest.mark.parametrize("spec", [OPUS, NEON])
+async def test_a_hand_over_carries_what_orq_knows_without_asking_the_model(repo, heard, spec):
+    hub, _ = new_hub(repo)
+    for n in range(1, 41):                                                       # more than the thirty lines of a start
+        hub.mailbox.create(Ticket(id=f"T-{n:03d}", title=f"tarea {n}", brief="x"))
+    closed = hub.mailbox.get("T-040")
+    closed.state = "DONE"
+    hub.mailbox.save(closed)
+    hub.decisions.save(Decision(id="D-001", question="¿Se publica hoy?", options=["sí", "no"]))
+    pendientes.put(hub.state_dir, ["Probar la calculadora", "Mirar D-001"], by="maestro")
+    pendientes.mark(hub.state_dir, [1], by="humano")
+    maestro = MaestroSession(hub, MaestroSpec.parse(spec))
+    await say(maestro, "empieza")
+    await maestro.compact()
+    await say(maestro, "sigue")
+    told = heard()[-1]
+    assert SUMMARY in told and "## Estado en orq ahora" in told
+    state = hub.mailbox.get("T-001").state_label()
+    assert f"- T-001 {state}" in told and "- T-039" in told and "- T-040" not in told
+    assert "decisión D-001 sin contestar: «¿Se publica hoy?»" in told
+    assert "## Lo que la persona tiene pendiente (orq pendientes)\n2. Mirar D-001" in told
+    assert "1. Probar la calculadora" not in told                                # done: no longer pending
+    maestro.detach()
+    await maestro.close()
+
+
+# -- the proposal ------------------------------------------------------------
+
+def measured(repo, heavy: int, keys: str = "") -> None:
+    (repo / "orq.toml").write_text(f"[project]\nname = \"juego\"\n[maestro]\n{keys}\n", encoding="utf-8")
+    store = ConversationStore(load_profile(repo).state_dir / "conversations")
+    conversation = store.new("claude", "opus", "high")
+    stretch = conversation.stretches[-1]
+    stretch.turns, stretch.notice_turns, stretch.heavy_turns = 30, 18, heavy
+    stretch.first_reads, stretch.heavy_at = [131_000, 140_000, 150_000], 262_000
+    stretch.peak_tokens, stretch.read_tokens, stretch.cost_usd = 310_000, 5_400_000, 4.5
+    store.save(conversation)
+    store.set_current(conversation.id)
+
+
+def test_rsi_proposes_compacting_with_the_measured_figures_and_does_not_do_it_itself(repo, capsys):
+    measured(repo, heavy=20)
+    assert cli.main(["rsi", "-C", str(repo)]) == 0
+    out = capsys.readouterr().out
+    proposal = next(p for p in rsi.known(load_profile(repo)) if p.kind == "compactar")
+    assert proposal.change == {"op": "set", "key": "maestro.compact_tokens", "value": 262_000}
+    assert not proposal.person and proposal.state == "abierta" and "puede aplicarla el Maestro" in out
+    assert proposal.why.startswith(
+        "en C-001, 20 turnos del Maestro leyeron más de 262k tokens por llamada, el doble de lo que leía al empezar "
+        "su tramo y no menos de 250k (el que más, 310k); lleva 30 turnos, 18 por avisos, 5.4M tokens leídos y 4.50 $.")
+    assert load_profile(repo).maestro_compact_tokens == 0                       # only proposed
+    assert cli.main(["rsi", "aplicar", proposal.id, "-C", str(repo)]) == 0
+    assert tomllib.loads((repo / "orq.toml").read_text(encoding="utf-8"))["maestro"]["compact_tokens"] == 262_000
+
+
+@pytest.mark.parametrize("heavy, keys", [(19, ""), (40, "compact_at = 0.3"), (40, "compact_tokens = 300000")])
+def test_rsi_says_nothing_with_too_few_heavy_turns_or_compaction_on(repo, heavy, keys):
+    measured(repo, heavy, keys)
+    fresh, _ = rsi.analyse(load_profile(repo))
+    assert [p for p in fresh if p.kind == "compactar"] == []

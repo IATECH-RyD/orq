@@ -12,11 +12,15 @@ real CLI's format. Scenarios:
   quota     reports a tripped usage limit and fails
   slow      waits FAKE_SLEEP seconds before answering
   linger    answers, then stays alive after its input ends (a command it left running in the background)
+  switch    each turn takes the scenario written in FAKE_SCENARIO (ok, fail, quota or busy-quota: a tool, then cut)
 
 Environment, all optional:
   FAKE_LOG           file where every message received is appended, one JSON object per line
   FAKE_LS            with FAKE_LOG, also record the files under the working folder and .orq/DIFF.patch
+  FAKE_SCENARIO      file the ``switch`` scenario reads before every turn
   FAKE_SUMMARY       what to answer when orq asks for a handover summary
+  FAKE_COMPACT       "fail": ``/compact`` answers that there is nothing to compact; "error": its turn ends in error
+                     (claude)
   FAKE_INPUT_TOKENS  context size to report on each reply
   FAKE_DIE_FILE      if this file exists, delete it and exit with an error before reading anything
                      (a session that cannot be resumed)
@@ -89,7 +93,8 @@ def remember(text: str) -> None:
 
 
 def claude_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
-    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake", "cwd": os.getcwd(),
+    out({"type": "system", "subtype": "init", "session_id": session,
+         "model": os.environ.get("FAKE_MODEL", "claude-fake"), "cwd": os.getcwd(),
          "permissionMode": "acceptEdits", "tools": ["Read"], "apiKeySource": "none"})
     for i, (name, tool_input) in enumerate(tools):
         tid = f"toolu_{turn}_{i}"
@@ -109,6 +114,32 @@ def claude_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
     if structured is not None:
         result["structured_output"] = structured
     out(result)
+
+
+def claude_compact(ok: bool) -> None:
+    """``/compact`` in print mode, as Claude Code 2.1.346 reports it: a boundary, then a result with no turns, no
+    text and no usage. When it cannot, the result is not an error either."""
+    error = "Not enough messages to compact."
+    init = {"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake", "cwd": os.getcwd(),
+            "permissionMode": "acceptEdits", "tools": ["Read"], "apiKeySource": "none"}
+    out({"type": "system", "subtype": "status", "status": "compacting"})
+    out({"type": "system", "subtype": "status", "status": None,
+         **({"compact_result": "success"} if ok else {"compact_result": "failed", "compact_error": error})})
+    out(init)
+    zero = {"input_tokens": 0, "output_tokens": 0}
+    if ok:
+        out({"type": "system", "subtype": "compact_boundary", "session_id": session,
+             "compact_metadata": {"trigger": "manual", "pre_tokens": READ, "post_tokens": 1700}})
+        out({"type": "user", "isSynthetic": True, "parent_tool_use_id": None,
+             "message": {"role": "user", "content": "This session is being continued from a previous conversation."}})
+        out({"type": "user", "isReplay": True, "parent_tool_use_id": None,
+             "message": {"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}})
+    else:
+        out({"type": "assistant", "parent_tool_use_id": None,
+             "message": {"model": "<synthetic>", "content": [{"type": "text", "text": error}], "usage": zero}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "" if ok else error,
+         "session_id": session, "num_turns": 0, "total_cost_usd": 0.01 * turn, "usage": zero,
+         "permission_denials": []})
 
 
 def agy_turn(text: str, ok: bool = True, structured=None, tools=()) -> None:
@@ -176,7 +207,19 @@ for line in _messages():
     turn += 1
     said = line if engine == "codex" else received(line)
     remember(said)
-    if "[orq: relevo]" in said and os.environ.get("FAKE_SUMMARY"):
+    if sys.argv[2] == "switch":
+        with open(os.environ["FAKE_SCENARIO"], encoding="utf-8") as fh:
+            scenario = fh.read().strip()
+    if scenario == "busy-quota":
+        if engine == "claude":
+            out({"type": "assistant", "parent_tool_use_id": None, "message": {
+                "content": [{"type": "tool_use", "id": f"tool-{turn}", "name": "Bash", "input": {"command": "orq status"}}]}})
+        scenario = "quota"
+    if engine == "claude" and said == "/compact" and os.environ.get("FAKE_COMPACT") == "error":
+        emit("", ok=False)
+    elif engine == "claude" and said == "/compact":
+        claude_compact(os.environ.get("FAKE_COMPACT") != "fail")
+    elif "[orq: relevo]" in said and os.environ.get("FAKE_SUMMARY"):
         emit(os.environ["FAKE_SUMMARY"])
     elif scenario == "ok":
         emit(f"respuesta {turn}")
@@ -225,6 +268,23 @@ for line in _messages():
             emit("**BLOQUEADO POR PERMISO:** ejecutar `npm pack simple-icons` para descargar los iconos\n\nLo demás está hecho.")
         else:
             emit("no puedo corregirlo sin red")
+    elif scenario in ("unrelated", "unrelated_commits", "unrelated_dirty"):
+        # commits its work once; asked to correct it, answers that the failure is not its own. ``unrelated`` touches
+        # nothing; the others commit something, or leave it uncommitted, before saying so
+        if not os.path.exists("trabajo.txt"):
+            with open("trabajo.txt", "w", encoding="utf-8") as fh:
+                fh.write("hecho\n")
+            git("add", "-A")
+            git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "trabajo")
+            emit("hecho")
+        else:
+            if scenario != "unrelated":
+                with open("intento.txt", "w", encoding="utf-8") as fh:
+                    fh.write("un intento\n")
+            if scenario == "unrelated_commits":
+                git("add", "-A")
+                git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "intento")
+            emit("## SIN CAMBIOS: " + os.environ.get("FAKE_SAYS", "es una prueba inestable, ajena a mi cambio"))
     elif scenario == "dirty":
         if not os.path.exists("suelto.txt"):
             with open("suelto.txt", "w", encoding="utf-8") as fh:

@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -34,7 +35,8 @@ from typing import TYPE_CHECKING
 
 from ..adapters.base import MODE_AUTHOR
 from ..config import MaestroSpec, Profile
-from . import gitops, models as M, reuso, review, worktrees
+from . import gitops, models as M, reintento, reuso, review, worktrees
+from .context import per_launch_rule
 from .events import shorten
 from .mailbox import Mailbox, MailboxError, atomic_write_text
 from .models import AgentReq
@@ -62,12 +64,54 @@ def branch_of(ticket: M.Ticket) -> str:
     return ticket.scope.branch or f"orq/{ticket.id.lower()}"
 
 
+def unintegrated(profile: Profile, ticket: M.Ticket) -> bool:
+    """``left_out``, taken as yes when git could not say: closing on it must not orphan a branch unannounced."""
+    return left_out(profile, ticket) is not False
+
+
+def left_out(profile: Profile, ticket: M.Ticket) -> bool | None:
+    """Whether a ticket's branch exists and holds work its target branch does not have yet; None when git could not
+    say, for whoever words it. A ticket that escalated before a reviewer approved it has no delivered commit, but its
+    branch does (T-020)."""
+    root = profile.root
+    branch = branch_of(ticket)
+    exists = worktrees.branch_exists(root, branch)
+    if not exists:
+        return exists
+    code, tip = worktrees._git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+    if code != 0 or not tip:
+        return None
+    target = profile.integrate.branch or worktrees.current_branch(root) or "HEAD"
+    if (ticket.merged_commit and tip == ticket.delivered_commit
+            and worktrees._git(root, "merge-base", "--is-ancestor", ticket.merged_commit, target)[0] == 0):
+        return False            # it went in and has not grown, whatever the target changed since
+    return not worktrees.is_merged(root, branch, target)
+
+
+def _closed_from(ticket: M.Ticket) -> str:
+    """What a closed ticket counts as when it is reopened to be integrated: it waited for the person (or was
+    being integrated), or else no reviewer's approval stands for it, as for an escalated one."""
+    events = ticket.events
+    at = len(events) - 1
+    while at >= 0 and events[at].state == M.DONE:
+        at -= 1
+    return M.AWAITING_HUMAN if at >= 0 and events[at].state in (M.AWAITING_HUMAN, M.MERGING) else M.ESCALATED
+
+
+def _closed_by_person(ticket: M.Ticket) -> bool:
+    last = ticket.events[-1] if ticket.events else None
+    return last is not None and last.state == M.DONE and last.by == "humano"
+
+
 def _unmet(profile: Profile, ticket: M.Ticket, accept_changes: bool) -> list[tuple[str, str]]:
     """The conditions of the Maestro integrating on its own that this ticket does not meet, in the order they are
     told: ``(what, message for the person)``. Empty when the Maestro may integrate it by itself."""
     spec = profile.integrate
     mine = "eso lo integra la persona (desde la interfaz, el teléfono o `orq ticket integrate`). Déjale una decisión"
     out: list[tuple[str, str]] = []
+    if _closed_by_person(ticket):
+        out.append(("lo cerró la persona sin integrarlo",
+                    f"{ticket.id} lo cerró la persona con su trabajo sin integrar: reabrirlo es suyo; {mine}."))
     if ticket.state != M.AWAITING_HUMAN:
         out.append((f"sin aprobación (está {ticket.state_label()})",
                     f"{ticket.id} está en {ticket.state_label()}, no aprobado por su revisor: {mine}."))
@@ -79,6 +123,16 @@ def _unmet(profile: Profile, ticket: M.Ticket, accept_changes: bool) -> list[tup
     if not approvals or any(v.get("verdict") != "APPROVE" for v in last):
         out.append(("sin la aprobación de su revisor en esta ronda",
                     f"{ticket.id} no tiene la aprobación de su revisor en esta ronda: {mine}."))
+    else:
+        # an approval is of a commit: one from before its author went on, or a reviewer that had not finished when it
+        # was approved (orq ticket approve), says nothing of what would go in
+        final = {str(v.get("reviewer")): v for v in last}
+        waited = {r.label() for r in ticket.reviews} | set(final)
+        blind = sorted(r for r in waited if not ticket.delivered_commit
+                       or (final.get(r) or {}).get("commit") != ticket.delivered_commit)
+        if blind:
+            what = f"el commit que se integraría ({(ticket.delivered_commit or '?')[:7]}) no lo aprobó {', '.join(blind)}"
+            out.append((what, f"{ticket.id}: {what}: {mine}."))
     held = [i for v in last for i in review.blocking(v)]
     if held:
         which = ", ".join(f"{i['n']} ({i['severity']})" for i in held if i.get("n")) or str(len(held))
@@ -116,6 +170,80 @@ def _own_decision(profile: Profile, ticket: M.Ticket, accept_changes: bool) -> N
         raise Stop(unmet[0][1])
 
 
+#: the first git with ``git hook run``, which runs a hook as git itself does (``core.hooksPath``, its shebang on Windows)
+HOOK_RUN_SINCE = (2, 36)
+#: the longest the project's commit-msg hook may take when it is tried, in seconds
+HOOK_TIMEOUT = 60
+#: what git says when a hook is there but cannot be started: no verdict on the message
+_HOOK_UNRUNNABLE = re.compile(r"^(?:error|fatal): cannot (?:spawn|run|exec)", re.M)
+
+
+def _commit_msg_hook(root: Path, message: str) -> str:
+    """What the project's commit-msg hook says when it refuses ``message``; "" when it accepts it, there is none, or
+    it cannot be tried (git before 2.36, a hook that does not start or does not finish). Git runs it on a temporary
+    file with the message: nothing is committed."""
+    from . import lote
+
+    if lote.git_version(root) < HOOK_RUN_SINCE:
+        return ""
+    try:
+        with tempfile.TemporaryDirectory(prefix="orq-msg-", ignore_cleanup_errors=True) as tmp:
+            path, said = Path(tmp) / "COMMIT_EDITMSG", Path(tmp) / "salida.txt"
+            path.write_text(message, encoding="utf-8", newline="\n")
+            # to a file, not a pipe: a hook's own child left alive would keep the pipe open past the timeout
+            with said.open("wb") as out:
+                done = subprocess.run(["git", "hook", "run", "--ignore-missing", "commit-msg", "--", path.as_posix()],
+                                      cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                      creationflags=getattr(worktrees, "_NO_WINDOW", 0), timeout=HOOK_TIMEOUT)
+            text = said.read_text(encoding="utf-8", errors="replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if done.returncode == 0 or _HOOK_UNRUNNABLE.search(text):
+        return ""
+    return text[-800:] or f"(sin salida; acabó con código {done.returncode})"
+
+
+def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool = True,
+             tickets: list[M.Ticket] | None = None) -> str:
+    """The cheap failures of an integration, told when it is asked for and not when its turn comes: the message the
+    commit will have (``[integrate] subject_max`` and the project's commit-msg hook) and, with ``rehearse``, the merge
+    itself, in git objects only. Returns why it would fail, or "". Only an early look: ``integrate`` checks again, and
+    whatever cannot be tried here is no refusal. Nothing is written in the project."""
+    from . import lote
+
+    root, spec = profile.root, profile.integrate
+    branch = branch_of(ticket)
+    target = lote.target_of(profile)
+    # the same commit `request` will ask for: what was delivered, or the new tip when that is accepted
+    wanted = lote._commit(root, f"refs/heads/{branch}") or ticket.delivered_commit or ""
+    before = lote._commit(root, f"refs/heads/{target}") if target else ""
+    if not wanted or not before or worktrees.is_merged(root, wanted, target):
+        return ""                       # nothing to try, or nothing left to commit (only closing steps)
+    # the very message the integration will compose, without the commits of the work the branch was built on
+    code, log = lote._git(root, *_message_log(target, wanted, built_on(root, tickets or [], ticket, target, wanted)))
+    if code == 0:
+        composed = _compose(log, branch, message)
+        again = f'orq ticket integrate {ticket.id} --message "tipo(ámbito): asunto"'
+        subject = " ".join(composed.strip().split("\n\n", 1)[0].splitlines())
+        if spec.subject_max > 0 and len(subject) > spec.subject_max:
+            return (f"el asunto del commit de integración tiene {len(subject)} caracteres y [integrate] subject_max es "
+                    f"{spec.subject_max}: «{shorten(subject, 160)}». No se ha pedido; usa otro mensaje: {again}")
+        said = _commit_msg_hook(root, composed)
+        if said:
+            return (f"el hook commit-msg del proyecto rechaza el mensaje del commit de integración:\n{said}\n"
+                    f"No se ha pedido; usa otro mensaje: {again}")
+    if not rehearse or not lote.has_merge_tree(root):
+        return ""
+    try:
+        code, _, clash = lote._merged_tree(root, before, wanted)
+    except Stop:
+        return ""                       # git could not rehearse it: the integration itself will say
+    if code != 1:
+        return ""
+    where = ", ".join(clash) or "(no se pudo saber en qué archivos)"
+    return f"{branch} choca con {target} en: {where}. No se ha pedido. {lote.clash_text(ticket.id, target, where)}"
+
+
 def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = "", by: str = "humano",
             accept_changes: bool = False, caller: str = "humano", publish: bool = False, motivo: str = "",
             pleno=None, batch: tuple[str, int, int] | None = None) -> str:
@@ -137,12 +265,27 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
 
     ``batch``: ``(id, place, of)`` when it is asked for as part of «Integrar todos» (core/lote.py). One that is still
     asked for in a batch is not asked for again on its own (it would leave the batch, and the batch would go on
-    without it); one of a batch whose integration did not end integrated first stops the rest of its batch."""
+    without it); one of a batch whose integration did not end integrated first stops the rest of its batch.
+
+    Before anything is written, ``precheck`` refuses a message the project would not take and a merge that would
+    clash. In a batch the merge is not tried here: the plan already did it, each one on top of the ones before."""
     from . import pleno as P
 
     ticket = box.get(ticket_id)
     if ticket.kind not in ("implement", "spike"):
         raise Stop(f"{ticket.id} es un ticket {ticket.kind}: solo se integra lo que un autor escribió en su rama")
+    # closed with its work left out: judged as it was when it was closed, and reopened only once all says yes
+    closed = ticket.state == M.DONE
+    if closed:
+        left = left_out(profile, ticket)
+        if left is None:            # reopening it would claim work is left out, which nobody has seen
+            raise Stop(f"{ticket.id}: no se pudo comprobar la rama {branch_of(ticket)}: no se ha reabierto ni pedido "
+                       f"nada. Repite la orden")
+        if not left:
+            why = ("ya está integrado" if ticket.merged_commit else "está HECHO") + (
+                f" y no tiene trabajo sin integrar en su rama {branch_of(ticket)}")
+            raise Stop(f"{ticket.id} {why}: no hay nada que integrar")
+        ticket = ticket.model_copy(update={"state": _closed_from(ticket)})
     # still in a batch it would leave: refused while that batch is healthy; the batch is closed only once
     # everything below has said yes (a request refused changes nothing)
     old_batch = ticket.merge_batch if ticket.merge_batch and (batch is None or batch[0] != ticket.merge_batch) else ""
@@ -153,7 +296,7 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
                        f"a la cola o cancélalo")
         if ticket.state == M.MERGING:
             raise Stop(f"{ticket.id} se está integrando ahora, en el lote {old_batch}: espera a que acabe")
-        if ticket.state == M.DONE or ticket.merged_commit:
+        if not closed and (ticket.state == M.DONE or ticket.merged_commit):
             raise Stop(f"{ticket.id} ya está integrado (lote {old_batch}): no hay nada que pedir")
         busy = [t.id for t in box.list() if t.merge_batch == old_batch and t.id != ticket.id and t.state == M.MERGING]
         if busy:
@@ -170,8 +313,23 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
         by = P.BY
     elif caller == "maestro" and publish:
         raise Stop("pedir el push al integrar (--publicar) es de la persona; el Maestro, solo con el poder pleno")
+    elif caller == "maestro" and closed and _closed_by_person(ticket):
+        # whatever `[integrate] by` says: leaving that work out was the person's decision
+        raise Stop(f"{ticket.id} lo cerró la persona con su trabajo sin integrar: reabrirlo para integrarlo es suyo (o del "
+                   f"poder pleno, con --motivo). Si crees que hace falta, dilo en tu respuesta o déjale una decisión.")
     elif caller == "maestro" and profile.integrate.by == "maestro":
         _own_decision(profile, ticket, accept_changes)
+    if ticket.state in (M.ESCALATED, M.AWAITING_HUMAN):
+        # a branch that moved and is not accepted is refused below, with its own words
+        code, tip = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{branch_of(ticket)}^{{commit}}")
+        moved = code == 0 and tip and ticket.delivered_commit and tip != ticket.delivered_commit
+        if accept_changes or not moved:
+            # a closed one that clashes is not refused here: the way out is its queue, which a closed ticket does not
+            # take. Its integration says so, moves nothing and leaves it waiting, where it does
+            problem = precheck(profile, ticket, message or ticket.merge_message or "", rehearse=batch is None and not closed,
+                               tickets=box.list())
+            if problem:
+                raise Stop(problem)
     if pleno is not None and caller == "maestro":
         # what would stop it below is said before anything is written: the trail holds what was asked for
         if ticket.state not in (M.ESCALATED, M.AWAITING_HUMAN):
@@ -187,6 +345,14 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
                      skipped=skipped, ticket=ticket.id, push=bool(publish) or None)
         except P.TrailError as exc:
             raise Stop(str(exc)) from exc
+    if closed:
+        code, tip = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{branch_of(ticket)}^{{commit}}")
+        if code == 0 and tip and ticket.delivered_commit and tip != ticket.delivered_commit and not accept_changes:
+            raise Stop(f"la rama {branch_of(ticket)} cambió después de lo que se entregó (era "
+                       f"{ticket.delivered_commit[:7]}, ahora está en {tip[:7]}): eso no pasó por el revisor. Para "
+                       f"integrarlo igualmente: orq ticket integrate {ticket.id} --accept-changes")
+        ticket = box.reopen(ticket.id, ticket.state, f"se reabre para integrarlo: estaba HECHO con trabajo sin integrar "
+                                                     f"en {branch_of(ticket)}", by=by)
     if ticket.state == M.ESCALATED:
         box.transition(ticket.id, M.AWAITING_HUMAN, ACCEPTED_WITH_PLENO
                        + (f": {motivo}" if motivo else "") if by == P.BY else "la persona lo acepta como está", by=by)
@@ -233,16 +399,50 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
     return profile.integrate.branch or "la rama que tenga la carpeta del proyecto"
 
 
-async def squash_message(root: Path, target: str, branch: str, given: str = "") -> str:
+def built_on(root: Path, tickets: list[M.Ticket], ticket: M.Ticket, target: str, commit: str) -> list[str]:
+    """The commits of ``commit`` that are other tickets' work already integrated (each as a single commit, so git
+    still counts theirs as this ticket's): what they delivered, or the earlier commit of it this one started from."""
+    from .lote import _git, _is_ancestor
+
+    mine = set(_git(root, "rev-list", commit, f"^{target}")[1].split())
+    found = []
+    for other in tickets:
+        if other.id == ticket.id or not other.merged_commit or not other.delivered_commit:
+            continue
+        if other.delivered_commit in mine:
+            shared = other.delivered_commit
+        elif ticket.base in mine and _is_ancestor(root, ticket.base or "", other.delivered_commit):
+            shared = ticket.base or ""
+        else:
+            continue
+        if _is_ancestor(root, other.merged_commit, target):
+            found.append(shared)
+    return list(dict.fromkeys(found))
+
+
+async def squash_message(root: Path, target: str, branch: str, given: str = "", without: list[str] | None = None) -> str:
     """The message of the single commit a branch becomes: the given one, or the branch's own first
     subject, with the other subjects listed and the co-author lines of every commit kept (they are
-    how a later audit knows which laboratory wrote the code)."""
-    _, out, _ = await gitops.git(root, "log", "--reverse", "--format=%s%x00%b%x1e", f"{target}..{branch}")
-    commits = [c.strip("\n").split("\x00", 1) for c in out.split("\x1e") if c.strip()]
-    subjects = [c[0].strip() for c in commits if c and c[0].strip()]
+    how a later audit knows which laboratory wrote the code). ``without``: commits whose work, and all before it, is
+    not the branch's own (``built_on``)."""
+    _, out, _ = await gitops.git(root, *_message_log(target, branch, without))
+    return _compose(out, branch, given)
+
+
+def _message_log(target: str, branch: str, without: list[str] | None = None) -> list[str]:
+    """The ``git log`` that ``_compose`` reads."""
+    return ["log", "--reverse", "--format=%P%x00%s%x00%b%x1e", f"{target}..{branch}",
+            *(f"^{commit}" for commit in without or [])]
+
+
+def _compose(out: str, branch: str, given: str = "") -> str:
+    """``squash_message`` from the output of its ``git log``."""
+    commits = [c.strip("\n").split("\x00", 2) for c in out.split("\x1e") if c.strip()]
+    # a merge commit (the branch put up to date, or a clash solved) is no subject of the work; its co-authors are
+    subjects = [c[1].strip() for c in commits if len(c) > 1 and c[1].strip() and len(c[0].split()) < 2]
     trailers: list[str] = []
     for commit in commits:
-        for line in _TRAILER.findall(commit[1] if len(commit) > 1 else ""):
+        for line in _TRAILER.findall(commit[2] if len(commit) > 2 else ""):
             if line.strip() not in trailers:
                 trailers.append(line.strip())
     head = given.strip() or (subjects[0] if subjects else f"integra {branch}")
@@ -259,15 +459,20 @@ def drop(root: Path, state_dir: Path, folder: Path, branch: str) -> str:
     """Remove an integration's own folder and branch, as far as it can be done. Returns what could not be
     done (a file in use), or an empty text. Never raises: it also runs while everything else is failing."""
     problem = ""
-    try:
-        if folder.exists():
-            worktrees.remove(root, folder, state_dir)
-    except OSError as exc:
-        problem = f"no se pudo borrar {folder}: {exc}"
+    # where git has it, which may be where work folders went before [worktrees] dir changed
+    held = worktrees.folder_of_branch(root, branch)
+    for where in dict.fromkeys([folder, held] if held is not None and held.name == folder.name else [folder]):
+        try:
+            if where.exists():
+                worktrees.remove(root, where, state_dir)
+        except OSError as exc:
+            problem = f"no se pudo borrar {where}: {exc}"
     worktrees._git(root, "worktree", "prune")       # a folder that is gone may still be registered
     worktrees._git(root, "branch", "-D", branch)
-    if worktrees._git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")[0] == 0:
-        problem = problem or f"no se pudo borrar la rama {branch}"
+    exists = worktrees.branch_exists(root, branch)
+    if exists is not False:
+        problem = problem or (f"no se pudo borrar la rama {branch}" if exists
+                              else f"no se pudo comprobar si la rama {branch} se borró")
     return problem
 
 
@@ -304,6 +509,14 @@ class Steps:
         if item is not None and item["state"] != "run":
             item.update(state="run", start=now)
         self._save()
+
+    def restart(self, key: str, detail: str) -> None:
+        """A running step that waited for its lock starts now: the wait is not time it took (core/salud.py)."""
+        item = self._get(key)
+        if item is not None:
+            item.pop("end", None)
+            item.update(state="run", start=round(time.time(), 1), detail=detail)
+            self._save()
 
     def mark(self, key: str, state: str, detail: str = "") -> None:
         item = self._get(key)
@@ -351,18 +564,37 @@ async def _run_gates(sched: "Scheduler", ticket_id: str, names: list[str], where
             continue
         if steps is not None:
             steps.run(key)
-        wait = (lambda why, key=key: steps.mark(key, "run", f"espera: {why}" if why else "con su cerrojo")) if steps is not None else None
-        code, tail = await sched._run_gate(ticket_id, name, command, where, gate.timeout_min * 60, on_wait=wait)
+        wait = (lambda why, key=key: steps.mark(key, "run", f"espera: {why}") if why
+                else steps.restart(key, "con su cerrojo")) if steps is not None else None
+        # not the closing steps either: a retry would build or install a second time
+        retry = gate.retry_cmd.replace("{base}", base) if prefix == "gate" else ""
+        code, tail = await sched._run_gate(ticket_id, name, command, where, gate.timeout_min * 60, on_wait=wait,
+                                           retry=retry, ok_exit=gate.ok_exit)
+        retried = sched._gate_retry.get(ticket_id)
+        if retried:
+            sched._said_retried(ticket_id, name, retried, "integración")
         if code not in gate.ok_exit:
+            if retried and retried.get("refused"):
+                raise Stop(f"{label} «{name}» falló (código {code}). {reintento.refusal_text(retried)}\n"
+                           f"Últimas líneas:\n{tail[-1500:]}")
+            if retried:
+                raise Stop(f"{label} «{name}» falló (código {code}), también al reintentarla. Reintento:\n{tail[-900:]}\n"
+                           f"Primer intento (código {retried['code']}):\n{retried['tail'][-900:]}")
             raise Stop(f"{label} «{name}» falló (código {code}). Últimas líneas:\n{tail[-1500:]}")
-        await sched._remember_pass(ticket_id, name, seen, where, "integración")
+        if not retried:
+            await sched._remember_pass(ticket_id, name, seen, where, "integración")
+        elif steps is not None:
+            steps.mark(key, "ok", reintento.step_detail(retried))
 
 
 def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: str, target: str) -> str:
     """Remove the ticket's work folder and branch, only if nothing would be lost. Returns why they stay."""
     ticket = box.get(ticket_id)
-    own = Path(ticket.worktree) if ticket.worktree else state_dir / "worktrees" / ticket.id
-    exists = worktrees._git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")[0] == 0
+    own = (Path(ticket.worktree) if ticket.worktree
+           else worktrees.folder_of_branch(root, branch) or state_dir / "worktrees" / ticket.id)
+    exists = worktrees.branch_exists(root, branch)
+    if exists is None:
+        return f"no se pudo comprobar la rama {branch}: se queda, con su carpeta"
     if exists and not worktrees.is_merged(root, branch, target):
         return f"la rama {branch} tiene trabajo que no está en {target}: se queda, con su carpeta"
     if own.exists() and not worktrees.is_clean(own):
@@ -435,7 +667,7 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
     hub.mailbox.save(ticket)
     branch = branch_of(ticket)
     sched._move(ticket_id, M.MERGING, "integrando")
-    folder = hub.state_dir / "worktrees" / f"{ticket.id}-integra"
+    folder = worktrees.base_dir(profile) / f"{ticket.id}-integra"
     temp_branch = f"orq/integra-{ticket.id.lower()}"
     merged: str | None = ticket.merged_commit
     target = spec.branch
@@ -523,7 +755,9 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
 
                     where = ', '.join(clash.split()) or (err or out).strip()[:300]
                     raise Stop(f"{branch} choca con {target} en: {where}. {clash_text(ticket_id, target, where)}")
-                message = await squash_message(root, target, wanted, ticket.merge_message)
+                message = await squash_message(root, target, wanted, ticket.merge_message,
+                                               await asyncio.to_thread(built_on, root, hub.mailbox.list(), ticket,
+                                                                       target, wanted))
                 with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
                     fh.write(message)
                 try:
@@ -696,7 +930,8 @@ async def _closing_agent(sched: "Scheduler", ticket_id: str, target: str, short:
              f"integración y los pasos de cierre del proyecto pasados.\n\n## Qué se pide\n"
              f"{_filled(spec.brief, ticket.id, short) or 'Deja constancia de la integración donde el proyecto lleva sus notas entre sesiones.'}\n\n"
              f"## Reglas\n- No hagas push ni cambies de rama.\n- No toques el código que se acaba de integrar: si ves un "
-             f"problema, dilo en tu respuesta.\n- Si confirmas algo, que sea solo lo que este encargo te pide.\n\n"
+             f"problema, dilo en tu respuesta.\n- Si confirmas algo, que sea solo lo que este encargo te pide.\n"
+             f"{per_launch_rule(hub.profile.locks_per_launch)}\n"
              f"## Entrega\nTu respuesta final dice qué dejaste escrito y dónde, y qué queda abierto.\n")
     outcome = await sched._run_agent(ticket_id, req, brief, cwd=hub.profile.root, mode=MODE_AUTHOR)
     path = sched._deliveries() / f"{sched._free_stem(f'{ticket_id}-integrador', '.md')}.md"

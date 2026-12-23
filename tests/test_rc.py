@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import queue
 import threading
 import time
@@ -227,6 +228,51 @@ def test_an_order_is_only_accepted_signed_fresh_and_once():
     book = Book.load()
     book.revoke(book.get(dev))
     assert "emparejado" in refused(*signed(n + 2))
+
+
+def save_within_the_same_tick(write) -> None:
+    """``write`` saves the device file, and the file keeps the time it had: what a coarse file clock does."""
+    path = Book.path()
+    before = path.stat()
+    write()
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def said_by(gate: Gate, dev: str, key: bytes) -> str:
+    sent = order("S-1", dev, key, {"op": "say", "text": "hola"})
+    return gate.check(dev, sent["n"], sent["body"], sent["sig"])[1]["op"]
+
+
+def test_the_gate_sees_a_pairing_saved_with_the_same_file_time():
+    gate = Gate("S-1")
+    paired = []
+    save_within_the_same_tick(lambda: paired.append(paired_phone()))
+    dev, key, _ = paired[0]
+    assert gate.changed() and not gate.changed()
+    assert said_by(gate, dev, key) == "say"
+
+
+def test_the_gate_sees_a_revocation_saved_with_the_same_file_time():
+    dev, key, _ = paired_phone()
+    gate = Gate("S-1")
+    assert said_by(gate, dev, key) == "say"
+    book = Book.load()
+    save_within_the_same_tick(lambda: book.revoke(book.get(dev)))
+    assert gate.changed() and not gate.changed()
+    with pytest.raises(Refused, match="emparejado"):
+        said_by(gate, dev, key)
+
+
+def test_the_gate_sees_a_save_that_changes_neither_the_file_time_nor_its_size():
+    dev, _, _ = paired_phone("Antes")
+    gate = Gate("S-1")
+    size = Book.path().stat().st_size
+    book = Book.load()
+    book.get(dev).name = "Luego"
+    save_within_the_same_tick(book.save)
+    assert Book.path().stat().st_size == size
+    assert gate.changed() and gate.book.get(dev).name == "Luego"
 
 
 def test_the_qr_code_is_the_one_an_independent_reader_decoded():
@@ -945,7 +991,7 @@ async def test_slash_clear_from_the_phone_opens_a_new_conversation_and_a_session
     host.stop = lambda: stopped.append(True)
     result = await give(bridge, wire, dev, key, {"op": "session.close"}, n + 7)
     assert result["ok"] and "Se cierra" in result["text"] and stopped == []
-    await asyncio.sleep(1.7)
+    await eventually(lambda: stopped, timeout=10)
     assert stopped == [True]
 
 

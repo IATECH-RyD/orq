@@ -7,9 +7,11 @@ messages. Now:
 - **Buzón.** Each project has an inbox (``state/<proyecto>/buzon``). ``orq say --to <sesión> "…"`` leaves a
   message there, and so does ``orq say`` when that project's session is already open (it used to refuse). The
   session hands each message to its Maestro.
-- **Eventos.** The session watches what a Maestro used to poll for and tells it in one message: a lock someone
-  else held (the CI takes ``unity``) is free again, if this project cares about that lock; a permission request
-  has waited more than 10 minutes.
+- **Eventos.** The session watches what a Maestro used to poll for: a lock someone else held (the CI takes
+  ``unity``) is free again, if this project cares about that lock; a permission request has waited more than
+  10 minutes.
+
+Both reach the Maestro through ``core/avisos.py``, grouped with the rest of orq's notices.
 """
 
 from __future__ import annotations
@@ -58,8 +60,7 @@ def relevant_locks(profile, tickets, locks_needed) -> set[str]:
     """The locks whose release is worth a turn of this project's Maestro: locks are shared by every project on
     the computer. Those the project declares (its own and its gates') and those an open ticket needs.
     ``locks_needed`` is ``Scheduler.locks_needed``: the ticket's own, plus those of ``[integrate]`` only while it
-    waits to be integrated."""
-    from . import locks
+    waits to be integrated. As core/locks.py knows them: its ``main`` is not that of another project."""
     from .models import TERMINAL_STATES
 
     names = list(profile.locks)
@@ -68,7 +69,7 @@ def relevant_locks(profile, tickets, locks_needed) -> set[str]:
     for ticket in tickets:
         if ticket.state not in TERMINAL_STATES:
             names += locks_needed(ticket)
-    return {locks.norm(n) for n in names if n.strip()}
+    return set(profile.lock_keys(names))
 
 
 class Watcher:
@@ -80,22 +81,37 @@ class Watcher:
         self.told_permissions: set[str] = set()
 
     def events(self, state_dir: Path, now: float | None = None, *, wanted: set[str]) -> list[str]:
+        """Both kinds: locks freed, then permissions waiting."""
+        return self.freed_locks(wanted, now) + self.stale_permissions(state_dir, now)
+
+    def freed_locks(self, wanted: set[str], now: float | None = None) -> list[str]:
         """``wanted``: the locks this project cares about (``relevant_locks``); other releases are not told."""
         from . import locks
+
+        now = now or time.time()
+        out: list[str] = []
+        try:
+            holds = {k: dict(v) for k, v in (locks._look().get("holds") or {}).items()}
+        except OSError:
+            return []       # not known is not free: what was held is kept, and the next look compares with it
+        if self.holds is not None:
+            for name, before in self.holds.items():
+                holder = str(before.get("holder") or "")
+                ours = [n for n in wanted if locks.clash(n, name)]
+                free = any(all(not locks.clash(n, held) for held in holds) for n in ours)
+                if not free or holder.startswith(f"orq {self.project} "):
+                    continue                # nothing to this project, still held, or one of its own tickets had it
+                since = time.strftime("%H:%M", time.localtime(float(before.get("since") or now)))
+                out.append(f"el cerrojo «{locks.label(name)}» quedó libre (lo tenía {holder} desde las {since}"
+                           + (f", para {before.get('purpose')}" if before.get("purpose") else "") + ")")
+        self.holds = holds
+        return out
+
+    def stale_permissions(self, state_dir: Path, now: float | None = None) -> list[str]:
         from .mailbox import DecisionStore
 
         now = now or time.time()
         out: list[str] = []
-        holds = {k: dict(v) for k, v in (locks._load().get("holds") or {}).items()}
-        if self.holds is not None:
-            for name, before in self.holds.items():
-                holder = str(before.get("holder") or "")
-                if name in holds or name not in wanted or holder.startswith(f"orq {self.project} "):
-                    continue                # still held, nothing to this project, or one of its own tickets had it
-                since = time.strftime("%H:%M", time.localtime(float(before.get("since") or now)))
-                out.append(f"el cerrojo «{name}» quedó libre (lo tenía {holder} desde las {since}"
-                           + (f", para {before.get('purpose')}" if before.get("purpose") else "") + ")")
-        self.holds = holds
         try:
             pending = DecisionStore(Path(state_dir) / "decisions").pending()
         except Exception:
@@ -110,11 +126,6 @@ class Watcher:
         return out
 
 
-def message(events: list[str], letters: list[dict]) -> str:
-    """One message for the Maestro with everything new, so that it costs one turn."""
-    parts = []
-    for letter in letters:
-        parts.append(f"[mensaje de {letter.get('from') or 'otra sesión'}] {letter.get('text') or ''}".strip())
-    if events:
-        parts.append("[aviso de orq] " + ("; ".join(events) if len(events) > 1 else events[0]) + ".")
-    return "\n\n".join(parts)
+def letter_text(letter: dict) -> str:
+    """A message from another session, as the Maestro reads it."""
+    return f"[mensaje de {letter.get('from') or 'otra sesión'}] {letter.get('text') or ''}".strip()

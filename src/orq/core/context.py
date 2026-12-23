@@ -8,6 +8,8 @@ what it will never use.
 
 from __future__ import annotations
 
+import difflib
+import glob
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +18,7 @@ from ..config import Profile
 from .kit import kit_for, role_brief, rules_for, skill_index
 from .models import ReviewReq, Ticket
 from .review import _glob
+from .worktrees import _git
 
 #: instruction files a CLI may load on its own from the working folder
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -180,6 +183,57 @@ def _inside_project(name: str, root: Path) -> str:
         return name
 
 
+def path_exists(root: Path, name: str, base: str | None = None) -> bool:
+    """Whether a path a new ticket names is there: a file or a folder, given in full or relative to the project; a
+    glob that matches something; or, with ``base``, a path of that commit. A URL is not a path: it passes."""
+    text = str(name).strip().replace("\\", "/")
+    if not text or "://" in text:
+        return True
+    full = Path(text) if Path(text).is_absolute() else root / text
+    try:
+        if full.exists():
+            return True
+        if any(char in text for char in "*?["):
+            pattern = text if Path(text).is_absolute() else f"{glob.escape(str(root))}/{text}"
+            if next(glob.iglob(pattern, recursive=True), None) is not None:
+                return True
+        if base:
+            inside = _inside_project(text, root)
+            return not Path(inside).is_absolute() and _git(root, "cat-file", "-e", f"{base}:{inside}")[0] == 0
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def similar_path(root: Path, name: str) -> str:
+    """The file or folder of the project most like a path that is not there; "" when none is close."""
+    text = _inside_project(str(name).strip(), root).replace("\\", "/").rstrip("/")
+    if Path(text).is_absolute():
+        try:
+            folder = Path(text).parent
+            close = difflib.get_close_matches(Path(text).name, [p.name for p in folder.iterdir()], n=1)
+            return (folder / close[0]).as_posix() if close else ""
+        except OSError:
+            return ""
+    code, out = _git(root, "-c", "core.quotepath=off", "ls-files", "--cached", "--others", "--exclude-standard")
+    if code != 0:
+        return ""
+    paths = [line for line in out.splitlines() if line]
+    paths += sorted({parent.as_posix() for path in paths for parent in Path(path).parents if parent.parts})
+    by_name: dict[str, list[str]] = {}
+    for path in paths:
+        by_name.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    leaf = text.rsplit("/", 1)[-1]
+    # the same name in another folder first (a file that was moved), then a path written almost right, then a name
+    if leaf in by_name:
+        return difflib.get_close_matches(text, by_name[leaf], n=1, cutoff=0.0)[0]
+    close = difflib.get_close_matches(text, paths, n=1, cutoff=0.8)
+    if close:
+        return close[0]
+    close = difflib.get_close_matches(leaf, list(by_name), n=1, cutoff=0.7)
+    return difflib.get_close_matches(text, by_name[close[0]], n=1, cutoff=0.0)[0] if close else ""
+
+
 def outside_dirs(ticket: Ticket, root: Path) -> list[Path]:
     """Folders of a ticket's context files that are outside the project (a report in orq's deliveries)."""
     found: list[Path] = []
@@ -203,9 +257,17 @@ def _never_read(profile: Profile) -> str:
 
 
 def _criteria(ticket: Ticket) -> str:
-    if not ticket.acceptance_criteria:
+    """The criteria in force; when they changed after the ticket was created (orq ticket criterios), it says so and
+    why, so that nobody judges by the old ones."""
+    changed = ""
+    if ticket.criteria_changes:
+        why = "; ".join(str(c.get("motivo") or "").strip() for c in ticket.criteria_changes)
+        changed = (f"Estos criterios cambiaron después de crear el ticket (motivo: {why}). Son los vigentes: sustituyen "
+                   f"a los anteriores, aunque el texto del encargo o un hallazgo antiguo aún los mencione.\n")
+    elif not ticket.acceptance_criteria:
         return ""
-    return "\n## Criterios de aceptación\n" + "\n".join(f"- {c}" for c in ticket.acceptance_criteria) + "\n"
+    items = "\n".join(f"- {c}" for c in ticket.acceptance_criteria) or "- (ninguno: se retiraron todos)"
+    return f"\n## Criterios de aceptación\n{changed}{items}\n"
 
 
 def _context(ticket: Ticket, reading: Reading | None) -> str:
@@ -244,6 +306,23 @@ def needs_writer(text: str) -> list[str]:
 
 #: how an author answers a correction it cannot make: one line, so nobody rereads a whole turn to learn it
 NO_CHANGES_MARK = "SIN CAMBIOS:"
+
+
+#: what an author hands in: short and always the same shape, because the Maestro reads it and keeps it in its context.
+#: orq reads parts of it later: the bullets under «Lecciones» (core/rsi.py ``lesson_proposals``), «Sin verificar»
+#: (``unverified``) and the permission mark on the first line (``blocked_by``). Keep those titles.
+AUTHOR_DELIVERY = (
+    "Tu respuesta final es la entrega: breve, de unas 40 líneas como orientación (quien la lee carga con ella desde "
+    "entonces). Usa estos apartados, con estos títulos y en este orden:\n"
+    "- `## Qué hice`: 2 o 3 líneas.\n"
+    "- `## Comprobado`: qué comprobaste y cómo, con cifras (comando y resultado).\n"
+    "- `## Sin verificar`: lo que no pudiste comprobar y por qué, o «nada».\n"
+    "- `## Decisiones y pendientes`: lo que decidiste, lo que dejas a quien lleva el proyecto y qué queda abierto.\n"
+    "- `## Lecciones`: las que dejarías a quien toque esta zona después, una por viñeta (`- `).\n"
+    "Añade lo que pidan el encargo y las reglas (por ejemplo, los textos que propones o una línea de novedades), aunque "
+    f"pase del tope. Si necesitas la línea `{PERMISSION_MARK}`, va la primera, antes de los apartados. No repitas el "
+    "encargo ni describas el diff línea a línea. No afirmes nada que no hayas comprobado.\n"
+)
 
 
 #: where a read-only agent that cannot list folders (agy) finds every file of its copy
@@ -571,7 +650,8 @@ def review_followup_brief(
     return (
         f"# Seguimiento de revisión {ticket.id} (ronda {ticket.round}): {ticket.title}\n\n"
         f"{copy_line(commit)}{evidence}\n"
-        f"{section}\n"
+        f"{section}"
+        f"{_criteria(ticket) if ticket.criteria_changes else ''}\n"
         "Responde solo con el objeto JSON del esquema pedido, comprobando `file`, `line` y `quote` literal "
         "en los archivos de esta copia.\n"
     )
@@ -618,13 +698,33 @@ def review_brief(ticket: Ticket, review: ReviewReq, profile: Profile, *, stat: s
     )
 
 
+def per_launch_rule(names: list[str]) -> str:
+    """What an agent is told of the locks taken by launch (``[locks] per_launch``)."""
+    if not names:
+        return ""
+    shown = ", ".join(f"`{n}`" for n in names)
+    one = f"El cerrojo {shown} es" if len(names) == 1 else f"Los cerrojos {shown} son"
+    return (f"- {one} por lanzamiento: no lo tienes tomado mientras trabajas. Envuelve cada orden que use ese recurso en "
+            f"`orq lock run --name {names[0]} -- <orden>`, escrito así: espera su turno, la ejecuta y devuelve el cerrojo "
+            f"al acabar, con el código de salida de la orden (2 si no lo consiguió). Solo si el script del proyecto ya "
+            f"toma ese cerrojo, lánzalo tal cual. Dale a tu herramienta tiempo para la espera y la orden. La orden "
+            f"envuelta necesita los mismos permisos que sola: escríbela con palabras literales o entre comillas simples, "
+            f"sin variables ni comodines, o acabará con 126 sin ejecutarse. En Git Bash una ruta tipo POSIX (`/sdcard/…`) "
+            f"le llega cambiada por una de Windows: escríbela con dos barras (`//sdcard/…`) o lánzala desde PowerShell. Si necesita varios cerrojos, nómbralos todos en "
+            f"el mismo `orq lock run`.\n")
+
+
 def _general_rules(ticket: Ticket, profile: Profile) -> str:
     """The rules every author gets in every project, built from what orq knows of the project and of the ticket (they
     used to be written, one stumble at a time, in a project's ``author_rules``). Each appears only when it applies."""
     from . import compuertas
 
     out = ("- No dejes nada corriendo en segundo plano ni termines tu turno con una orden a medias: orq toma el final "
-           "de tu turno como tu entrega. Corre las pruebas en primer plano y espera su resultado.\n")
+           "de tu turno como tu entrega. Corre las pruebas en primer plano y espera su resultado.\n"
+           "- Todo lo que lees se queda en tu conversación y lo relees en cada turno: de pruebas y órdenes ruidosas pide "
+           "la salida breve (modo silencioso, solo el final o filtrada por lo que buscas, mejor con las opciones de la "
+           "propia orden) y no vuelques archivos ni registros enteros: lee el trozo que necesitas.\n")
+    out += per_launch_rule([n for n in profile.locks_per_launch if n in {x.strip().lower() for x in ticket.locks}])
     gates = compuertas.named(ticket, profile.gates)
     if gates:
         usual = compuertas.usual_seconds(profile.state_dir)
@@ -683,9 +783,7 @@ def author_brief(ticket: Ticket, profile: Profile, worktree: str, branch: str, r
         + _general_rules(ticket, profile)
         + "".join(f"- {rule.strip()}\n" for rule in profile.author_rules if rule.strip())
         + _ask_dont_work_around(_author_tools(profile, engine), live=engine in ("claude", "agy"))
-        + "\n## Entrega\n"
-        "Tu respuesta final resume qué hiciste, qué comprobaste y cómo (comando y resultado), qué queda abierto "
-        "y qué lecciones dejarías a quien toque esta zona después. No afirmes nada que no hayas comprobado.\n"
+        + "\n## Entrega\n" + AUTHOR_DELIVERY
     )
 
 

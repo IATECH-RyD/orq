@@ -4,6 +4,7 @@
 import { h, icon, clear, fmtAgo } from '../dom.js';
 import { S, canOrder } from '../state.js';
 import { labBadge, engineEl, modelEl, sheet, confirm, toast } from '../ui.js';
+import { newActivity, countLabel } from '../actividad.js';
 
 function loading(text) {
   return h('div', { class: 'loading' }, h('i', { class: 'spin' }), h('span', { text }));
@@ -15,12 +16,18 @@ function failed(text) {
 
 export function openMaestroMenu(ctx) {
   const able = canOrder();
-  const item = (iconName, title, sub, run) => h('button', { type: 'button', class: 'menu-i', disabled: !able, on: { click: run } },
-    icon(iconName), h('span', { class: 'menu-t' }, h('b', { text: title }), h('span', { text: sub })), icon('chevron'));
+  const item = (iconName, title, sub, run, always = false, tag = null) => h('button', { type: 'button', class: 'menu-i', disabled: !able && !always, on: { click: run } },
+    icon(iconName), h('span', { class: 'menu-t' }, h('b', { text: title }), h('span', { text: sub })), tag, icon('chevron'));
+  const fresh = newActivity(S.conversation.events, S.sid);
   const box = sheet({
     title: 'Maestro y conversación',
     content: h('div', { class: 'menu' },
       able ? null : h('p', { class: 'sheet-err', text: 'El ordenador no está conectado: ahora no se puede cambiar nada.' }),
+      // only reading: it works with the computer off too
+      item('toc', 'Actividad', 'Órdenes, avisos de orq y registro del Maestro', () => {
+        box.close();
+        ctx.go('actividad');
+      }, true, fresh ? h('span', { class: 'tag conv-new', text: countLabel(fresh) }) : null),
       item('swap', 'Cambiar de Maestro', 'Otro modelo o esfuerzo; la conversación sigue', () => openMaestroPicker(ctx)),
       item('plus', 'Conversación nueva', 'Empieza con el contexto limpio', async () => {
         box.close();

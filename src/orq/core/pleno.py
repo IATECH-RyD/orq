@@ -419,7 +419,7 @@ def maestro_text(grant: Grant) -> str:
             f"que puede ella, menos encender este modo, alargarlo o cambiar su objetivo.\n"
             f"Objetivo: {goal}\n"
             "- Trabaja hasta cumplirlo sin esperar a la persona: integra (`orq ticket integrate`, con `--publicar` para el "
-            "push), aprueba, cierra, cancela, borra carpetas de trabajo, contesta permisos de los agentes (`orq permiso "
+            "push), publica lo que ya está en la rama (`orq publicar --motivo \"…\"`), aprueba, cierra, cancela, borra carpetas de trabajo, contesta permisos de los agentes (`orq permiso "
             "answer`, también `siempre`), cambia claves sensibles del perfil y aplica sus decisiones pendientes.\n"
             "- No preguntes lo que puedes decidir. `orq decision ask` con `--recommended` queda contestada con ella sin "
             "avisar a la persona; una pendiente la contestas con `orq decision answer <id> <opción> --motivo \"…\"`.\n"

@@ -7,9 +7,11 @@ the person goes through its author again. This asks for one pass of the ticket's
 - **Who**: the person and the Maestro (``adapters.base.MAESTRO_ONLY``); an agent of a ticket, never.
 - **Which tickets** (``refusal``): an ``implement`` or ``spike`` that waits for the person, that escalated because a
   gate failed (or because this same order failed again), or that is in correction for a gate that failed while no
-  orq works on it (``REWORK``, or ``INTERRUPTED`` from there or from a repetition cut half way). Not one that escalated
-  for anything else (a permission it asked for, it could not fix it, its reviewer asked the person, its budget): its
-  work may be half done. Not one being integrated, nor one asked for in a batch of «Integrar todos» (core/lote.py),
+  orq works on it (``REWORK``, or ``INTERRUPTED`` from there or from a repetition cut half way). Also one whose
+  author, sent back by a failed gate, said it could not correct it without committing anything or leaving anything
+  uncommitted (a flaky test; ``gate_failed_on`` keeps the commit the gate failed on). Not one that escalated for
+  anything else (a permission it asked for, it could not fix something after touching it, its reviewer asked the
+  person, its budget): its work may be half done. Not one being integrated, nor one asked for in a batch of «Integrar todos» (core/lote.py),
   nor one asked for on its own: sending it back to the queue would void that request without saying so.
 - **What is checked**: the commit at the tip of its branch, with nothing uncommitted in its folder and nothing
   added by orq (no catching up with the project's branch, no validator's tests brought in). When that commit is not
@@ -33,12 +35,42 @@ from pathlib import Path
 
 from ..config import Profile
 from . import models as M, worktrees
-from .mailbox import Mailbox, MailboxError
+from .mailbox import Mailbox, MailboxError, atomic_write_text
 
-#: what the scheduler says when a gate fails (``Scheduler._gates``), in a correction or an escalation
+#: what the scheduler says when a gate fails (``Scheduler._gates``), as a correction's reason
 _GATE_FAILED = re.compile(r"la compuerta «[^»]+» falló")
+#: the escalations that say so themselves. Only at their start: other notes quote what an author said
+_GATE_ESCALATION = re.compile(r"(?:tras \d+ rondas de corrección sigue fallando: )?la compuerta «[^»]+» falló")
+#: an author that answers a correction saying it cannot make it (``Scheduler._implement_pass``)
+_STUCK = "el autor no pudo corregirlo"
 #: how every history line of this order starts (the request, its pass, its failure)
 NOTE = M.GATES_AGAIN_NOTE
+
+
+def gate_failure(reason: str) -> bool:
+    """Whether a correction's reason is a gate that failed."""
+    return bool(_GATE_FAILED.match(reason or ""))
+
+
+def _failed_record(state_dir: Path, ticket_id: str) -> Path:
+    return state_dir / "gate-failed" / f"{ticket_id}.txt"
+
+
+def gate_failed_on(state_dir: Path, ticket_id: str, commit: str) -> None:
+    """Keep the commit a gate failed on, while its author corrects it; "" forgets it (the author touched something,
+    or the correction is for something else)."""
+    path = _failed_record(state_dir, ticket_id)
+    if commit:
+        atomic_write_text(path, commit + "\n")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def failed_on(state_dir: Path, ticket_id: str) -> str:
+    try:
+        return _failed_record(state_dir, ticket_id).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def named(ticket: M.Ticket, gates: dict) -> list[str]:
@@ -86,10 +118,10 @@ def _branch(ticket: M.Ticket) -> str:
 
 def _in_rework_for_a_gate(ticket: M.Ticket) -> bool:
     """In correction because a gate failed (or cut there when orq closed), not because a reviewer asked."""
-    states = [h for h in ticket.history if h.state != M.INTERRUPTED]
+    states = [h for h in ticket.events if h.state != M.INTERRUPTED]
     if ticket.state == M.INTERRUPTED and (not states or states[-1].state != M.REWORK):
         return False
-    last = next((h for h in reversed(ticket.history) if h.state == M.REWORK), None)
+    last = next((h for h in reversed(ticket.events) if h.state == M.REWORK), None)
     return last is not None and bool(_GATE_FAILED.match(last.note or ""))
 
 
@@ -97,17 +129,38 @@ def _repetition_cut(ticket: M.Ticket) -> bool:
     """Interrupted in the middle of a repetition of its gates: since it went back to the queue for it, no author ran."""
     if ticket.state != M.INTERRUPTED:
         return False
-    queued = next((i for i in range(len(ticket.history) - 1, -1, -1) if ticket.history[i].state == M.QUEUED), None)
-    if queued is None or not (ticket.history[queued].note or "").startswith(NOTE):
+    events = ticket.events
+    queued = next((i for i in range(len(events) - 1, -1, -1) if events[i].state == M.QUEUED), None)
+    if queued is None or not (events[queued].note or "").startswith(NOTE):
         return False
-    return all(h.state != M.AUTHORING for h in ticket.history[queued:])
+    return all(h.state != M.AUTHORING for h in events[queued:])
 
 
 def _escalated_for_a_gate(ticket: M.Ticket) -> bool:
     """Escalated because a gate failed, or because this order failed again; not for anything else."""
-    last = next((h for h in reversed(ticket.history) if h.state == M.ESCALATED), None)
+    last = next((h for h in reversed(ticket.events) if h.state == M.ESCALATED), None)
     note = (last.note if last else "") or ""
-    return note.startswith(NOTE) or bool(_GATE_FAILED.search(note))
+    return note.startswith(NOTE) or bool(_GATE_ESCALATION.match(note))
+
+
+def _author_left_it_alone(profile: Profile, ticket: M.Ticket) -> bool:
+    """Escalated because the author, sent back by a gate that failed, said it could not correct it and touched
+    nothing: no commit since that gate failed, nothing uncommitted. The case of a flaky test."""
+    events = ticket.events
+    rework = next((i for i in range(len(events) - 1, -1, -1) if events[i].state == M.REWORK), None)
+    if rework is None or not gate_failure(events[rework].note or ""):
+        return False
+    after = events[rework + 1:]
+    stop = next((i for i, h in enumerate(after) if h.state in (M.ESCALATED, M.AWAITING_HUMAN)), None)
+    if stop is None or not (after[stop].note or "").startswith(_STUCK):
+        return False
+    if any(h.state != M.ESCALATED for h in after[stop:]):
+        return False                # it moved on since: that escalation is not this one
+    folder = Path(ticket.worktree) if ticket.worktree else None
+    if folder is None or not folder.is_dir():
+        return False
+    code, head = worktrees._git(folder, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    return code == 0 and head == failed_on(profile.state_dir, ticket.id) and worktrees.is_clean(folder)
 
 
 def refusal(profile: Profile, ticket: M.Ticket, caller: str, busy: set[str]) -> str:
@@ -140,8 +193,8 @@ def refusal(profile: Profile, ticket: M.Ticket, caller: str, busy: set[str]) -> 
             return (f"{tid} está en {ticket.state_label()}, pero no por una compuerta que fallara: lo que falta es "
                     f"trabajo de su autor (orq ticket requeue {tid})")
     elif ticket.state == M.ESCALATED:
-        if not _escalated_for_a_gate(ticket):
-            last = next((h.note for h in reversed(ticket.history) if h.state == M.ESCALATED), "") or ""
+        if not _escalated_for_a_gate(ticket) and not _author_left_it_alone(profile, ticket):
+            last = next((h.note for h in reversed(ticket.events) if h.state == M.ESCALATED), "") or ""
             return (f"{tid} no escaló por una compuerta que fallara ({last[:120]}): su trabajo puede estar a medias, y "
                     f"pasar sus compuertas lo dejaría esperándote como si estuviera listo. Decide qué hace falta, o "
                     f"devuélvelo a su autor (orq ticket requeue {tid})")

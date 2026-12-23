@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from conftest import fake_argv
 
 from orq.adapters import RunSpec, get_adapter
@@ -11,6 +12,7 @@ from orq.adapters.base import MODE_AUTHOR, MODE_MAESTRO
 from orq.config import load_profile
 from orq.core import permissions as P
 from orq.core.hub import Hub
+from orq.core.mailbox import DecisionStore
 
 
 def test_a_lasting_rule_covers_one_command_and_never_a_chain():
@@ -354,9 +356,9 @@ def test_the_maestro_hears_of_a_request_only_when_the_project_lets_it_answer(tmp
 
     told = []
 
-    class Session:
-        async def send(self, text, internal=None):
-            told.append((text, internal))
+    class Notices:
+        def add(self, text, urgent=True, **how):
+            told.append((text, urgent, how))
 
     class Profile:
         maestro_answers_permissions = False
@@ -365,24 +367,18 @@ def test_the_maestro_hears_of_a_request_only_when_the_project_lets_it_answer(tmp
         tell = None
 
     class Hub:
-        profile, permissions = Profile(), Perms()
+        profile, permissions, avisos = Profile(), Perms(), Notices()
 
-        def note(self, text):
-            pass
-
-    MP.attach(Hub, lambda: Session())
+    MP.attach(Hub, lambda: object())
     decision = Decision(id="D-009", question="backend-engineer de T-1 pide usar PowerShell: x", kind="permiso",
                         asked_by="backend-engineer-T-1")
 
-    async def run():
-        Hub.permissions.tell(decision)
-        Profile.maestro_answers_permissions = True
-        Hub.permissions.tell(decision)
-        Hub.permissions.tell(decision.model_copy(update={"asked_by": "maestro"}))
-        await asyncio.sleep(0.05)
-
-    asyncio.run(run())
-    assert len(told) == 1 and "orq permiso answer D-009" in told[0][0] and told[0][1] == "aviso"
+    Hub.permissions.tell(decision)
+    Profile.maestro_answers_permissions = True
+    Hub.permissions.tell(decision)
+    Hub.permissions.tell(decision.model_copy(update={"asked_by": "maestro"}))
+    assert len(told) == 1 and "orq permiso answer D-009" in told[0][0] and told[0][1] is True
+    assert told[0][2] == {"at_once": True, "decision": "D-009"}      # an agent waits: not after the turn
 
 
 # -- a command that only says where it runs (a large share of an author's requests look like this) ------
@@ -465,3 +461,86 @@ def test_a_profile_rule_with_a_star_inside_covers_the_unity_command_and_an_assig
     assert not ok("PowerShell", "powershell.exe -File otro.ps1 tools/unity/unity-cli.ps1x")
     assert ok("Bash", 'f="medida.md"; grep -E "^x" "$f"')
     assert not ok("Bash", 'f="medida.md"; rm "$f"')
+
+
+# -- where one command ends (T-088) ---------------------------------------------------------------------------------
+
+HERE = "git commit -F - <<'EOF'\ntítulo & más\n\nrm x; \"y\nEOF"
+PS_HERE = "git commit -m @'\nit's \"x\nrm y & z\n'@"
+
+
+@pytest.mark.parametrize("shell, command, parts", [
+    ("", "npm test 2>&1", ["npm test 2>&1"]), ("", "npm test >&2 && ls", ["npm test >&2", "ls"]),
+    ("Bash", "npm test &> x.txt", ["npm test &> x.txt"]), ("", "npm test |& tail -3", ["npm test", "tail -3"]),
+    ("", "npm test & rm x", ["npm test", "rm x"]), ("", "npm test&rm x", ["npm test", "rm x"]),
+    ("", "npm test\nrm x\r\nls", ["npm test", "rm x", "ls"]), ("", "npm test |\n  tail -3", ["npm test", "tail -3"]),
+    ("Bash", "npm test \\\n  --watch", ["npm test   --watch"]), ("PowerShell", "npm test \\\nrm x", ["npm test \\", "rm x"]),
+    ("", 'git commit -m "uno\n\ndos & tres"', ['git commit -m "uno\n\ndos & tres"']),
+    ("Bash", 'git commit -m "usa \\"x; y\\" ya"', ['git commit -m "usa \\"x; y\\" ya"']),
+    ("", '& "C:/a b/x.exe" 1; $r = & "x.exe" 2', ['& "C:/a b/x.exe" 1', '$r = & "x.exe" 2']),
+    ("PowerShell", 'cd "C:\\a b\\"; ls', ['cd "C:\\a b\\"', "ls"]), ("PowerShell", PS_HERE + "; ls", [PS_HERE, "ls"]),
+    ("", "# don't\nnpm test # it's\nrm x", ["npm test", "rm x"]), ("Bash", "find . -name x \\; ls", ["find . -name x \\; ls"]),
+    # a quote that is a letter for one shell and opens a text for another
+    ("", 'npm test \\" ; rm x ; \\"', None), ("", 'npm test ^" & rm x & ^"', None), ("", "npm test \\' ; rm x ; \\'", None),
+    ("", 'npm test "a\\"" ; rm x ; echo "b\\""', None), ("", "npm test “\"” ” ; rm x ; “ \"", None),
+    ("", "npm test <# ' #>\nrm x\n# '", None), ("Bash", "npm test \\>& rm x", ["npm test \\>", "rm x"]),
+    # what ends or opens somewhere else than it seems (T-091; each one ran `rm x` in a real shell, or would in one that
+    # keeps the CR)
+    ("Bash", "npm test \\\r\nrm x", None), ("Bash", "npm test \r# ; rm x", None), ("Bash", "npm test $'\\'' ; rm x #'", None),
+    ("Bash", 'npm test $"a"', None), ("Bash", "npm test $\\\n'\\'' ; rm x #'", None), ("", "npm test <(rm x)", None),
+    ("", "npm test >(rm x)", None), ("Bash", """npm test "${x#'"'}" ; rm x #'""", None), ("", "npm test ${x:- # } ; rm x", None),
+    ("PowerShell", "npm test --% '\nrm x #'", None), ("PowerShell", "git log --% --format=%H; ls", ["git log --% --format=%H", "ls"]),
+    ("", 'npm test "${x}" ${x#*/} "a$" \'$"<(\' ; ls', ['npm test "${x}" ${x#*/} "a$" \'$"<(\'', "ls"]),
+    ("Bash", "npm test \\\n# ' ; rm x", ["npm test"]), ("Bash", "npm test\\\n# ; rm x", ["npm test#", "rm x"]),
+])
+def test_a_command_ends_where_its_shell_ends_it(shell, command, parts):
+    assert P.split_chain(command, shell) == parts
+
+
+@pytest.mark.parametrize("word, end, ok", [
+    ("E", "E", True), ("'E'", "E", True), ('"E" 2>&1', "E", True), ("E>x.txt", "E", True), ("E\r", "E\r", True), ('E"x"', "Ex", False),
+    ("'E'x", "Ex", False), ("E\\x", "Ex", False), ("E$x", "E$x", False), ("E'x'", "Ex", False), ("E\r#", "E\r#", False),
+    ("E\\\nx", "Ex", False), ("E\x0bx", "E\x0bx", False),
+])
+def test_a_here_document_ends_at_its_whole_word(word, end, ok):
+    """T-091: bash runs what comes after ``end``; for the reader it was still the text, up to the `E`."""
+    command = f"git status <<{word}\n{end}\ncalc\nE" if not ok else f"git status <<{word}\ncalc\n{end}"
+    assert P.one_command(command, "Bash") == ok
+    assert P.matches("Bash(git status*)", "Bash", {"command": command}) == ok
+
+
+def test_the_usual_commands_of_an_author_are_still_allowed(tmp_path):
+    spec = RunSpec(agent_id="a", engine="claude", model="m", cwd=tmp_path, allowed_tools=[
+        f"{tool}({text}*)" for tool in ("Bash", "PowerShell") for text in ("git ", "uv run ", "npm ", "grep")])
+    allowed = P.Permissions(tmp_path, DecisionStore(tmp_path / "decisions")).allowed
+    for tool, command in [
+        *((t, c) for t in ("Bash", "PowerShell") for c in (
+            "git status --short", "git diff HEAD~1 -- src/x.py | head -40", 'git commit -m "fix(x): it\'s ${ya} $5 (T-001)"',
+            "uv run python -m pytest -q -n 8 tests/test_x.py 2>&1 | tail -5", "npm test && npm run build", "git add a.py\ngit status",
+            f'cd "{tmp_path.as_posix()}" && git log --oneline -3', "grep -nE 'a$|<(b)|\\d+' src/x.py", "uv run pytest -k 'a and not b'",
+            "git show HEAD:src/x.py", "git diff > /dev/null", "npm test\r\nnpm run build")),
+        ("Bash", "git commit -F - <<'EOF'\nfeat: it's $x\n\n<(a) & más\nEOF"), ("Bash", "git commit -F - <<EOF\nuno\nEOF\n"),
+        ("Bash", "uv run pytest \\\n  -q \\\n  tests"), ("Bash", 'grep "${PATRON}" ${x%.*}.py'),
+        ("PowerShell", "git commit -m @'\nit's $x\n'@"), ("PowerShell", "git commit -m @'\nfeat(x): uno {y} (T-001)\n'@"),
+        *((t, c) for t in ("Bash", "PowerShell") for c in (
+            'git commit -m "fix (x)"', "git commit -m 'fix (x): {a} y @(b)'", 'git add "C:/Program Files (x86)/a b/x.py"',
+            "git show 'stash@{0}'", "uv run pytest -k 'a and (b or c)'", 'grep -n "def (a|b)" src/x.py')),
+        ("PowerShell", '$m = "fix (x)"; git commit -m $m'), ("PowerShell", "$r = git status --short; $r"),
+        ("Bash", 'm="fix (x)"; git commit -m "$m"'), ("Bash", "git show stash@{0}"), ("Bash", "grep -n x src/{a,b}.py"),
+    ]:
+        assert allowed(tool, {"command": command}, spec), (tool, command)
+
+
+@pytest.mark.parametrize("tool, command, ok", [
+    ("Bash", HERE.replace(";", ","), True), ("Bash", HERE.replace(";", ",") + "\nrm x", False), ("PowerShell", PS_HERE, True),
+    ("PowerShell", PS_HERE + "\nrm x", False), ("Bash", 'git commit -m "a\nb"', True), ("Bash", "git commit -m a\nrm x", False),
+    ("Bash", "git commit -m a & rm x", False), ("Bash", "git commit -m a 2>&1", True), ("Bash", "git commit \\\n -m a", True),
+    ("Bash", 'git commit -m "usa \\"x\\""', True), ("Bash", 'git commit -m \\" & rm x \\"', False),
+    ("Bash", "cd .\ngit commit -m a\ngit commit -m b", True), ("Bash", "PATH=/x; git commit -m a", False),
+])
+def test_a_rule_covers_one_command_of_several_lines_and_nothing_after_it(tmp_path, tool, command, ok):
+    spec = RunSpec(agent_id="a", engine="claude", model="m", cwd=tmp_path, allowed_tools=[f"{tool}(git commit*)"])
+    found = P.Permissions(tmp_path, DecisionStore(tmp_path / "decisions")).allowed(tool, {"command": command}, spec)
+    assert bool(found) == ok
+    if not ok:
+        assert P.rule_for(tool, {"command": command}, tmp_path) is None or command.startswith("PATH")
