@@ -253,7 +253,8 @@ class AgentRun:
             pass  # a faulty listener must not break the run
 
     def _on_stdout(self, line: str) -> None:
-        if self._raw_fh is not None:
+        partial = getattr(self.adapter, "partial_line", None)
+        if self._raw_fh is not None and not (partial and partial(line)):
             try:
                 self._raw_fh.write(line + "\n")
             except OSError:

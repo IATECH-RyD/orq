@@ -18,7 +18,7 @@ from . import __version__, paths
 from .config import PROFILE_TEMPLATE, MaestroSpec, Profile, known_projects, load_profile, repository
 from .core import models as M
 from .core.catalog import model_tag
-from .core.fleet import fmt_tokens
+from .core.fleet import LOOP_REASON, fmt_tokens
 from .core.labs import badge
 from .core.models import AgentReq, AssetSpec, Decision, ReviewReq, Scope, Ticket
 from .core.quota import POOL_LABEL, POOL_OPENAI, QuotaBoard, fmt_remaining
@@ -349,15 +349,16 @@ def print_quota(board: QuotaBoard) -> None:
 
 
 def print_tickets(tickets: list[Ticket], show_all: bool = False, waits: dict | None = None) -> None:
-    """``waits``: the tickets in the queue of a lock (``locks.ticket_waits``), said next to each."""
+    """Next to each, why it does not move on and since when, or what it waits for the person for
+    (``Ticket.standing_line``). ``waits``: the tickets in the queue of a lock (``locks.ticket_waits``)."""
     shown = [t for t in tickets if show_all or t.state not in (M.DONE, M.CANCELLED)]
     if not shown:
         print("  (ningún ticket abierto)")
     for t in shown:
+        why = t.standing_line(waits[t.id].text if waits and t.id in waits else "")
         print(f"  {t.id:<8} {t.state_label():<15} r{t.round} {t.labs_line():<10} {t.kind:<12} {t.title}"
               + (f"  · auditoría {NOT_INDEPENDENT}" if t.same_lab_audit else "")
-              + (f"  · espera a {', '.join(t.waits_on)}" if t.waits_on else "")
-              + (f"  · {waits[t.id].text}" if waits and t.id in waits else ""))
+              + (f"  · {why}" if why else ""))
 
 
 class ConsolePrinter:
@@ -972,6 +973,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         why = worktrees.short_of_space(hub.profile)
                     if why:
                         scheduler._leave_locks(ticket_id)       # it cannot start: it does not keep the others waiting
+                        scheduler._hold(ticket_id, "disk", why)
                     else:
                         why = scheduler.locks_ready(waiting)[1]
                     if not why:
@@ -992,6 +994,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             watcher.cancel()
             for ticket_id in ids:
                 scheduler._leave_locks(ticket_id)
+            scheduler.leave_queue()             # nor does any keep the reason it waited for here
             await hub.stop_all()
             claim.unlink(missing_ok=True)
         finals = [hub.mailbox.get(ticket_id) for ticket_id in ids]
@@ -1084,6 +1087,7 @@ def cmd_work(args: argparse.Namespace) -> int:
         finally:
             for task in list(scheduler.active.values()):
                 task.cancel()
+            scheduler.leave_queue()
             await hub.stop_all()
         print(f"Cola vacía: {len([t for t in hub.mailbox.list() if t.state == M.AWAITING_HUMAN])} tickets esperan a la persona.")
         for t in despues.annotate(profile, hub.mailbox, hub.mailbox.list()):
@@ -1636,13 +1640,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     if line:
         print(line)
     print("Tickets:")
-    from .core import despues, locks
+    from .core import locks
 
-    box = Mailbox(state / "mailbox")
-    print_tickets(despues.annotate(profile, box, box.list()), show_all=args.all, waits=locks.ticket_waits(profile.name))
+    tickets, checked = _with_waits(profile, Mailbox(state / "mailbox"))
+    print_tickets(tickets, show_all=args.all, waits=locks.ticket_waits(profile.name))
+    if not checked:
+        print("  (git tarda en responder: no se comprobó si lo que esperan los tickets de --despues-de ya está resuelto)")
     from .core import worktrees
 
     print(worktrees.disk_line(profile))
+    from .core import salud
+
+    print(salud.logs_line(state))
     pending = DecisionStore(state / "decisions").pending()
     if pending:
         print("Decisiones pendientes de la persona:")
@@ -1657,6 +1666,33 @@ def cmd_status(args: argparse.Namespace) -> int:
     for line in session_limit_lines(profile):
         print(line)
     return 0
+
+
+#: what ``orq status`` waits for git to say whether what a ticket waits for is already in the project's branch
+WAITS_SECONDS = 1.5
+
+
+def _with_waits(profile, box) -> tuple[list[Ticket], bool]:
+    """The tickets with what each waits for (``despues.annotate``), and whether it could be checked: that may ask git
+    to merge a whole tree, and ``orq status`` does not wait for it. Unchecked, a ticket waits for all it names."""
+    import threading
+
+    from .core import despues
+
+    tickets = box.list()
+    waiting = [t for t in tickets if t.after and t.state not in M.TERMINAL_STATES and not despues.started(t)]
+    if not waiting:
+        return tickets, True
+    done: list[list[Ticket]] = []
+    copies = [t.model_copy(deep=True) for t in tickets]
+    worker = threading.Thread(target=lambda: done.append(despues.annotate(profile, box, copies)), daemon=True)
+    worker.start()
+    worker.join(WAITS_SECONDS)
+    if done:
+        return done[0], True
+    for ticket in waiting:
+        ticket.waits_on = list(ticket.after)
+    return tickets, False
 
 
 def maestro_line(state: Path) -> str:
@@ -1756,11 +1792,12 @@ def _expand_ids(box, specs: list[str]) -> set[str] | None:
 
 
 def _check_paths(profile: Profile, args: argparse.Namespace) -> None:
-    """``orq ticket new``: refuse a ``--context`` path, or the document of a ``spec_review``, that is nowhere."""
+    """``orq ticket new``: refuse a ``--context`` path, or the document of a ``spec_review``, that is nowhere, and a
+    section or a range of lines (``ruta#sección``, ``ruta:10-20``) that its file does not have."""
     from .core import worktrees
-    from .core.context import path_exists, similar_path
+    from .core.context import part_problem, path_exists, similar_path, split_part
 
-    given = [("--context", name) for name in args.context or []]
+    given = [("--context", split_part(profile.root, name, args.base)[0]) for name in args.context or []]
     if args.kind == "spec_review" and args.target:
         # a commit or a range is not a path
         is_ref = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{args.target}^{{commit}}")[0] == 0
@@ -1774,6 +1811,11 @@ def _check_paths(profile: Profile, args: argparse.Namespace) -> None:
     if missing:
         raise SystemExit("Ticket rechazado: estas rutas no existen (relativas a la raíz del proyecto, o completas):\n"
                          + "\n".join(missing))
+    wrong = [f"  --context {name}: {problem}" for name in args.context or []
+             if (problem := part_problem(profile, name, args.base))]
+    if wrong:
+        raise SystemExit("Ticket rechazado: estas partes no se pueden dar (ruta#sección, con el texto de un encabezado, "
+                         "o ruta:inicio-fin):\n" + "\n".join(wrong))
 
 
 def _integrate_all(args: argparse.Namespace, profile: Profile, box) -> int:
@@ -1852,6 +1894,9 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                 despues.annotate(profile, box, [t])
                 print(f"  después de: {', '.join(t.after)}"
                       + (f" · {despues.line(t.waits_on)}" if t.waits_on else ""))
+            standing = t.standing_line()
+            if standing:
+                print(f"  situación: {standing}")
             if t.author:
                 print(f"  autor:   {badge(t.author.lab)} {t.author.label()} ({t.author.role})")
             for r in t.reviews:
@@ -1913,6 +1958,10 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             from .core import presupuesto
 
             print(f"  presupuesto: {presupuesto.of(t, profile.limits).line()}")
+            from .core.scheduler import turn_min_line
+
+            if turn_min_line(t):
+                print(f"  tiempo por turno: {turn_min_line(t)}")
             if t.runs:
                 print("  ejecuciones (tokens leídos/escritos; encargo = lo que orq le dio a leer; la sesión sirve para retomarla a mano):")
                 for r in t.runs:
@@ -1920,6 +1969,8 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     brief = f"encargo ~{fmt_tokens(r.brief_tokens)}  " if r.brief_tokens else ""
                     print(f"    {r.role:<12} {model_tag(r.model, r.effort):<16} {mark:<9} {r.turns:>3} turnos  "
                           f"{fmt_tokens(r.tokens_in)}/{fmt_tokens(r.tokens_out):<7} ${r.cost_usd:.2f}  {brief}sesión {r.session_id or '-'}")
+                    if r.note.startswith(LOOP_REASON):
+                        print(f"      cortada: {r.note}")
             print("  historial:")
             for h in t.history[-12:]:
                 print(f"    {time.strftime('%H:%M:%S', time.localtime(h.ts))} {M.STATE_LABEL.get(h.state, h.state):<15} {h.note}")
@@ -2122,6 +2173,17 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             try:
                 print(compuertas.request(profile, box, args.id.upper(), caller=_caller(args), by=_by(args),
                                          busy=claimed_elsewhere(profile.state_dir)))
+            except MailboxError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            return 0
+        if args.action == "tiempo":
+            from .core.scheduler import change_turn_min
+
+            who = _caller(args)
+            try:
+                print(change_turn_min(profile, box, args.id, args.minutes, caller=who, by=_by(args),
+                                      motivo=args.motivo or "", pleno=_pleno_for(args, who)))
             except MailboxError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 2
@@ -2482,12 +2544,11 @@ def cmd_ticket(args: argparse.Namespace) -> int:
                     req.max_turns = args.max_turns
                 if args.max_budget:
                     req.max_budget_usd = args.max_budget
-                if args.timeout_min:
-                    req.timeout_min = args.timeout_min
+                req.timeout_min = args.timeout_min or profile.limits.turn_timeout_min
             if kind != "asset":
                 from .core.evaluacion import prior_band
 
-                ticket.prior = prior_band(ticket, list(profile.integrate.risky))
+                ticket.prior = prior_band(ticket, list(profile.integrate.risky), root=profile.root)
             if ticket.kind in ("implement", "validator") and ticket.author is not None:
                 from .core import exploracion
 
@@ -2529,6 +2590,14 @@ def cmd_ticket(args: argparse.Namespace) -> int:
             if waits:
                 print(f"{ticket.id} {despues.line(waits)}: no se prepara ni arranca hasta que esté resuelto "
                       f"(orq ticket despues {ticket.id}).")
+            from .core import solape
+
+            for line in solape.warning(profile, box, ticket):
+                print(line, file=sys.stderr)
+            from .core.context import weight_warning
+
+            if heavy := weight_warning(ticket, profile):
+                print(heavy, file=sys.stderr)
             if ticket.state == M.QUEUED:
                 print("Lo lanza la interfaz de orq si está abierta; si no, ejecútalo con: orq run " + ticket.id)
             _warn_signed_out(ticket, no_session)
@@ -2950,6 +3019,12 @@ def cmd_self_update(args: argparse.Namespace) -> int:
             print(f"  {note}")
         print(f"Registro: {selfupdate.log_file()}")
         return 0
+    from .core import caller
+
+    refused = caller.self_update_refusal(_caller(args))     # before asking uv anything
+    if refused:
+        print(f"Error: {refused}", file=sys.stderr)
+        return 2
     repo = Path(args.desde_repo).resolve() if args.desde_repo else selfupdate.installed_from()
     if repo is None or not (repo / "pyproject.toml").is_file():
         print("No sé desde qué carpeta se instaló orq. Dímelo: orq self-update --desde-repo <carpeta del repositorio>",
@@ -2963,6 +3038,9 @@ def cmd_self_update(args: argparse.Namespace) -> int:
         return 0
     try:
         selfupdate.start_worker(plan)
+    except selfupdate.Refused as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     except (OSError, RuntimeError) as exc:
         print(f"No se pudo empezar: {exc}", file=sys.stderr)
         return 1
@@ -3574,6 +3652,12 @@ def cmd_update(args: argparse.Namespace) -> int:
     import shutil
     import subprocess
 
+    from .core import caller
+
+    refused = caller.self_update_refusal(_caller(args))
+    if refused:
+        print(f"Error: {refused}", file=sys.stderr)
+        return 2
     source, editable = install_source()
     source = args.source or source
     if editable and not args.source:
@@ -4233,7 +4317,9 @@ def build_parser() -> argparse.ArgumentParser:
     tn.add_argument("--max-budget", type=float, help="tope de UNA ejecución de Claude, en dólares")
     tn.add_argument("--budget", type=float, help="lo que puede gastar el ticket entero, en dólares, antes de pararse")
     tn.add_argument("--budget-tokens", type=int, help="lo mismo en tokens (para los motores que no dan coste, como agy)")
-    tn.add_argument("--timeout-min", type=float)
+    tn.add_argument("--timeout-min", type=float,
+                    help="minutos que puede durar cada turno de su autor y de sus revisores (sin esto, [limits] "
+                         "turn_timeout_min del perfil: 120)")
     tn.add_argument("--id")
     tn.add_argument("--prefix", default="T")
     tn.add_argument("--draft", action="store_true", help="no lo pone en cola todavía")
@@ -4284,6 +4370,16 @@ def build_parser() -> argparse.ArgumentParser:
     tcr.add_argument("--quitar", action="extend", nargs="+", type=int, metavar="N",
                      help="quita los criterios con esos números, antes de añadir")
     tcr.add_argument("--motivo", help="por qué cambian (obligatorio al cambiar; lo leen el autor y el revisor)")
+    tti = tsub.add_parser("tiempo", parents=[common],
+                          help="ve o cambia cuántos minutos puede durar un turno de los agentes de un ticket ya creado "
+                               "(la persona o el Maestro)",
+                          description="Ve o cambia los minutos que puede durar un turno. Vale para todos los agentes del "
+                                      "ticket, su autor y sus revisores, como --timeout-min al crearlo. El turno que esté "
+                                      "en marcha no se corta ni se alarga: rige desde el siguiente. No toca al agente de "
+                                      "cierre de una integración.")
+    tti.add_argument("id")
+    tti.add_argument("--min", type=float, dest="minutes", metavar="N", help="minutos por turno (1 o más); sin esto, los dice")
+    tti.add_argument("--motivo", help="por qué (obligatorio para el Maestro; queda en el historial)")
     tb = tsub.add_parser("budget", parents=[common], help="ve o cambia lo que puede gastar un ticket")
     tb.add_argument("id")
     tb.add_argument("--usd", type=float, help="dólares en total (0: el del perfil por su dificultad)")

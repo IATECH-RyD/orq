@@ -1,17 +1,20 @@
 // Entregas: the list of what tickets delivered, and the viewer that opens one file of a ticket or of an artefact
 // the Maestro published (the same viewer for both): Markdown as a document (its contents beside it, its own
 // images inside), reports with their verdict, a page isolated (preview.js), JSON as a tree, CSV as a table, code
-// coloured, patches, images with zoom, GIF, video, audio; a PDF opens in another tab.
+// coloured, patches, audio; a PDF opens in another tab. An image or a video takes the whole screen (visor.js).
+// Going to the previous or the next one changes what this same entry of the history shows: «Volver» always closes.
 
-import { h, icon, clear, fmtBytes, fmtWhen, shorten } from '../dom.js';
+import { h, icon, clear, fmtBytes, fmtWhen, shorten, setText } from '../dom.js';
 import { S, canOrder, keepFull, ticketById } from '../state.js';
 import { ticketClass } from '../labs.js';
 import { markdown, codeBlock, sameAnchor } from '../md.js';
 import { canIsolate, paint as paintPage } from '../preview.js';
-import { resolveSibling, versionsOf, vLabel } from '../artefactos.js';
+import { resolveSibling, versionsOf, vLabel, walk, around } from '../artefactos.js';
 import { shapeCsv, csvSummary } from '../tabla.js';
-import { ensureIndex, markSeen } from './artefactos.js';
-import { ticketPill, button, sectionTitle, emptyState, toast } from '../ui.js';
+import { ensureIndex, listed, markSeen } from './artefactos.js';
+import { zoomable, onSwipe, scrollsSideways, keyAsk } from '../visor.js';
+import { fileKind } from '../net.js';
+import { ticketPill, button, sectionTitle, emptyState, toast, sheet } from '../ui.js';
 import { fileRow, fileRoute, baseName } from './ticket.js';
 import * as native from '../native.js';
 import { route } from './esquema.js';
@@ -315,9 +318,15 @@ function docView(md) {
   };
   let scroller = null;
   let queued = 0;
+  // an image that arrives while the page is still sliding to the section makes the slide end past it: once it stops,
+  // the section is put in its place (already there, nothing moves and nothing more is heard)
+  const onStop = () => {
+    if (jump && Date.now() < jump.until && jump.el.isConnected) jump.el.scrollIntoView({ block: 'start' });
+  };
   const onScroll = () => {
     if (!out.isConnected) {
       scroller.removeEventListener('scroll', onScroll);
+      scroller.removeEventListener('scrollend', onStop);
       for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) scroller.removeEventListener(name, letGo, true);
       return;
     }
@@ -333,6 +342,7 @@ function docView(md) {
     if (!out.isConnected) return;
     scroller = out.closest('.view') || window;
     scroller.addEventListener('scroll', onScroll, { passive: true });
+    scroller.addEventListener('scrollend', onStop, { passive: true });
     for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) scroller.addEventListener(name, letGo, { passive: true, capture: true });
     mark();
   });
@@ -427,6 +437,17 @@ function htmlView(text, env) {
       done = true;
       try {
         paintPage(frame, text, { resolve: env.resolve, open: env.openUrl }).then(fit, fit);
+        // a jump inside the page scrolls to its place by hand: followed by the frame, it would be one more step in
+        // the history, and «Volver» would undo it instead of closing the page (an SVG link is left to the policies:
+        // what it says and where it goes may differ)
+        frame.contentDocument.addEventListener('click', (e) => {
+          const link = e.target.closest && e.target.closest('a[href^="#"]');
+          if (!link || link.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;
+          e.preventDefault();
+          const to = frame.contentDocument.getElementById(link.getAttribute('href').slice(1));
+          if (to) to.scrollIntoView({ block: 'start' });
+        });
+        if (env.inside) env.inside(frame.contentDocument);
         fit();
         // watched from the frame's own window (an observer of the app's watching another document's box reports
         // loops), and let go when the frame leaves the page
@@ -547,113 +568,29 @@ function ownImage(target, alt, env) {
   return fig;
 }
 
-/** An image that zooms: double tap or the buttons to zoom in, then pinch and drag. */
-function zoomable(img) {
-  const stage = h('div', { class: 'zoom' }, img);
-  let scale = 1;
-  let x = 0;
-  let y = 0;
-  let last = 0;
-  let pinch = null;
-  let drag = null;
-  const points = new Map();
-
-  function apply() {
-    const maxX = Math.max(0, (img.offsetWidth * scale - stage.clientWidth) / 2 + 40);
-    const maxY = Math.max(0, (img.offsetHeight * scale - stage.clientHeight) / 2 + 40);
-    x = Math.max(-maxX, Math.min(maxX, x));
-    y = Math.max(-maxY, Math.min(maxY, y));
-    if (scale <= 1.01) {
-      scale = 1;
-      x = 0;
-      y = 0;
-    }
-    img.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
-    stage.classList.toggle('zoomed', scale > 1);
-  }
-
-  function zoomTo(next, cx, cy) {
-    const rect = stage.getBoundingClientRect();
-    const px = (cx == null ? rect.width / 2 : cx - rect.left) - rect.width / 2;
-    const py = (cy == null ? rect.height / 2 : cy - rect.top) - rect.height / 2;
-    const target = Math.max(1, Math.min(8, next));
-    const ratio = target / scale;
-    x = px - (px - x) * ratio;
-    y = py - (py - y) * ratio;
-    scale = target;
-    apply();
-  }
-
-  stage.addEventListener('pointerdown', (e) => {
-    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (points.size === 2) {
-      const [a, b] = [...points.values()];
-      pinch = { dist: Math.hypot(a.x - b.x, a.y - b.y) || 1, scale };
-      drag = null;
-    } else if (points.size === 1) {
-      drag = { x: e.clientX, y: e.clientY, ox: x, oy: y, moved: false };
-    }
-    if (scale > 1) stage.setPointerCapture(e.pointerId);
-  });
-  stage.addEventListener('pointermove', (e) => {
-    if (!points.has(e.pointerId)) return;
-    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pinch && points.size === 2) {
-      const [a, b] = [...points.values()];
-      zoomTo(pinch.scale * (Math.hypot(a.x - b.x, a.y - b.y) / pinch.dist), (a.x + b.x) / 2, (a.y + b.y) / 2);
-    } else if (drag && scale > 1) {
-      const dx = e.clientX - drag.x;
-      const dy = e.clientY - drag.y;
-      if (Math.abs(dx) + Math.abs(dy) > 6) drag.moved = true;
-      x = drag.ox + dx;
-      y = drag.oy + dy;
-      apply();
-    }
-  });
-  const up = (e) => {
-    const was = drag;
-    points.delete(e.pointerId);
-    if (points.size < 2) pinch = null;
-    if (points.size === 0) drag = null;
-    if (e.type === 'pointerup' && was && !was.moved) {
-      const now = performance.now();
-      if (now - last < 320) {
-        zoomTo(scale > 1 ? 1 : 2.5, e.clientX, e.clientY);
-        last = 0;
-      } else {
-        last = now;
-      }
-    }
-  };
-  stage.addEventListener('pointerup', up);
-  stage.addEventListener('pointercancel', up);
-  stage.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    zoomTo(scale * (e.deltaY < 0 ? 1.2 : 1 / 1.2), e.clientX, e.clientY);
-  }, { passive: false });
-
-  const tools = h('div', { class: 'zoom-tools' },
-    h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Alejar', on: { click: () => zoomTo(scale / 1.6) } }, h('span', { class: 'glyph', text: '−' })),
-    h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Tamaño ajustado', on: { click: () => zoomTo(1) } }, h('span', { class: 'glyph small', text: '1:1' })),
-    h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Acercar', on: { click: () => zoomTo(scale * 1.6) } }, h('span', { class: 'glyph', text: '+' })));
-  return h('div', { class: 'zoom-wrap' }, stage, tools, h('p', { class: 'zoom-hint', text: 'Doble toque para acercar; después, pellizca y arrastra.' }));
-}
-
 const ARTIFACT_RE = /^A-\d{3,}$/;
 /** The files that name others of their own origin (images, links): only they wait for the list of them. */
 const NAMES_OTHERS = /\.(md|markdown|html?|xhtml)$/i;
 /** At most this many different images of its own a document asks the computer for; the rest stay as their name. */
 const IMAGES_MAX = 40;
 
+/** What the person had when they went from one to the next: the bar hidden, the button they pressed. */
+let hop = null;
+
+const onStage = (kind) => kind === 'image' || kind === 'video';
+
 export function mountViewer(root, ctx, params) {
   const origin = params[0] || '';
   const name = params[1] || '';
   const artefact = ARTIFACT_RE.test(origin);
   const title = baseName(name);
-  const box = h('div', { class: 'viewer' + (artefact ? ' is-artefact' : '') });
+  const box = h('div', { class: 'viewer' });
   root.append(box);
   ctx.setTitle(title, '');
   let alive = true;
+  const came = hop || {};
+  hop = null;
+  let bare = !!came.bare;      // only the image: one touch hides the bar, another brings it back
 
   /** The files of the same origin, as the index or the ticket names them: what a document may show of its own. */
   function names() {
@@ -671,22 +608,75 @@ export function mountViewer(root, ctx, params) {
     return S.index && S.index.sid === S.sid ? S.index.rows.find((r) => r.origin && r.origin.id === origin && r.origin.main) || null : null;
   }
 
-  function siblings() {
+  /**
+   * The one before and the one after. Opened from Artefactos, the list as it was left there (its search, its
+   * filters); from a ticket, a conversation or a document, the files of the same ticket or artefact.
+   */
+  function place() {
+    if (ctx.under === 'artefactos' && S.index && S.index.sid === S.sid) {
+      const found = around(walk(listed()), origin, name) || around(walk(S.index.rows), origin, name);
+      if (found) return found;
+    }
     let files;
     if (artefact) files = S.index && S.index.sid === S.sid ? S.index.rows.filter((r) => r.origin && r.origin.id === origin) : [];
     else {
       const full = S.full.get(origin);
-      files = full && Array.isArray(full.files) ? full.files : [];
+      files = (full && Array.isArray(full.files) ? full.files : []).map((f) => ({ ...f, origin: { id: origin } }));
     }
-    const at = files.findIndex((f) => f.name === name);
-    const link = (file, label, iconName, before) => (file
-      ? h('a', { class: 'btn small', href: fileRoute(origin, file.name), 'aria-label': `${label}: ${baseName(file.name)}` },
-        before ? icon(iconName) : null, h('span', { text: shorten(baseName(file.name), 22) }), before ? null : icon(iconName))
+    return around(files, origin, name);
+  }
+
+  const can = (way) => {
+    const at = place();
+    return !!at && !!(way > 0 ? at.next : at.prev);
+  };
+
+  function open(file, button = '') {
+    hop = { bare, button };
+    ctx.swap('archivo', String(file.origin.id), file.name);
+  }
+
+  /** The next one (1) or the previous one (-1), in the place of this one. */
+  function step(way, button = '') {
+    const at = place();
+    const file = at && (way > 0 ? at.next : at.prev);
+    if (file && alive) open(file, button);
+  }
+
+  /** A link to another file that takes the place of this one. */
+  function swapLink(props, file, ...kids) {
+    return h('a', { ...props, href: fileRoute(String(file.origin.id), file.name), on: { click: (e) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+      e.preventDefault();
+      open(file);
+    } } }, ...kids);
+  }
+
+  const nameOf = (file) => (file.origin.kind === 'maestro' && file.origin.main ? file.origin.title : baseName(file.name));
+
+  const arrowButton = (way, cls) => h('button', { type: 'button', class: 'icon-btn ' + cls, data: { way: String(way) },
+    on: { click: () => step(way, String(way)) } }, icon(way > 0 ? 'chevron' : 'back'));
+
+  /** Say in an arrow where it goes, or put it out. */
+  function aim(arrow, at) {
+    const way = Number(arrow.dataset.way);
+    const file = at && (way > 0 ? at.next : at.prev);
+    arrow.disabled = !file;
+    arrow.hidden = !at || at.total < 2;
+    const label = (way > 0 ? 'Siguiente' : 'Anterior') + (file ? ': ' + nameOf(file) : '');
+    arrow.setAttribute('aria-label', label);
+    arrow.title = label;
+  }
+
+  /** At the end of a document: where to go now, by name. */
+  function siblings() {
+    const at = place();
+    if (!at || at.total < 2) return null;
+    const link = (file, label) => (file
+      ? swapLink({ class: 'viewer-go', 'aria-label': `${label}: ${nameOf(file)}` }, file, h('small', { text: label }), h('span', { text: nameOf(file) }))
       : h('span'));
-    if (at === -1 || files.length < 2) return null;
-    return h('nav', { class: 'viewer-nav', 'aria-label': artefact ? 'Otros archivos del artefacto' : 'Otras entregas del ticket' },
-      link(files[at - 1], 'Anterior', 'back', true),
-      h('span', { class: 'dimmer', text: `${at + 1} de ${files.length}` }), link(files[at + 1], 'Siguiente', 'chevron', false));
+    return h('nav', { class: 'viewer-nav', 'aria-label': 'Otros artefactos' },
+      link(at.prev, 'Anterior'), h('span', { class: 'dimmer', text: `${at.at + 1} de ${at.total}` }), link(at.next, 'Siguiente'));
   }
 
   function versions(r) {
@@ -696,8 +686,24 @@ export function mountViewer(root, ctx, params) {
     return h('nav', { class: 'viewer-vs', 'aria-label': 'Versiones' }, h('span', { class: 'dimmer', text: 'Versiones' }),
       list.map((v) => (v.id === origin
         ? h('span', { class: 'vchip on', 'aria-current': 'page', text: vLabel(v.version) })
-        : h('a', { class: 'vchip', href: fileRoute(v.id, v.name), text: vLabel(v.version) }))));
+        : swapLink({ class: 'vchip' }, { name: v.name, origin: { id: v.id } }, vLabel(v.version)))));
   }
+
+  /** On a wide screen, the arrows are also at the top of a document (on a phone: a swipe, or its end). */
+  function walker() {
+    const at = place();
+    if (!at || at.total < 2) return null;
+    const arrows = [arrowButton(-1, 'viewer-p'), arrowButton(1, 'viewer-n')];
+    for (const a of arrows) aim(a, at);
+    return h('span', { class: 'viewer-walk' }, arrows[0], h('span', { text: `${at.at + 1} de ${at.total}` }), arrows[1]);
+  }
+
+  /** «Artefactos» from an artefact opened there is a step back, not one more screen on top. */
+  const toList = (e) => {
+    if (ctx.under !== 'artefactos' || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    ctx.back('artefactos');
+  };
 
   function headBar(info) {
     if (artefact) {
@@ -706,8 +712,8 @@ export function mountViewer(root, ctx, params) {
       const facts = [r ? (byPerson ? 'publicado por ti' : 'del Maestro') : '', r ? fmtWhen(r.at) : '', info ? fmtBytes(info.bytes) : ''].filter(Boolean).join(' · ');
       const out = h('div', { class: 'viewer-head' },
         h('div', { class: 'viewer-h' },
-          h('a', { class: 'chip link', href: '#view=artefactos' }, icon('sheets'), origin, icon('chevron')),
-          h('span', { class: 'viewer-m', text: facts })),
+          h('a', { class: 'chip link', href: '#view=artefactos', on: { click: toList } }, icon('sheets'), origin, icon('chevron')),
+          h('span', { class: 'viewer-m', text: facts }), walker()),
         r ? h('h1', { class: 'viewer-t' }, h('span', { text: r.origin.title }), h('span', { class: 'af-v', text: vLabel(r.version) }),
           r.origin.main ? null : h('span', { class: 'viewer-f', text: baseName(name) })) : null,
         r && (mainRow() || r).origin.note ? h('p', { class: 'viewer-note' }, icon('spark'), h('span', { text: (mainRow() || r).origin.note })) : null,
@@ -718,7 +724,7 @@ export function mountViewer(root, ctx, params) {
     const t = ticketById(origin);
     return h('div', { class: 'viewer-h' },
       h('a', { class: 'chip link', href: route('ticket', origin) }, origin, icon('chevron')),
-      h('span', { class: 'viewer-m', text: [t ? shorten(t.title, 40) : '', info ? fmtBytes(info.bytes) : ''].filter(Boolean).join(' · ') }));
+      h('span', { class: 'viewer-m', text: [t ? shorten(t.title, 40) : '', info ? fmtBytes(info.bytes) : ''].filter(Boolean).join(' · ') }), walker());
   }
 
   /** What a document needs to show the files of its own origin: the list of them, if it can be had soon. */
@@ -746,6 +752,11 @@ export function mountViewer(root, ctx, params) {
       return images.get(file);
     },
     route: (file) => fileRoute(origin, file),
+    // the page of an isolated preview has its own document: the keys and the swipe are heard there too
+    inside: (doc) => {
+      doc.addEventListener('keydown', onKey);
+      onSwipe(doc, step, (el) => scrollsSideways(el, null));
+    },
     get sameLab() {
       return !artefact && (sameLab(ticketById(origin)) || sameLab(S.full.get(origin)));
     },
@@ -753,18 +764,97 @@ export function mountViewer(root, ctx, params) {
 
   let head = null;
   let shownInfo = null;
+  let stage = null;          // the pieces of the whole screen: {title, facts, arrows}
+
+  /** What kind it is before the computer answers, by the index or its name: the screen does not change shape. */
+  function guess() {
+    const full = S.full.get(origin);
+    const file = row() || (full && Array.isArray(full.files) ? full.files.find((f) => f.name === name) : null);
+    if (file) return fileKind(file.type, name);
+    return /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(name) ? 'image' : /\.(mp4|m4v|webm|mov|ogv)$/i.test(name) ? 'video' : 'other';
+  }
+
+  // -- the whole screen: an image or a video ------------------------------------------------------------------
+
+  /** Its title and what it is, over the image and never on it, and the arrows as the list says now. */
+  function label() {
+    const r = row();
+    const at = place();
+    const published = artefact && r;
+    setText(stage.title, published && r.origin.main ? r.origin.title : title);
+    const kind = stage.kind === 'video' ? 'Vídeo' : 'Imagen';
+    const ext = (/\.([a-z0-9]{1,5})$/i.exec(name) || [])[1];
+    const t = artefact ? null : ticketById(origin);
+    setText(stage.facts, [ext ? `${kind} ${ext.toUpperCase()}` : kind, at && at.total > 1 ? `${at.at + 1} de ${at.total}` : '',
+      shownInfo && shownInfo.bytes ? fmtBytes(shownInfo.bytes) : '', published ? `${r.origin.title} ${vLabel(r.version)}` : t ? `${origin} ${t.title}` : origin].filter(Boolean).join(' · '));
+    for (const a of stage.arrows) aim(a, at);
+  }
+
+  function showBar(on) {
+    bare = !on;
+    box.classList.toggle('bare', bare);
+  }
+
+  /** Lay the whole screen, with `body` in it. It closes with a cross: next to the arrow of «Anterior», another arrow
+   *  to the left for «Volver» was taken for it. */
+  function stageOf(kind, body) {
+    const info = h('button', { type: 'button', class: 'icon-btn stage-i', 'aria-label': 'Detalles', title: 'Detalles',
+      on: { click: () => sheet({ title: 'Detalles', content: headBar(shownInfo) }) } }, icon('info'));
+    stage = { kind, title: h('h1', { class: 'viewer-t' }), facts: h('span', { class: 'stage-m' }), arrows: [arrowButton(-1, 'stage-p'), arrowButton(1, 'stage-n')],
+      tools: h('div', { class: 'stage-tools' }, info) };
+    box.className = 'viewer is-stage of-' + kind;
+    clear(box).append(
+      h('button', { type: 'button', class: 'icon-btn stage-x', 'aria-label': 'Volver', title: 'Volver (Esc)', on: { click: () => ctx.back('artefactos') } }, icon('close')),
+      h('div', { class: 'stage-h' }, stage.title, stage.facts), stage.tools, stage.arrows[0], body, stage.arrows[1]);
+    showBar(!(bare && kind === 'image'));
+    label();
+    // the button that brought here keeps the focus: pressed again, it goes on
+    const pressed = came.button && stage.arrows.find((a) => a.dataset.way === came.button);
+    if (pressed && !pressed.disabled) pressed.focus({ preventScroll: true });
+    came.button = '';
+  }
+
+  /** A document, a table, a page: in the app, with its header, its text and what follows it. */
+  function pageOf(body) {
+    stage = null;
+    // what is not running text takes the whole width: a page, a table, code, a patch
+    box.className = 'viewer' + (artefact ? ' is-artefact' : '') + (/\.(md|markdown|txt|log)$/i.test(name) ? '' : ' is-wide');
+    head = headBar(shownInfo);
+    clear(box).append(head, body);
+  }
+
+  function lay(kind, body) {
+    if (onStage(kind)) stageOf(kind, body);
+    else pageOf(body);
+  }
+
+  const onKey = (e) => {
+    if (!alive || document.fullscreenElement || document.querySelector('dialog[open], .gd')) return;
+    const ask = keyAsk(e);
+    if (!ask) return;
+    e.preventDefault();
+    if (ask === 'close') ctx.back('artefactos');
+    else step(ask === 'next' ? 1 : -1);
+  };
+  document.addEventListener('keydown', onKey);
+  // on an image the finger is the zoom's (visor.js); a video keeps the band of its controls, where one seeks
+  onSwipe(box, step, (el, touch) => !!el.closest && (!!el.closest('.zoom, audio')
+    || (!!el.closest('video') && touch.clientY > el.closest('video').getBoundingClientRect().bottom - 90) || scrollsSideways(el, box)));
 
   async function load() {
-    head = headBar(null);
-    clear(box).append(head, h('div', { class: 'loading tall' }, h('i', { class: 'spin' }),
+    const waiting = h('div', { class: 'viewer-b' }, h('div', { class: 'loading tall' }, h('i', { class: 'spin' }),
       h('span', { text: 'Pidiendo el archivo al ordenador…' })));
+    shownInfo = null;
+    lay(guess(), waiting);
     let info;
     let keep = null;
     try {
       // a document waits (a little) for the list of its own files; an image, a video or a PDF does not need it,
       // and the header fills in when the list arrives (update)
       if (NAMES_OTHERS.test(name)) await ready();
-      else ready().catch(() => {});
+      else ready().then(refresh).catch(() => {});
+      // opened again on its own (a reload): the list it is gone through by is asked for meanwhile
+      if (ctx.under === 'artefactos' && !S.index) ensureIndex(ctx).catch(() => {});
       if (!alive) return;
       info = await ctx.net.file(origin, name);
       // inside the app there is no browser download: the opened file goes to the phone's downloads folder
@@ -777,22 +867,34 @@ export function mountViewer(root, ctx, params) {
       } });
     } catch (err) {
       if (!alive) return;
-      clear(box).append(headBar(null), emptyState('warn', 'No se pudo abrir', err.message, button('Reintentar', { iconName: 'refresh', onClick: load })));
+      waiting.replaceChildren(emptyState('warn', 'No se pudo abrir', err.message, button('Reintentar', { iconName: 'refresh', onClick: load })));
+      if (!stage) {
+        const nav = siblings();
+        if (nav) box.append(nav);
+      }
       return;
     }
     if (!alive) return;
     markSeen(origin, name);
     const body = h('div', { class: 'viewer-b kind-' + info.kind });
     shownInfo = info;
-    head = headBar(info);
-    clear(box).append(head, body);
-    const nav = siblings();
-    if (nav) box.append(nav);
+    if (stage && stage.kind === info.kind) {
+      waiting.replaceWith(body);
+      label();
+    } else lay(info.kind, body);
+    if (!stage) {
+      const nav = siblings();
+      if (nav) box.append(nav);
+    }
 
     if (info.kind === 'image') {
       const img = h('img', { class: 'zoom-img', src: info.url, alt: title, draggable: false });
       img.addEventListener('error', () => body.replaceChildren(emptyState('warn', 'La imagen no cargó', 'El relé ya no la tiene, o la sesión caducó.', button('Reintentar', { iconName: 'refresh', onClick: load }))));
-      body.append(zoomable(img));
+      const zoom = zoomable(img, { onStep: step, can, onTap: () => showBar(bare) });
+      body.append(zoom.el);
+      const tool = (text, small, name, run) => h('button', { type: 'button', class: 'icon-btn stage-z', 'aria-label': name, title: name, on: { click: run } },
+        h('span', { class: 'glyph' + (small ? ' small' : ''), text }));
+      stage.tools.prepend(tool('−', false, 'Alejar', () => zoom.by(1 / 1.6)), tool('1:1', true, 'Tamaño ajustado', zoom.reset), tool('+', false, 'Acercar', () => zoom.by(1.6)));
     } else if (info.kind === 'video') {
       body.append(h('video', { class: 'media', src: info.url, controls: true, playsInline: true, preload: 'metadata' }));
     } else if (info.kind === 'audio') {
@@ -817,22 +919,32 @@ export function mountViewer(root, ctx, params) {
     }
   }
 
+  /** The list, or the files of the ticket, arrived or changed while it is open. */
+  function refresh() {
+    if (!alive) return;
+    if (stage) {
+      label();
+      return;
+    }
+    if (!head || !head.isConnected) return;
+    const next = headBar(shownInfo);
+    head.replaceWith(next);
+    head = next;
+    const old = box.querySelector(':scope > .viewer-nav');
+    const nav = shownInfo ? siblings() : null;
+    if (old) old.remove();
+    if (nav) box.append(nav);
+  }
+
   load();
 
   return {
     update(changed) {
-      if (changed.has('index') && artefact && alive && head && head.isConnected) {
-        const next = headBar(shownInfo);
-        head.replaceWith(next);
-        head = next;
-      }
-      if (changed.has('index') && artefact && alive && !box.querySelector('.viewer-nav')) {
-        const nav = siblings();
-        if (nav && box.querySelector('.viewer-b')) box.append(nav);
-      }
+      if (changed.has('index')) refresh();
     },
     unmount() {
       alive = false;
+      document.removeEventListener('keydown', onKey);
       for (const media of box.querySelectorAll('video, audio')) media.pause();
     },
   };

@@ -7,7 +7,7 @@ import time
 import pytest
 from conftest import fake_argv
 from textual import events
-from textual.widgets import DataTable, Input, RichLog, Static
+from textual.widgets import DataTable, RichLog, Static
 
 from orq.config import MaestroSpec, load_profile
 from orq.core import fleet as F, models as M
@@ -16,6 +16,7 @@ from orq.core.hub import Hub
 from orq.core.maestro import MAESTRO_ID
 from orq.core.models import AgentReq, Decision, Ticket
 from orq.tui.app import OrqApp
+from orq.tui.prompt import PromptBox
 from orq.tui.schema import SchemaView
 from orq.tui.screens import ConfirmScreen, DecisionScreen, InboxScreen, MaestroPicker, TicketScreen
 
@@ -57,7 +58,7 @@ async def test_starts_without_maestro_and_shows_an_empty_fleet(repo):
     async with app.run_test(size=SIZE) as pilot:
         await pilot.pause(0.2)
         assert app.maestro is None and app.query_one("#fleet", DataTable).row_count == 0
-        assert isinstance(app.focused, Input)
+        assert isinstance(app.focused, PromptBox)
         assert "Sin Maestro" in log_text(app)
 
 
@@ -240,7 +241,7 @@ async def test_queued_ticket_runs_and_shows_in_both_tables(repo):
         await pilot.pause(0.3)
         assert app.selected != MAESTRO_ID and "respuesta 1" in log_text(app, app.selected)
         await pilot.press("escape")
-        assert isinstance(app.focused, Input)
+        assert isinstance(app.focused, PromptBox)
 
 
 async def test_decision_is_answered_from_the_inbox(repo):
@@ -336,9 +337,12 @@ def screen_lines(app) -> list[str]:
 @pytest.mark.parametrize("view", ["table", "schema"])
 async def test_notices_and_messages_do_not_cover_or_move_the_panel(repo, view):
     app = make_app(repo, {"*": "ok"}, maestro=MaestroSpec.parse("claude:opus@high"), view=view)
+    # every wait is for what has to happen; the deadline only keeps a broken run from hanging
+    hang = 120
     async with app.run_test(size=SIZE) as pilot:
         put_steps(app, "Ahora: aprueba T-001", "Luego: contesta D-001")
-        await until(pilot, lambda: panel(app).display, timeout=5)
+        # displayed comes before laid out: until the next layout its region is still empty
+        await until(pilot, lambda: panel(app).display and panel(app).region.height > 0, timeout=hang)
         before = panel(app).region
         assert before.y >= 5 and before.height >= 3              # right under the header
         # notices of tickets and locks, and a conversation with the Maestro that fills its log
@@ -349,13 +353,17 @@ async def test_notices_and_messages_do_not_cover_or_move_the_panel(repo, view):
             app.hub.note(f"cerrojo {number} liberado")
         await pilot.press(*"hola")
         await pilot.press("enter")
-        await until(pilot, lambda: "respuesta 1" in log_text(app))
-        await pilot.pause(2.5)
+        await until(pilot, lambda: "respuesta 1" in log_text(app), timeout=hang)
+        # the timer of the tickets has drawn the five, and so has given their notices
+        await until(pilot, lambda: app.query_one("#tickets", DataTable).row_count == 5, timeout=hang)
+        await pilot.pause()                                      # lay out what those notices changed
         assert panel(app).display and panel(app).region == before
         assert "Ahora: aprueba T-001" in panel_text(app) and "Luego: contesta D-001" in panel_text(app)
         assert any("Ahora: aprueba T-001" in line for line in screen_lines(app))
+        conversation = "#log" if view == "table" else "#maestro-log"
+        small = app.query_one(conversation).region.area
         await pilot.press("f4")                                  # zoom on the conversation: the panel stays
-        await pilot.pause(0.3)
+        await until(pilot, lambda: app.query_one(conversation).region.area > small, timeout=hang)
         assert panel(app).display and panel(app).region == before
 
 

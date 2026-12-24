@@ -190,14 +190,14 @@ def test_reading_list_gives_each_agent_only_what_it_needs(layered):
     assert reviewer.tokens == plain.tokens                                   # the ticket's files add nothing to read
     review = context.review_brief(ticket, M.ReviewReq(model="opus", role="auditor"), profile, stat="", has_diff=True,
                                   reading=reviewer)
-    assert "## Lee antes de empezar\n- AGENTS.md\n- docs/revision.md" in review
-    assert "## Para consultar si lo necesitas\n" in review and "- docs/extra.md\n- docs/por-crear.md\n" in review
+    assert "## Lee antes de empezar\n- AGENTS.md (~70 tokens)\n- docs/revision.md (~100 tokens)" in review
+    assert "## Para consultar si lo necesitas\n" in review and "- docs/extra.md (~100 tokens)\n- docs/por-crear.md\n" in review
     assert author.consult == []                                              # an author still reads them first
     assert reviewer.missing == ["docs/no-existe.md"]                         # named by the profile and not there
     research = context.reading_list(Ticket(id="T-2", title="x"), profile, kind="research", role="investigador")
     assert research.files == ["AGENTS.md"]
     brief = context.author_brief(ticket, profile, "C:/wt", "orq/t-1", author)
-    assert "## Lee antes de empezar\n- AGENTS.md\n- docs/compilar.md\n- docs/textual.md" in brief
+    assert "## Lee antes de empezar\n- AGENTS.md (~70 tokens)\n- docs/compilar.md (~100 tokens)\n- docs/textual.md" in brief
 
 
 def test_an_engine_that_does_not_load_the_projects_rules_is_pointed_at_them(repo):
@@ -223,7 +223,7 @@ async def test_the_brief_carries_the_reading_list_and_its_weight_is_recorded(lay
                               author=AgentReq(model="opus", role="investigador")))
     final = await scheduler.run_ticket("T-001")
     brief = heard(log)[-1]["text"]
-    assert "## Lee antes de empezar\n- AGENTS.md\n- docs/extra.md\n" in brief and "docs/revision.md" not in brief
+    assert "## Lee antes de empezar\n- AGENTS.md (~70 tokens)\n- docs/extra.md (~100 tokens)\n" in brief and "docs/revision.md" not in brief
     assert final.runs[0].brief_tokens > 150
     assert any("pesan unos" in note and "aviso a partir de 50" in note for note in notes)
     assert cli.main(["ticket", "show", "T-001", "-C", str(layered)]) == 0

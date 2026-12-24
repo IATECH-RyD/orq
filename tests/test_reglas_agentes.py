@@ -11,7 +11,7 @@ import pytest
 from orq.adapters import RunSpec, get_adapter
 from orq.adapters.base import MODE_AUTHOR, MODE_MAESTRO, MODE_READONLY
 
-CLOSED = ("ticket alcance", "ticket criterios", "publicar")
+CLOSED = ("ticket alcance", "ticket criterios", "ticket tiempo", "publicar")
 
 
 def argv_of(engine: str, mode: str, **options) -> list[str]:

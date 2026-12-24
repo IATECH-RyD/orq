@@ -377,7 +377,7 @@ async def test_the_snapshot_says_what_the_terminal_shows_and_later_only_what_cha
          "recommended": "1080p", "interim": None, "tickets": [], "artifacts": [], "created": 1764300000.0},
         {"id": "D-002", "kind": "permiso", "question": "autor de T-001 (agy:gemini-3.8-flash) pide usar Bash: npm pack",
          "options": ["Permitir", "Rechazar"], "recommended": None, "interim": None, "tickets": ["T-001"], "artifacts": [],
-         "created": 1764300060.0}]
+         "created": 1764300060.0, "expires": 1764301860.0}]
     assert shot["conversation"] is None and shot["fleet"] == []
 
     # nobody is looking: nothing but the snapshot travels, however much happens
@@ -447,6 +447,29 @@ def test_the_phone_sees_an_integration_waiting_running_and_how_it_ended():
     ticket.state = M.DONE
     assert merge_view(ticket)["phase"] == "ended"
     assert merge_view(M.Ticket(id="T-002", title="y")) is None
+
+
+async def test_answering_a_permission_that_ran_out_says_so(repo):
+    from orq.core.runner import MODE_AUTHOR, RunSpec
+
+    bridge, wire, _ = bridge_for(repo)
+    dev, key, _ = paired_phone()
+    hub = bridge.hub
+    hub.permissions.wait_s = 0                  # its agent gives up at once, as when the time it had is over
+    spec = RunSpec(agent_id="T-009-autor-1", engine="claude", model="sonnet", cwd=repo, role="autor",
+                   ticket_id="T-009", mode=MODE_AUTHOR, ask_host=True)
+    assert (await hub.permissions.ask(spec, {"tool_name": "Bash", "input": {"command": "npm pack"}}))["behavior"] == "deny"
+    late = hub.decisions.list()[0]
+    n = int(time.time() * 1000)
+    result = await give(bridge, wire, dev, key, {"op": "decision.answer", "id": late.id, "answer": "Permitir"}, n)
+    assert not result["ok"] and result["error"] == f"El permiso {late.id} caducó antes de recibir tu respuesta."
+    assert hub.decisions.get(late.id).answer == "sin respuesta"
+
+    # one that was answered is still told as answered
+    hub.decisions.save(Decision(id="D-050", question="x", options=["Permitir", "Rechazar"], kind="permiso",
+                                state="applied", answer="Permitir"))
+    result = await give(bridge, wire, dev, key, {"op": "decision.answer", "id": "D-050", "answer": "Rechazar"}, n + 1)
+    assert not result["ok"] and "ya estaba contestada" in result["error"]
 
 
 async def test_orders_do_what_the_terminal_does_and_nothing_else(repo):

@@ -36,6 +36,12 @@ def orq_home(tmp_path, monkeypatch):
     return home
 
 
+from orq.core import caller as _caller  # noqa: E402
+
+#: the real one, for the tests that look at real processes
+REAL_LAUNCHED_BY_AGENT = _caller.launched_by_agent
+
+
 @pytest.fixture(autouse=True)
 def as_the_person(monkeypatch):
     """Every test starts as the person: none inherits the identity of the process that runs the suite (a gate runs
@@ -43,6 +49,8 @@ def as_the_person(monkeypatch):
     for key in ("ORQ_MODE", "ORQ_ROLE", "ORQ_PROJECT", "ORQ_TICKET", "ORQ_AGENT", "ORQ_MODEL", "ORQ_LOCK_PROJECT",
                 "ORQ_LOCK_OWN", "ORQ_LOCK_RUN", "ORQ_RUN_RULES"):
         monkeypatch.delenv(key, raising=False)
+    # nor from the processes above it, which keep theirs
+    monkeypatch.setattr(_caller, "launched_by_agent", lambda: "")
 
 
 from orq.core import catalog as _catalog  # noqa: E402
@@ -71,6 +79,14 @@ def no_real_login_check(monkeypatch):
     monkeypatch.setattr(catalog, "_login_argv", lambda engine, env: None)
 
 
+@pytest.fixture(autouse=True)
+def no_real_agy_quota(monkeypatch):
+    """A hub asks agy for its quota before launching an agy agent: never the real one from a test."""
+    async def nothing(timeout: float = 45):
+        return None
+    monkeypatch.setattr("orq.core.hub.fetch_agy_quota", nothing)
+
+
 class FakeCard:
     """The graphics card as the tests see it: free unless a test says otherwise."""
 
@@ -95,6 +111,7 @@ def card(monkeypatch) -> FakeCard:
 
     fake = FakeCard()
     gpu.clear_cache()
+    gpu.set_idle(False)
     ollama._context_cache.clear()          # what one test learnt about the local server must not leak into the next
     ollama._context_missed.clear()
     monkeypatch.setattr(gpu, "find_blockers", lambda: list(fake.blockers))
@@ -169,5 +186,6 @@ def fake_argv(scenario_by_role: dict[str, str]):
         scenario = scenario_by_role.get(spec.role, scenario_by_role.get("*", "ok"))
         # A local model runs inside Claude Code, so it speaks Claude Code's stream.
         dialect = spec.engine if spec.engine in ("agy", "codex") else "claude"
-        return [sys.executable, str(FAKE_CLI), dialect, scenario]
+        resume = ["--resume", spec.resume] if spec.resume else []
+        return [sys.executable, str(FAKE_CLI), dialect, scenario, *resume]
     return factory

@@ -84,7 +84,7 @@ export function createSorter() {
       if (summarising) return act('summary', { text });
       if (opening && /^\s*listo\.?\s*$/i.test(text)) {
         opening = false;
-        return act('log', { lines: [text.trim()] });
+        return act('log', { lines: [text.trim()], ready: true });
       }
       const { said, log } = splitRegistro(text);
       return { chat: said ? { type: 'say', text: said } : null, act: log.length ? { type: 'log', lines: log } : null };
@@ -121,17 +121,24 @@ export function createSorter() {
   return place;
 }
 
-/** At most `cap` of `events`, as a phone keeps them: what is not the conversation goes first (a hand-over summary
+/** The order each event is left out in when there are too many: 0 what answers orq's own requests (a hand-over
+ *  summary, the «Listo» to an opening), 2 what the chat shows, 1 anything else. The computer's `ranks`
+ *  (rc/bridge.py), held to the same cases (tests/rango_casos.json). */
+export function ranks(events) {
+  const place = createSorter();
+  return events.map((ev) => {
+    const { chat, act } = place(ev);
+    return chat && chat.type !== 'end' ? 2 : act && (act.type === 'summary' || act.ready) ? 0 : 1;
+  });
+}
+
+/** At most `cap` of `events`, as a phone keeps them: what is not the conversation goes first (an answer to orq
  *  before its request), the oldest first, so that hours of orders never push the messages out. The same order as
  *  the computer cuts a picture in (rc/bridge.py `fit_conversation`). */
 export function capEvents(events, cap) {
   const extra = events.length - cap;
   if (extra <= 0) return events;
-  const place = createSorter();
-  const rank = events.map((ev) => {
-    const { chat, act } = place(ev);
-    return chat && chat.type !== 'end' ? 2 : act && act.type === 'summary' ? 0 : 1;
-  });
+  const rank = ranks(events);
   const drop = new Set(events.map((_, i) => i).sort((a, b) => rank[a] - rank[b] || a - b).slice(0, extra));
   return events.filter((_, i) => !drop.has(i));
 }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import glob
 import json
 import os
 import re
@@ -160,23 +159,26 @@ def record_claude_model(alias: str, model_id: str, ts: float | None = None) -> N
 
 def _init_model(log) -> str:
     """The model of the last ``system/init`` event of a run's raw log (a resumed run appends to it)."""
+    from .salud import log_lines
+
     model = ""
-    with log.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if '"init"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict) and obj.get("type") == "system" and obj.get("subtype") == "init":
-                model = str(obj.get("model") or model)
+    for line in log_lines(log):
+        if '"init"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "system" and obj.get("subtype") == "init":
+            model = str(obj.get("model") or model)
     return model
 
 
 def _scan_claude_runs(data: dict) -> None:
     """What the runs accounted since the last look say: their alias from the usage record, the model that answered
     from the run's own log. Both are local: nothing is launched and nothing goes to the network."""
+    from .salud import log_patterns
+
     db = paths.data_dir() / "usage.sqlite"
     if not db.is_file():
         return
@@ -192,7 +194,8 @@ def _scan_claude_runs(data: dict) -> None:
     for ts, agent_id, alias in rows:
         if alias in done or not agent_id:
             continue                # only the newest run of each alias counts
-        logs = paths.data_dir().glob(f"state/*/logs/runs/{glob.escape(str(agent_id))}.ndjson")
+        logs = [log for pattern in log_patterns(str(agent_id))
+                for log in paths.data_dir().glob(f"state/*/logs/runs/{pattern}")]
         for log in sorted(logs, key=lambda p: abs(p.stat().st_mtime - ts)):
             if _note_claude(data, alias, _init_model(log), ts):
                 done.add(alias)

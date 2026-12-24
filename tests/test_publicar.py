@@ -66,7 +66,7 @@ def test_the_person_publishes_what_is_committed_and_nothing_when_there_is_nothin
     assert _publish(repo) == 0                                  # push = false in the profile: it is asked for
     assert "2 commit(s)" in capsys.readouterr().out
     assert git(remote, "rev-parse", "main") == tip
-    assert calls == [{"push": True, "pleno_id": None}]          # the very push of an integration
+    assert calls == [{"push": True, "commit": tip}]             # the very push of an integration
     assert not _trail(repo)
 
 
@@ -108,10 +108,10 @@ def test_the_maestro_only_with_full_power_and_a_reason_that_stays_on_the_trail(r
     assert git(remote, "rev-parse", "main") == before and not _trail(repo)
     assert _publish(repo, "--motivo", "quedó sin publicar") == 0
     assert git(remote, "rev-parse", "main") == tip
-    assert [(a["action"], a.get("motivo")) for a in _trail(repo)] == [("publicar", "quedó sin publicar"), ("push", None)]
+    assert [(a["action"], a.get("motivo")) for a in _trail(repo)] == [("publicar", "quedó sin publicar")]
     # with nothing left, nothing is written
     assert _publish(repo, "--motivo", "otra vez") == 0
-    assert len(_trail(repo)) == 2
+    assert len(_trail(repo)) == 1
 
 
 def test_what_cannot_be_written_on_the_trail_is_not_pushed(repo, remote, monkeypatch, capsys):

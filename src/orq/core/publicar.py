@@ -3,10 +3,12 @@
 The push used to exist only as the last step of an integration (core/integrate.py ``_publish``), so commits
 already in the project's branch had no way out through orq. This is that same push, never forced, after the
 checks an integration makes of the project folder: it is on the branch that is published, and no ticket is being
-integrated into it. It holds the locks of ``[integrate] locks`` while it checks and pushes, so that no integration
-starts in between, in the queue of those locks with the class of an integration (core/locks.py): without ``wait_min``
-it takes them now or says who has them. It does not push a tip that was integrated and failed afterwards. The person runs it; the
-Maestro only with full power (core/pleno.py) and a reason, which goes to its trail; an agent of a ticket never.
+integrated into it. What goes out is the very commit it checked, wherever the branch is by then. It holds the locks
+of ``[integrate] locks`` while it checks and pushes, so that no integration starts in between, in the queue of those
+locks with the class of an integration (core/locks.py): without ``wait_min`` it takes them now or says who has them.
+It does not push a tip that was integrated and failed afterwards. The person runs it; the Maestro only with full
+power (core/pleno.py), still on when the push starts, and a reason, which goes to its trail (one line for each
+order); an agent of a ticket never.
 
 Before pushing it asks the remote where the branch is: with nothing to publish it says so and does nothing, and
 when the remote has commits the branch lacks it says why it will not push.
@@ -101,13 +103,16 @@ async def _locked(profile: Profile, *, caller: str, motivo: str, pleno) -> str:
     held = _held_back(profile, target, tip)
     if held:
         raise Refused(held)
-    if pleno is not None and caller == callers.MAESTRO:
+    if caller == callers.MAESTRO:
+        # the queue of the locks and the remote may have taken long. From here to the push nothing else is waited for
+        if pleno is None or not P.still_on(profile.state_dir, pleno.id):
+            raise Refused("el poder pleno se apagó o caducó mientras se comprobaba: no se publica nada")
         try:
             P.record(profile.state_dir, pleno, "publicar", f"{target} a {remote}", motivo=motivo)
         except P.TrailError as exc:
             raise Refused(str(exc)) from None
-    by_maestro = pleno.id if (pleno is not None and caller == callers.MAESTRO) else None
-    said = await integrate._publish(root, spec, target, hub, push=True, pleno_id=by_maestro)
+    # without ``pleno_id``: its line is on the trail already, with its reason
+    said = await integrate._publish(root, spec, target, hub, push=True, commit=tip)
     if not said.startswith("Publicado"):
         raise Refused(said)
     count = f"{pending} commit(s), " if pending else ""

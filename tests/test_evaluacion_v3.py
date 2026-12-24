@@ -38,18 +38,18 @@ def box_of(repo: Path) -> Mailbox:
 # -- 3.3 prior difficulty ----------------------------------------------------------------------------------------
 
 
-def test_the_prior_difficulty_reads_what_the_ticket_names_before_anyone_works():
+def test_the_prior_difficulty_reads_what_the_ticket_names_before_anyone_works(tmp_path):
     small = Ticket(id="T-1", kind="implement", title="x", brief="Arregla src/calc.py", context_files=["src/calc.py"])
-    assert ev.prior_band(small)["band"] == "S"
+    assert ev.prior_band(small, root=tmp_path)["band"] == "S"
     many = [f"src/m{i}/f{i}.py" for i in range(10)]
     big = Ticket(id="T-2", kind="implement", title="x", brief="x" * 5000, context_files=many,
                  acceptance_criteria=[f"c{i}" for i in range(8)])
-    prior = ev.prior_band(big)
+    prior = ev.prior_band(big, root=tmp_path)
     assert prior["band"] == "L" and prior["paths"] == 10 and prior["modules"] == 10
     docs = Ticket(id="T-3", kind="implement", title="x", context_files=[f"docs/d{i}.md" for i in range(12)])
-    assert ev.prior_band(docs)["paths"] == 0                      # documents do not make it harder
+    assert ev.prior_band(docs, root=tmp_path)["paths"] == 0                      # documents do not make it harder
     risky = Ticket(id="T-4", kind="implement", title="x", context_files=["src/nucleo/a.py"])
-    assert ev.prior_band(risky, ["src/nucleo/**"])["risky"] == "src/nucleo/a.py"
+    assert ev.prior_band(risky, ["src/nucleo/**"], root=tmp_path)["risky"] == "src/nucleo/a.py"
 
 
 def test_a_ticket_that_looks_big_before_starting_is_not_explored(proyecto):

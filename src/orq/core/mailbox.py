@@ -7,11 +7,13 @@ needed and nothing is lost when the terminal closes.
 
 from __future__ import annotations
 
-import json
 import os
+import pickle
 import re
 import time
 from pathlib import Path
+
+from pydantic import BaseModel
 
 from .models import TRANSITIONS, Decision, HistoryItem, Ticket
 
@@ -43,10 +45,82 @@ def atomic_write_text(path: Path, text: str) -> None:
 _ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)$")
 
 
+#: a file changed less than this long before it was read is not remembered: another write could still leave the
+#: very same date (coarse clocks and file systems; FAT counts in steps of 2 s). After it, any write has another date
+SETTLED_S = 2.0
+
+#: what each folder's files said when last read, for every store of this process: (class, folder) -> id ->
+#: (``_stamp`` of the file, the item pickled). Pickled, so that each reader gets its own copy (and cheaper than
+#: a deep copy). Only a shortcut: an entry counts while the file on disk still has its stamp
+_seen: dict[tuple[str, str], dict[str, tuple[tuple[int, ...], bytes]]] = {}
+
+
+def _stamp(path: Path) -> tuple[int, ...] | None:
+    """What tells one version of a file from the next; None when it cannot be told. The date and the size are not
+    enough: ``atomic_write_text`` puts a new file in place of the old one, so its number (``st_ino``) changes even
+    within one tick of the clock. ``Path.stat``, not ``os.scandir``: on Windows that one brings no number and may
+    lag behind."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+
+
 class _JsonStore:
+    model: type[BaseModel]
+    missing = "no existe {}"
+    #: a concurrent writer replaces the file atomically, but an editor may not: how many times to read it
+    tries = 1
+
     def __init__(self, directory: Path) -> None:
         self.dir = directory
         directory.mkdir(parents=True, exist_ok=True)
+        self._cache = _seen.setdefault((type(self).__name__, str(directory.absolute())), {})
+
+    def _read(self, item_id: str):
+        """The item as it is on disk now, opening its file only if it changed since this process last read it.
+        Always a copy of its own. A file that cannot be read is never remembered."""
+        path = self._path(item_id)
+        for attempt in range(self.tries):
+            now = time.time()
+            stamp = _stamp(path)
+            known = self._cache.get(item_id)
+            if known is not None and known[0] == stamp:
+                return pickle.loads(known[1])
+            self._cache.pop(item_id, None)
+            if stamp is None and not path.exists():
+                raise MailboxError(self.missing.format(item_id))
+            try:
+                item = self.model.model_validate_json(path.read_text(encoding="utf-8"))
+            except ValueError:
+                if attempt == self.tries - 1:
+                    raise
+                time.sleep(0.05)
+                continue
+            # the stamp is from before reading: a file replaced meanwhile no longer has it, and is read again
+            if stamp is not None and now - stamp[0] / 1e9 >= SETTLED_S:
+                self._cache[item_id] = (stamp, pickle.dumps(item, pickle.HIGHEST_PROTOCOL))
+            return item
+        raise MailboxError(f"no se pudo leer {item_id}")  # pragma: no cover
+
+    def _write(self, item_id: str, item: BaseModel) -> None:
+        atomic_write_text(self._path(item_id), item.model_dump_json(indent=2))
+        self._cache.pop(item_id, None)
+
+    def _all(self) -> list:
+        """Every item that can be read: an unreadable file must not hide the rest."""
+        ids = self.ids()
+        for gone in set(self._cache.copy()).difference(ids):
+            self._cache.pop(gone, None)
+        items = []
+        for item_id in ids:
+            try:
+                items.append(self.get(item_id))
+            except Exception:
+                continue
+        items.sort(key=lambda item: item.created)
+        return items
 
     def _path(self, item_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9._-]+", item_id):
@@ -77,12 +151,16 @@ class _JsonStore:
 class Mailbox(_JsonStore):
     """Ticket store."""
 
+    model = Ticket
+    missing = "no existe el ticket {}"
+    tries = 3
+
     def save(self, ticket: Ticket) -> Ticket:
         ticket.updated = time.time()
         from .retro import on_save
 
         on_save(self.dir.parent, ticket)        # a ticket that just closed leaves its card (core/retro.py)
-        atomic_write_text(self._path(ticket.id), ticket.model_dump_json(indent=2))
+        self._write(ticket.id, ticket)
         return ticket
 
     def create(self, ticket: Ticket) -> Ticket:
@@ -93,28 +171,10 @@ class Mailbox(_JsonStore):
         return self.save(ticket)
 
     def get(self, ticket_id: str) -> Ticket:
-        path = self._path(ticket_id)
-        if not path.exists():
-            raise MailboxError(f"no existe el ticket {ticket_id}")
-        # A concurrent writer replaces the file atomically, but an editor may not.
-        for attempt in range(3):
-            try:
-                return Ticket.model_validate_json(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, ValueError):
-                if attempt == 2:
-                    raise
-                time.sleep(0.05)
-        raise MailboxError(f"no se pudo leer {ticket_id}")  # pragma: no cover
+        return self._read(ticket_id)
 
     def list(self) -> list[Ticket]:
-        tickets = []
-        for ticket_id in self.ids():
-            try:
-                tickets.append(self.get(ticket_id))
-            except Exception:
-                continue  # an unreadable file must not hide the rest
-        tickets.sort(key=lambda t: t.created)
-        return tickets
+        return self._all()
 
     def transition(self, ticket_id: str, new_state: str, note: str = "", by: str = "orq",
                    gates_again: bool = False) -> Ticket:
@@ -156,26 +216,19 @@ class Mailbox(_JsonStore):
 class DecisionStore(_JsonStore):
     """Questions waiting for the user."""
 
+    model = Decision
+    missing = "no existe la decisión {}"
+
     def save(self, decision: Decision) -> Decision:
         decision.updated = time.time()
-        atomic_write_text(self._path(decision.id), decision.model_dump_json(indent=2))
+        self._write(decision.id, decision)
         return decision
 
     def get(self, decision_id: str) -> Decision:
-        path = self._path(decision_id)
-        if not path.exists():
-            raise MailboxError(f"no existe la decisión {decision_id}")
-        return Decision.model_validate_json(path.read_text(encoding="utf-8"))
+        return self._read(decision_id)
 
     def list(self) -> list[Decision]:
-        out = []
-        for decision_id in self.ids():
-            try:
-                out.append(self.get(decision_id))
-            except Exception:
-                continue
-        out.sort(key=lambda d: d.created)
-        return out
+        return self._all()
 
     def pending(self) -> list[Decision]:
         return [d for d in self.list() if d.state == "asked"]

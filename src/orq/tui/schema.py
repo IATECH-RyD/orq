@@ -304,8 +304,10 @@ def column_foot(ticket: Ticket, views: list[AgentView], all_views: list[AgentVie
         line.append(model_tag(run.model, run.effort), style=lab_color(lab_of(run.model)))
         line.append(f" {fmt_tokens(run.tokens_in)}/{fmt_tokens(run.tokens_out)}", style="grey62")
         rows.append((label, line))
-    if ticket.waits_on:
-        rows.append(("espera", Text("a " + ", ".join(ticket.waits_on), style="#ffd75f")))
+    held = ticket.standing_line()
+    if held:            # why it does not move on and since when, or what it waits for the person for
+        rows.append(("espera", Text(held.removeprefix("espera "), style="#ffd75f")) if held.startswith("espera ")
+                    else ("situación", Text(held, style="#ffd75f")))
     note = ticket.last_note
     if note and ticket.state not in M.ACTIVE_STATES:
         rows.append(("nota", Text(shorten(note, room * 2), style="grey70")))
@@ -404,7 +406,7 @@ def links(width: int, anchor: int, drops: list[Drop], more_left: bool, more_righ
 
 
 WELCOME_KEYS = [
-    ("Enter", "envía tu mensaje al Maestro"),
+    ("Enter", "envía tu mensaje al Maestro; Ctrl+J pone otra línea"),
     ("F2", "elige el Maestro: motor, modelo y esfuerzo"),
     ("F3", "lo que te espera: decisiones y entregas por aprobar"),
     ("F4", "amplía la conversación con el Maestro"),

@@ -99,6 +99,15 @@ export function cards(rows) {
   return out;
 }
 
+/** Every file in the order the list shows them: each card's main one and then the others under it. */
+export const walk = (rows) => cards(rows).flatMap((c) => [c.lead, ...c.rest]);
+
+/** Where a file is in a list of them, with its neighbours: `{at, total, prev, next}`, or null if it is not there. */
+export function around(list, origin, name) {
+  const at = list.findIndex((r) => r.origin && r.origin.id === origin && r.name === name);
+  return at === -1 ? null : { at, total: list.length, prev: list[at - 1] || null, next: list[at + 1] || null };
+}
+
 const DAY_MS = 86400000;
 const WEEKDAYS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 const MONTHS = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];

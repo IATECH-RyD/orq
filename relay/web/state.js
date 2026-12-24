@@ -5,6 +5,8 @@ import { capEvents } from './actividad.js';
 
 const CONVERSATION_CAP = 400;
 const AGENT_LOG_CAP = 120;
+/** The Maestro's events after which what it was writing is no longer being written. */
+const ENDS_STREAM = new Set(['text', 'result', 'exit', 'error']);
 
 export const S = {
   demo: false,
@@ -45,6 +47,7 @@ export const S = {
   batch: null,       // «Integrar todos»: {candidates, last: {batch, at, text, failed, stopped} | null}
   // -- derived from live events
   stream: '',        // the Maestro's text as it is being written
+  streamAt: 0,       // ...and the time of its last piece, by the computer's clock
   agentLog: new Map(),   // agent id -> its recent live events
   full: new Map(),       // ticket id -> the whole ticket, as last answered by `ticket.get`
   // -- artefacts (protocol §5 `artifact.list`)
@@ -97,6 +100,12 @@ export const agentsOf = (ticketId) => S.fleet.filter((a) => a.ticket === ticketI
 export const waitingTickets = () => S.tickets.filter((t) => t.needs_human && !t.closed);
 export const waitingCount = () => waitingTickets().length + S.decisions.length;
 
+/** Grave findings without a citation orq could verify: nobody approved it, so it is not «listo» (models.waiting_for). */
+const unverified = (t) => !!t.waiting_for && t.waiting_for.kind === 'unverified';
+
+/** The name of the «Te esperan» tab for a screen reader: its badge is only drawn. */
+export const waitingTabLabel = (count) => (count ? `Te esperan, ${count} ${count === 1 ? 'cosa' : 'cosas'}` : 'Te esperan');
+
 /**
  * What needs the person, sorted into the four kinds «Te esperan» shows, the most urgent first:
  * permissions (an agent is stopped), questions of the Maestro's, tickets ready for a decision, and
@@ -106,9 +115,10 @@ export function waitingBySection() {
   const permisos = S.decisions.filter((d) => d.kind === 'permiso');
   const preguntas = S.decisions.filter((d) => d.kind !== 'permiso');
   // with its integration asked for it waits for its turn or a lock, not for the person
-  const listos = S.tickets.filter((t) => t.state === 'AWAITING_HUMAN' && !t.closed && !t.merge_requested);
+  const listos = S.tickets.filter((t) => t.state === 'AWAITING_HUMAN' && !t.closed && !t.merge_requested && !unverified(t));
   // A failed ticket is closed for orq, but only the person can send it back: it is shown too.
-  const fallos = S.tickets.filter((t) => t.state !== 'AWAITING_HUMAN' && t.needs_human && (!t.closed || t.state === 'FAILED'));
+  const fallos = S.tickets.filter((t) => (t.state !== 'AWAITING_HUMAN' || (unverified(t) && !t.merge_requested))
+    && t.needs_human && (!t.closed || t.state === 'FAILED'));
   return { permisos, preguntas, listos, fallos };
 }
 
@@ -158,7 +168,7 @@ function resetSession() {
   S.pleno = null;
   S.todo = null;
   S.batch = null;
-  S.stream = '';
+  clearStream();
   S.agentLog = new Map();
   S.full = new Map();
   S.artifactsMark = null;
@@ -192,10 +202,25 @@ const eventKey = (e) => {
 
 /** The events held and those of a new picture, each once, in order. */
 function joined(held, fresh) {
-  if (!held.length || !fresh.length) return fresh;
+  if (!held.length) return fresh;
+  if (!fresh.length) return held;        // a picture that brings nothing takes nothing away
   const have = new Set(fresh.map(eventKey));
   const kept = held.filter((e) => !have.has(eventKey(e)));
-  return kept.length ? [...kept, ...fresh].sort((a, b) => (a.ts || 0) - (b.ts || 0)) : fresh;
+  // fresh first: what was only seen live (the end of a tool, an exit) stays behind what has its same time
+  return kept.length ? [...fresh, ...kept].sort((a, b) => (a.ts || 0) - (b.ts || 0)) : fresh;
+}
+
+function clearStream() {
+  S.stream = '';
+  S.streamAt = 0;
+}
+
+/** Whether `fresh` brings the Maestro's text or the end of its turn that came after what is being written: an
+ *  event this phone did not have yet, no older than the last piece of it. */
+function written(fresh, held) {
+  const have = new Set(held.map(eventKey));
+  return fresh.some((e) => e.agent_id === 'maestro' && !e.parent && ENDS_STREAM.has(e.kind)
+    && (e.ts || 0) >= S.streamAt && !have.has(eventKey(e)));
 }
 
 function applySnapshot(m) {
@@ -208,7 +233,10 @@ function applySnapshot(m) {
   const events = list(c.events);
   // The picture brings the last events of the conversation, and of its saved transcript only: of the same
   // conversation, what this phone already had stays, so that nothing the person is reading goes away.
-  const held = c.id && c.id === S.conversation.id ? S.conversation.events : [];
+  const same = !!c.id && c.id === S.conversation.id;
+  const held = same ? S.conversation.events : [];
+  // What the Maestro is writing stays too, until the picture says it is over or already brings it.
+  if (!same || !(S.maestro && S.maestro.busy) || written(events, held)) clearStream();
   S.conversation = { id: c.id || '', title: c.title || '', events: capEvents(joined(held, events), CONVERSATION_CAP) };
   S.tickets = list(m.tickets);
   S.fleet = list(m.fleet);
@@ -220,7 +248,6 @@ function applySnapshot(m) {
   S.pleno = objectOr(m.pleno);
   S.todo = objectOr(m.todo);
   S.batch = objectOr(m.batch);
-  S.stream = '';
   S.artifactsMark = m.artifacts || null;
   emit(['snapshot', ...STATE_KEYS, 'conversation', 'artifacts']);
 }
@@ -291,10 +318,9 @@ function applyEv(ev) {
     const events = S.conversation.events;
     if (ev.kind === 'text_delta') {
       S.stream += String(ev.data.text || '');
+      S.streamAt = Number(ev.ts) || 0;
     } else if (ev.kind !== 'thinking' && ev.kind !== 'usage') {
-      if (who === 'maestro' && (ev.kind === 'text' || ev.kind === 'result' || ev.kind === 'exit' || ev.kind === 'error')) {
-        S.stream = '';
-      }
+      if (who === 'maestro' && ENDS_STREAM.has(ev.kind)) clearStream();
       events.push(ev);
       if (events.length > CONVERSATION_CAP) S.conversation.events = capEvents(events, CONVERSATION_CAP);
     }
@@ -337,7 +363,7 @@ export function apply(m) {
     case 'conversation':
       if (!forThis) break;
       S.conversation = { id: m.id || '', title: m.title || '', events: capEvents(list(m.events), CONVERSATION_CAP) };
-      S.stream = '';
+      clearStream();
       emit('conversation');
       break;
     case 'presence': {

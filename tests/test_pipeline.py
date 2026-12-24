@@ -219,6 +219,22 @@ async def test_verified_blocker_sends_it_back_then_escalates(repo, monkeypatch):
     assert states(hub, "T-001").count(M.REWORK) == 1
 
 
+async def test_a_finding_with_a_miscounted_line_reaches_the_author_with_the_real_one(repo, tmp_path, monkeypatch):
+    log = tmp_path / "mensajes.ndjson"
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.setenv("FAKE_VERDICT", verdict("REQUEST_CHANGES", {
+        **GOOD_FINDING, "line": 1, "quote": "def divide(a, b):\n    return a / b"}))
+    hub, scheduler = hub_for(repo, {"autor": "author", "auditor": "verdict"})
+    hub.mailbox.create(implement_ticket(max_rounds=1))
+    final = await scheduler.run_ticket("T-001")
+    assert states(hub, "T-001").count(M.REWORK) == 1
+    first = final.verdicts[0]
+    assert first["verified"] == 1 and (first["items"][0]["line"], first["items"][0]["line_given"]) == (5, 1)
+    assert "línea recolocada: el revisor dio la 1" in Path(first["report"]).read_text(encoding="utf-8")
+    told = [json.loads(row)["text"] for row in log.read_text(encoding="utf-8").splitlines()]
+    assert any("src/calc.py:5 [blocker] divide entre cero sin controlar" in text for text in told)
+
+
 async def test_unverified_findings_never_reach_the_author(repo, monkeypatch):
     monkeypatch.setenv("FAKE_VERDICT", verdict("REQUEST_CHANGES", BAD_FINDING))
     hub, scheduler = hub_for(repo, {"autor": "author", "auditor": "verdict"})

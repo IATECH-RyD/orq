@@ -371,9 +371,9 @@ async def test_f2_a_reviewer_out_of_quota_does_not_turn_the_repetition_into_an_a
         scheduler._pause_for_quota(ticket_id, "límite de uso del revisor")
         raise TicketStopped()
 
-    monkeypatch.setattr(scheduler, "_one_review", out_of_quota)
-    paused = await scheduler.run_ticket("T-001")
-    monkeypatch.undo()
+    with monkeypatch.context() as patched:      # not monkeypatch.undo(): that takes the test's own data folder too
+        patched.setattr(scheduler, "_one_review", out_of_quota)
+        paused = await scheduler.run_ticket("T-001")
     assert paused.state == M.PAUSED_QUOTA and paused.gates_again       # still a repetition of its gates
     hub.mailbox.transition("T-001", M.QUEUED, "la cuota vuelve a permitirlo")
     assert hub.mailbox.get("T-001").gates_again

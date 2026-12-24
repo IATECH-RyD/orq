@@ -16,12 +16,24 @@ computer, so only one that this project holds (a ticket of its own, its Maestro)
 
 In a session they run every minute and each new problem is said once (to the person and to the Maestro);
 ``orq doctor --vivo`` runs the ones that can be seen from outside.
+
+That same pass keeps the raw logs small (``keep_logs``, at the end of this file): nothing is deleted without
+having been compressed first, and whoever reads them goes through ``run_logs`` and ``log_lines``.
 """
 
 from __future__ import annotations
 
+import contextlib
+import glob
+import gzip
+import itertools
+import os
+import re
+import shutil
+import threading
 import time
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +57,9 @@ STEP_FLOOR_S = 10 * 60
 class Problem:
     key: str
     text: str
+    #: of ``text``, the part between parentheses that somebody else wrote (what a lock was taken for): the notice to the
+    #: Maestro quotes it apart
+    theirs: str = ""
 
 
 def _usual_step_s(state_dir: Path) -> dict[str, float]:
@@ -123,6 +138,7 @@ def outside_checks(state_dir: Path, project: str, now: float | None = None, gate
     ``keys``: ``Profile.lock_keys``, which of those names are this project's own; without it, those of every project."""
     from . import locks
     from .mailbox import Mailbox
+    from .resultado import _line
 
     now = now or time.time()
     out: list[Problem] = []
@@ -152,10 +168,12 @@ def outside_checks(state_dir: Path, project: str, now: float | None = None, gate
                                f"El cerrojo «{name}» lo tiene {ticket.id}, que está {ticket.state_label()}: no hace nada "
                                f"que lo necesite. Si sigue así, suéltalo con orq lock release --name {name}."))
         elif now - since > _lock_limit(ticket, gates or {}, integrate_gates or []):
+            # the holder is free text of whoever took the lock: in one line and no longer than a name needs
             out.append(Problem(f"lock-long:{name}:{holder}:{int(since)}",
-                               f"El cerrojo «{name}» lleva {int((now - since) / 60)} min tomado por {holder}"
+                               f"El cerrojo «{name}» lleva {int((now - since) / 60)} min tomado por {_line(holder, 80)}"
                                + (f", del proyecto {owner}" if owner and not holder.startswith(f"orq {owner} ") else "")
-                               + (f" ({raw.get('purpose')})" if raw.get("purpose") else "") + "."))
+                               + (f" ({raw.get('purpose')})" if raw.get("purpose") else "") + ".",
+                               str(raw.get("purpose") or "")))
     usual = None
     waiting = locks.ticket_waits(project)
     for ticket in tickets.values():
@@ -190,7 +208,11 @@ def disk_checks(profile) -> list[Problem]:
 
 
 def session_checks(hub, maestro=None, now: float | None = None) -> list[Problem]:
-    """What only the session can see: its own processes and its Maestro."""
+    """What only the session can see: its own processes and its Maestro. It also looks after the raw logs."""
+    try:
+        keep_logs(hub)
+    except Exception:
+        pass                            # tidying up must never stop the checks
     now = now or time.time()
     out = outside_checks(hub.state_dir, hub.profile.name, now, hub.profile.gates, hub.profile.integrate.gates,
                          hub.profile.integrate.locks, getattr(hub, "lock_waits", None), hub.profile.locks_per_launch,
@@ -243,3 +265,205 @@ def render(problems: list[Problem]) -> str:
         return "Nada raro: ningún cerrojo ocioso ni de más, ninguna integración atascada.\n"
     return "".join(f"- {p.text}\n" for p in problems)
 
+
+
+# -- raw logs -----------------------------------------------------------------
+#
+# ``state/<project>/logs``: ``runs`` (each agent's raw stream), ``gates`` and ``assets`` (each job's output).
+# A closed ticket's are compressed (``x.ndjson`` -> ``x.ndjson.gz``) and the Maestro's, which belongs to no
+# ticket, is set aside by size and compressed. Whatever reads them must take both forms.
+
+#: the folders of ``logs`` whose files are compressed (events.jsonl, next to them, rotates by itself)
+LOG_DIRS = ("runs", "gates", "assets")
+#: a closed ticket's logs are compressed this long after it closed and after their last write: a week in which
+#: they can still be opened as they are
+COMPRESS_AFTER_S = 7 * 24 * 3600
+#: the Maestro's raw log is set aside when its next process finds it past this size (that of events.jsonl)
+ROTATE_BYTES = 20 * 1024 * 1024
+#: how often a session looks for logs to compress
+COMPRESS_EVERY_S = 3600
+#: a look stops after reading this much (a few seconds of work); the next pass goes on
+PASS_BYTES = 256 * 1024 * 1024
+
+#: the Maestro's raw log set aside by ``rotate_log``: nobody writes it any more
+_ROTATED = re.compile(r"^maestro-\d{8}-\d{6}(-\d+)?$")
+#: a job or an agent of a ticket: <ticket>-<role>-<time>-<n>
+_OF_TICKET = re.compile(r"^([A-Z]+-\d+)-")
+
+
+def run_logs(folder: Path) -> dict[str, list[Path]]:
+    """The raw logs of a ``logs/runs`` folder by run, compressed or not, each run's files from the oldest. The
+    pieces set aside of the Maestro's are part of its run."""
+    found: dict[str, list[tuple[tuple, Path]]] = {}
+    for path in folder.glob("*.ndjson*") if folder.is_dir() else []:
+        name = path.name.removesuffix(".gz")
+        if not name.endswith(".ndjson"):
+            continue
+        stem = name.removesuffix(".ndjson")
+        aside = bool(_ROTATED.match(stem))
+        # set aside first, then what was compressed of the current name, then what is being written
+        found.setdefault("maestro" if aside else stem, []).append(((not aside, stem, path.name == name), path))
+    return {run: [path for _, path in sorted(found[run])] for run in sorted(found)}
+
+
+def log_patterns(agent_id: str) -> list[str]:
+    """The glob patterns, inside ``logs/runs``, of every file that holds the raw log of ``agent_id``."""
+    names = [f"{glob.escape(agent_id)}.ndjson"]
+    if agent_id == "maestro":
+        names.append("maestro-*.ndjson")
+    return [pattern for name in names for pattern in (name, f"{name}.gz")]
+
+
+def log_lines(path: Path) -> Iterator[str]:
+    """The lines of a log, compressed or not. They end where the file cannot be read."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+            yield from fh
+    except (OSError, EOFError, zlib.error):
+        return
+
+
+def rotate_log(path: Path, max_bytes: int = ROTATE_BYTES) -> Path | None:
+    """Set ``path`` aside when it is past ``max_bytes`` (the next pass compresses it). Only with no process
+    writing it. Returns its new name, or None when it stays."""
+    try:
+        if path.stat().st_size <= max_bytes:
+            return None
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for n in itertools.count(1):
+            aside = path.with_name(f"{path.stem}-{stamp}{f'-{n}' if n > 1 else ''}{path.suffix}")
+            if not aside.exists() and not aside.with_name(aside.name + ".gz").exists():
+                break
+        os.rename(path, aside)          # fails on Windows while a process has it open: it stays
+        return aside
+    except OSError:
+        return None
+
+
+def compress_log(path: Path) -> bool:
+    """Put ``path`` into ``path.gz``, after what that already held (an agent's id can come back another day),
+    keeping its time. The original goes only once its content is in place; False when it stays as it was."""
+    target, part, temp = (path.with_name(path.name + end) for end in (".gz", ".part", ".gz.tmp"))
+    try:
+        info = path.stat()
+        with temp.open("wb") as out:
+            if target.exists():
+                with target.open("rb") as old:
+                    shutil.copyfileobj(old, out)
+            with path.open("rb") as source:
+                with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=6) as packed:
+                    shutil.copyfileobj(source, packed)
+                read = source.tell()
+        os.utime(temp, (info.st_atime, info.st_mtime))
+        os.rename(path, part)           # fails on Windows while a process has it open
+        if part.stat().st_size != read:             # written to meanwhile
+            raise OSError("cambió mientras se comprimía")
+        os.replace(temp, target)
+    except OSError:
+        try:
+            if part.exists() and not path.exists():
+                os.rename(part, path)
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass                        # the next pass puts it back
+        return False
+    try:
+        part.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def _may_compress(path: Path, closed: dict[str, float], running: set[str], now: float) -> bool:
+    name = path.stem
+    if name in running:
+        return False
+    if _ROTATED.match(name):
+        return True
+    ticket = _OF_TICKET.match(name)
+    if ticket:
+        if ticket[1] not in closed:
+            return False
+        since = closed[ticket[1]]
+    elif name.startswith("x-"):         # of no ticket (`orq ask`): by its last write alone
+        since = 0.0
+    else:
+        return False                    # the Maestro's current one, and whatever orq did not name
+    try:
+        return now - max(since, path.stat().st_mtime) >= COMPRESS_AFTER_S
+    except OSError:
+        return False
+
+
+def compress_closed(state_dir: Path, tickets: list[M.Ticket], running: set[str], now: float | None = None,
+                    budget: int = PASS_BYTES) -> bool:
+    """Compress the raw logs whose time has come: those of tickets closed (and last written) ``COMPRESS_AFTER_S``
+    ago, and the pieces of the Maestro's set aside. ``running``: the agents whose log is not to be touched. True
+    when it stopped at ``budget`` with more to do."""
+    from .worktrees import _cleaning
+
+    now = now or time.time()
+    closed = {t.id: next((h.ts for h in reversed(t.events) if h.state == t.state), t.updated)
+              for t in tickets if t.state in M.TERMINAL_STATES}
+    folders = [folder for folder in (state_dir / "logs" / name for name in LOG_DIRS) if folder.is_dir()]
+    if not folders:
+        return False
+    with _cleaning(state_dir, "registros") as mine:         # one compressor per project at a time
+        if not mine:
+            return False
+        spent = 0
+        for folder in folders:
+            for left in folder.glob("*.part"):              # a pass that was cut: back to its name, to be done again
+                original = left.with_suffix("")
+                with contextlib.suppress(OSError):          # one file must not stop the rest
+                    if not original.exists():
+                        os.rename(left, original)
+            for left in folder.glob("*.gz.tmp"):
+                with contextlib.suppress(OSError):
+                    left.unlink(missing_ok=True)
+            for path in sorted(folder.iterdir()):
+                if path.suffix not in (".ndjson", ".log") or not _may_compress(path, closed, running, now):
+                    continue
+                if spent >= budget:
+                    return True
+                with contextlib.suppress(OSError):
+                    size = path.stat().st_size
+                    if compress_log(path):
+                        spent += size
+    return False
+
+
+def keep_logs(hub) -> threading.Thread | None:
+    """In a session, every ``COMPRESS_EVERY_S`` (at the next pass while there is more to do), compress what is
+    due, in a thread of its own: the interface does not wait for it. Returns the thread it started."""
+    thread = getattr(hub, "_logs_thread", None)
+    now = time.monotonic()
+    last = getattr(hub, "_logs_looked", None)
+    if (thread is not None and thread.is_alive()) or (last is not None and now - last < COMPRESS_EVERY_S):
+        return None
+    hub._logs_looked = now
+    running = set(hub.runs)
+
+    def work() -> None:
+        try:
+            if compress_closed(hub.state_dir, hub.mailbox.list(), running):
+                hub._logs_looked = None
+        except Exception:
+            pass                        # it is looked at again in another pass
+
+    hub._logs_thread = threading.Thread(target=work, name="orq-registros")
+    hub._logs_thread.start()
+    return hub._logs_thread
+
+
+#: what ``orq status`` may spend measuring the logs folder when the size kept is old (``worktrees.sizes``)
+LOGS_SECONDS = 0.75
+
+
+def logs_line(state_dir: Path) -> str:
+    """One line for ``orq status``: what the project's logs folder takes, as the work folders are measured."""
+    from .worktrees import sizes
+
+    folder = state_dir / "logs"
+    return f"Registros: {sizes(state_dir, [folder], LOGS_SECONDS).text()} en {folder}."

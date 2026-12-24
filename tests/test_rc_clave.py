@@ -130,7 +130,7 @@ def test_a_running_session_sends_nothing_while_it_cannot_read_the_changed_key(re
     uploads: list[str] = []
     running.channel = SimpleNamespace(send=lambda to, envelope: sent.append(envelope))
     running.link = SimpleNamespace(has_file=lambda sid, key: False,
-                                   put_file=lambda sid, key, path, house: uploads.append(house.kid))
+                                   put_file=lambda sid, key, path, house, still: uploads.append(house.kid))
     monkeypatch.setattr(running.bridge, "tick", lambda: None)
     monkeypatch.setattr(running.bridge, "send_snapshot", lambda to="*": running._send(to, {"t": "snapshot"}))
     notes: list[str] = []

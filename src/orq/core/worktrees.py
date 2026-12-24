@@ -34,6 +34,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import models as M
@@ -152,13 +153,23 @@ def of_another(root: Path, folder: Path) -> bool:
 
 def folders(profile) -> list[Path]:
     """This project's work folders, in both places. Another project's, in a shared one, are not counted."""
-    found = []
+    found, common = [], None
     for base in bases(profile):
         try:
             children = sorted(p for p in base.iterdir() if p.is_dir())
         except OSError:
             continue
-        found += [p for p in children if not is_link(p) and not of_another(profile.root, p)]
+        for child in children:
+            if is_link(child):
+                continue
+            if (child / ".git").exists():       # ``of_another``, asking for the repository's git folder only once
+                if common is None:
+                    own = profile.root / ".git"
+                    common = own if own.is_dir() else _common_git_dir(profile.root)
+                marker = _git_marker(child)
+                if marker is None or common is None or not _same(marker.parent, common / "worktrees"):
+                    continue
+            found.append(child)
     return found
 
 
@@ -203,11 +214,21 @@ def short_of_space(profile) -> str:
 
 def size_bytes(folder: Path) -> int:
     """What a folder's own files take. Links are not followed: what they point at is not its own."""
-    total, pending = 0, [extended(folder)]
+    return size_within(folder)[0]
+
+
+def size_within(folder: Path, deadline: float | None = None) -> tuple[int, bool]:
+    """``size_bytes`` that stops at ``deadline`` (``time.monotonic``): what it had counted, and whether that is all."""
+    total, seen, pending = 0, 0, [extended(folder)]
     while pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            return total, False
         try:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
+                    seen += 1
+                    if deadline is not None and seen % 256 == 0 and time.monotonic() >= deadline:
+                        return total, False
                     try:
                         info = entry.stat(follow_symlinks=False)
                         if entry.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
@@ -220,7 +241,7 @@ def size_bytes(folder: Path) -> int:
                         continue
         except OSError:
             continue
-    return total
+    return total, True
 
 
 def size_text(size: int) -> str:
@@ -232,33 +253,93 @@ def size_text(size: int) -> str:
     return ""                               # pragma: no cover
 
 
-#: ``orq status`` measures a folder again after this long: walking several Unity projects takes a while
-MEASURE_AGAIN_S = 10 * 60
+#: a size kept is good for this long; then whoever may measures again: the open session (``measure``), whole and in a
+#: thread, or ``orq status`` in the seconds it has
+MEASURE_AGAIN_S = 30 * 60
+#: what ``orq status`` may spend measuring the work folders: hundreds of thousands of files take minutes
+STATUS_SECONDS = 1.5
+
+
+@dataclass
+class Sizes:
+    """What some folders take, for whoever cannot walk them whole."""
+
+    total: int = 0
+    #: False: some folder was never measured whole, and ``total`` only has what there was time to count of it
+    whole: bool = True
+    #: when the oldest of the sizes kept that make up ``total`` was measured
+    oldest: float | None = None
+
+    def text(self, now: float | None = None) -> str:
+        """``3.0 MB``, ``al menos 3.0 MB``, ``41.2 GB (medido hace 12 min)``."""
+        said = ("" if self.whole else "al menos ") + size_text(self.total)
+        minutes = int(((now or time.time()) - self.oldest) // 60) if self.oldest else 0
+        if minutes < 1:
+            return said
+        return said + f" (medido hace {f'{minutes} min' if minutes < 120 else f'{minutes // 60} h'})"
+
+
+def _sizes_file(state_dir: Path) -> Path:
+    return state_dir / "worktree-sizes.json"
+
+
+def _sizes_kept(state_dir: Path) -> dict[str, tuple[float, int]]:
+    """folder -> (when it was measured whole, bytes)."""
+    return {path: (float(entry[0]), int(entry[1])) for path, entry in _read_json(_sizes_file(state_dir)).items()
+            if isinstance(entry, list) and len(entry) == 2 and all(isinstance(n, (int, float)) for n in entry)}
+
+
+def _keep_sizes(state_dir: Path, measured: dict[str, tuple[float, int]]) -> None:
+    """Add what was measured to what is kept, without the folders that are gone."""
+    from .mailbox import atomic_write_text
+
+    kept = {path: entry for path, entry in {**_sizes_kept(state_dir), **measured}.items() if os.path.isdir(path)}
+    with suppress(OSError):
+        atomic_write_text(_sizes_file(state_dir), json.dumps(kept))
+
+
+def sizes(state_dir: Path, found: list[Path], seconds: float = STATUS_SECONDS) -> Sizes:
+    """What ``found`` take, answered in about ``seconds``: from what is kept, measuring first what has no size yet and
+    then what is old. What does not fit in that time keeps its old size (``oldest`` says from when) or, without
+    one, what was counted of it (``whole`` is False)."""
+    deadline, now = time.monotonic() + seconds, time.time()
+    kept, measured, out = _sizes_kept(state_dir), {}, Sizes()
+    due = [f for f in found if str(f) not in kept or now - kept[str(f)][0] >= MEASURE_AGAIN_S]
+    for folder in sorted(due, key=lambda f: kept.get(str(f), (0.0, 0))[0]):
+        size, whole = size_within(folder, deadline)
+        if whole:
+            measured[str(folder)] = (now, size)
+        elif str(folder) not in kept:
+            out.total += size
+            out.whole = False
+    if measured:
+        _keep_sizes(state_dir, measured)
+    used = [entry for f in found if (entry := measured.get(str(f)) or kept.get(str(f)))]
+    out.total += sum(size for _, size in used)
+    out.oldest = min((at for at, _ in used), default=None)
+    return out
+
+
+def measure(state_dir: Path, found: list[Path]) -> None:
+    """Measure whole the folders whose size is not known or is old, one after another, and keep each as it ends: the
+    open session does it in a thread (``Scheduler._measure``), so that ``orq status`` only has to read."""
+    with _cleaning(state_dir, "medidas") as mine:           # one orq per project at a time
+        for folder in found if mine else []:
+            at = _sizes_kept(state_dir).get(str(folder), (0.0, 0))[0]
+            if time.time() - at >= MEASURE_AGAIN_S and folder.is_dir():
+                size = size_bytes(folder)
+                _keep_sizes(state_dir, {str(folder): (time.time(), size)})
 
 
 def disk_line(profile) -> str:
-    """One line for ``orq status``: what the work folders take and what is left on their disk."""
-    cache_file = profile.state_dir / "worktree-sizes.json"
-    cache, now = _read_json(cache_file), time.time()
-    kept, total = {}, 0
+    """One line for ``orq status``: what the work folders take (``sizes``: never a whole walk of them) and what is left
+    on their disk, which is always looked at now."""
     found = folders(profile)
-    for folder in found:
-        entry = cache.get(str(folder))
-        if not (isinstance(entry, list) and len(entry) == 2 and now - entry[0] < MEASURE_AGAIN_S):
-            entry = [now, size_bytes(folder)]
-        kept[str(folder)] = entry
-        total += entry[1]
-    if kept != cache:
-        try:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(kept), encoding="utf-8")
-        except OSError:
-            pass
     try:
         free = f"quedan {size_text(free_bytes(base_dir(profile)))} libres en su disco"
     except OSError:
         free = "no se puede mirar su disco"
-    count = f"{len(found)}, ocupan {size_text(total)}" if found else "ninguna"
+    count = f"{len(found)}, ocupan {sizes(profile.state_dir, found).text()}" if found else "ninguna"
     short = short_of_space(profile)
     return f"Carpetas de trabajo: {count}; {free} ({base_dir(profile)})." + (f" Ojo: {short}." if short else "")
 

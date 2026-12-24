@@ -189,18 +189,21 @@ class Book:
         house key goes closed with that phone's own key."""
         now = now or time.time()
         house = house or seal.House.load()
+        # a phone being revoked is still in a list read a moment ago: the key made against it is not for it
+        told = [d for d in self.devices if d.seal and d.id not in house.out]
 
         def wrap(d: Device) -> str:
             return house.wrap(self.pc, d.id, unb64u(d.seal))
 
         return {
             "pc": self.pc, "kid": house.kid,
-            "devices": [{"id": d.id, "auth": d.auth, "name": d.name, "wrap": wrap(d)} for d in self.paired()],
+            "devices": [{"id": d.id, "auth": d.auth, "name": d.name, "wrap": wrap(d)}
+                        for d in told if not d.pending],
             # still listed for a while after the code expired: a phone that paired at the last moment, while
             # nobody was asking the relay, must not be thrown out by the next declaration. The relay itself
             # refuses a hello on an expired pairing, so this opens nothing.
             "pairings": [{"id": d.id, "auth": d.auth, "expires": int(d.expires), "wrap": wrap(d)}
-                         for d in self.devices if d.pending and d.seal and d.expires + PAIRING_GRACE_S > now],
+                         for d in told if d.pending and d.expires + PAIRING_GRACE_S > now],
         }
 
     # -- writing (orq rc pair / revoke only) ---------------------------------
@@ -244,10 +247,18 @@ class Book:
 
     def revoke(self, device: Device) -> None:
         """Take a phone out, and change the house key: what it held opens nothing sent from now on. The
-        phones that stay get the new key the next time they connect."""
+        phones that stay get the new key the next time they connect.
+
+        The key goes first: a running session declares its phones again when the list changes, and with the
+        old key still there it would leave the relay with one key and the session with another. The new key
+        says whom it was made against, so a session that meets it before the new list does not hand it over."""
+        seal.House.rotate(out=(device.id,))
         self.devices = [d for d in self.devices if d.id != device.id]
-        self.save()
-        seal.House.rotate()
+        try:
+            self.save()
+        except OSError as exc:
+            raise BookError(f"La clave de la casa cambió, pero no se pudo quitar el teléfono del libro "
+                            f"({self.path()}): {exc}. Sigue en la lista: repite orq rc revoke.") from exc
 
 
 class Counters:
@@ -294,23 +305,27 @@ class Gate:
         try:
             stat = Book.path().stat()
         except OSError:
-            return 0, 0, 0
+            return seal.NO_STAMP
         return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
     @property
     def book(self) -> Book:
         """The device file as it is now: ``orq rc pair`` and ``revoke`` change it from another process. When it
-        cannot be read, the one read before, and it is tried again the next time."""
+        cannot be read, the one read before, and it is tried again the next time. A file that cannot be looked
+        at (``NO_STAMP``) is read, every time: it may have changed."""
         stamp = self._seen()
-        if stamp == self._stamp:
+        if seal.unchanged(stamp, self._stamp):
             self._stale = False
-        else:
-            try:
-                self._book = Book.load()
-            except BookError:
-                self._stale = True
-            else:
-                self._stamp, self._stale, self._unannounced = stamp, False, True
+            return self._book
+        try:
+            book = Book.load()
+        except BookError:
+            self._stale = True
+            return self._book
+        # without a stamp, only a different list is news: or it would be told to the relay at every look
+        if stamp != seal.NO_STAMP or book != self._book:
+            self._stamp, self._unannounced = stamp, True
+        self._book, self._stale = book, False
         return self._book
 
     def changed(self) -> bool:

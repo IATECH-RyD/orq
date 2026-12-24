@@ -9,7 +9,7 @@ import { S, shownTickets, agentsOf, maestroAgent, waitingBySection } from '../st
 import { splitRegistro } from '../actividad.js';
 import { labColor, labOfPool, ticketClass, ticketTone } from '../labs.js';
 import { labBadge, engineEl, modelEl, reqEl, whoLine, agentPill, updateAgentPill, ticketPill, kindLabel, bar, ageEl, button, waitBoxes } from '../ui.js';
-import { mergeSteps } from './ticket.js';
+import { mergeSteps, waitOf, sinceText } from './ticket.js';
 
 const TRUNK_X = 13;
 const BRANCH_Y = 31;
@@ -315,11 +315,14 @@ function ticketCard(ticket) {
     }
 
     // Why it is where it is (a verdict, a failure, what it waits for), in one line; the whole of it is in the ticket.
-    const why = t.note && !t.active ? String(t.note) : '';
+    // What holds it goes whole and with its hour, also while it counts as at work (its reviewer has no seat).
+    const holds = waitOf(t);
+    const why = holds ? [holds.text, sinceText(holds.since)].filter(Boolean).join(' · ')
+      : (t.waiting_for || {}).kind === 'unverified' ? String(t.waiting_for.label) : t.note && !t.active ? String(t.note) : '';
     if (foot.dataset.sig !== why) {
       foot.dataset.sig = why;
       clear(foot);
-      if (why) foot.append(h('p', { class: 'tk-note', title: why, text: shorten(why, 150) }));
+      if (why) foot.append(h('p', { class: holds ? 'tk-held' : 'tk-note', title: why, text: holds ? why : shorten(why, 150) }));
     }
     return fresh;
   }

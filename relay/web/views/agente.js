@@ -136,6 +136,8 @@ export function mount(root, ctx, params) {
           : a.ticket ? h('a', { class: 'chip link', href: route('ticket', a.ticket) }, a.ticket, icon('chevron')) : null),
       h('div', { class: 'agh-now' },
         h('span', { class: 'eyebrow', text: done ? 'Terminó' : 'Ahora' }),
+        a.live && a.loop && a.loop.times > 0 ? h('p', { class: 'agh-act err', role: 'status',
+          text: `Da vueltas: repite la misma llamada (${a.loop.times} seguidas): ${a.loop.call || ''}`.replace(/: $/, '') }) : null,
         h('p', { class: 'agh-act' + (a.error && !a.live ? ' err' : ''), text: (a.error && !a.live ? a.error : a.activity) || (a.live ? 'trabajando' : '—') }))));
 
     const stats = [

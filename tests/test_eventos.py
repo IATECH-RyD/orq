@@ -63,8 +63,8 @@ def test_a_lock_the_project_declares_is_told_with_the_same_text(repo):
     hub = Hub(load_profile(repo))
     hub.profile.locks = ["Unity"]
     [event] = _heard(hub, ("unity", "ci"), ("adb", "ci"))
-    since = event.split("desde las ")[1].rstrip(")")
-    assert event == f"el cerrojo «unity» quedó libre (lo tenía ci desde las {since})"
+    since = event.split("desde las ")[1].rstrip(").")
+    assert event == f"el cerrojo «unity» quedó libre (lo tenía ci desde las {since})."
 
 
 def test_a_lock_of_one_of_the_projects_gates_is_told(repo):

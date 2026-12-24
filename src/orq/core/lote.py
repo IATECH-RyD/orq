@@ -9,7 +9,8 @@ the trail of full power included) and, if one does not end integrated, does not 
 1. **Candidates** (``candidates``): ``implement`` tickets that wait for the person, with a delivered commit whose
    branch exists and with no integration asked for yet. What whoever asks could not integrate on its own (the
    Maestro with ``[integrate] by = "maestro"``: only what is approved and clean; a branch that moved after it was
-   delivered...) is left out, named, with the same words ``request`` would say.
+   delivered...) is left out, named, with the same words ``request`` would say. So is, whoever asks, one whose
+   reviewer asks for changes with grave findings none of which has a verified citation: that is decided one by one.
 2. **Order** (``arrange``, pure): first the real dependencies (a ticket whose branch shares work, not yet in the
    project's branch, with another goes after it; one that shares it with a ticket out of the plan stays out);
    then the one that came to wait for the person first, then the lower id.
@@ -59,14 +60,15 @@ GIT_TIMEOUT = 60
 
 # -- git, read-only ---------------------------------------------------------------------------------------------
 
-def _git(root: Path, *args: str) -> tuple[int, str]:
+def _git(root: Path, *args: str, timeout: float | None = None) -> tuple[int, str]:
     """Like ``worktrees._git``, but the output keeps its lines (``merge-tree`` lists files after the tree), and
-    a git that hangs gives up after ``GIT_TIMEOUT`` seconds with code 124."""
+    a git that hangs gives up after ``timeout`` (``GIT_TIMEOUT``) seconds with code 124."""
+    limit = GIT_TIMEOUT if timeout is None else timeout
     try:
         done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", creationflags=getattr(worktrees, "_NO_WINDOW", 0), timeout=GIT_TIMEOUT)
+                              errors="replace", creationflags=getattr(worktrees, "_NO_WINDOW", 0), timeout=limit)
     except subprocess.TimeoutExpired:
-        return 124, f"git {args[0] if args else ''} tardó más de {GIT_TIMEOUT} s"
+        return 124, f"git {args[0] if args else ''} tardó más de {limit:g} s"
     except OSError as exc:
         return 127, f"no se pudo ejecutar git: {exc}"
     return done.returncode, (done.stdout or "").strip()
@@ -363,9 +365,19 @@ def _refused(profile: Profile, ticket: M.Ticket, tip: str, caller: str, pleno) -
     return ""
 
 
+def _doubted(ticket: M.Ticket) -> str:
+    """Why a ticket the person has to decide on does not go in with the rest: its reviewer asks for changes with
+    grave findings none of which orq could verify (``Ticket.waiting_for``), so nobody has settled them."""
+    if (ticket.waiting_for() or {}).get("kind") != "unverified":
+        return ""
+    return (f"el revisor pide cambios con hallazgos graves sin cita verificada: decídelo antes. Si no aplican: orq "
+            f"ticket resolve {ticket.id} <n> --why \"…\" (o intégralo suelto); si aplican, devuélvelo a su autor")
+
+
 def candidates(profile: Profile, tickets: list[M.Ticket], *, caller: str = "humano",
                pleno=None) -> tuple[list[M.Ticket], list[Left]]:
-    """The tickets the batch could take, and those that wait but whoever asks could not integrate on their own."""
+    """The tickets the batch could take, and those that wait but stay out: whoever asks could not integrate them on
+    their own, or a review still has to be decided on (``_doubted``)."""
     found: list[M.Ticket] = []
     left: list[Left] = []
     for ticket in tickets:
@@ -376,7 +388,7 @@ def candidates(profile: Profile, tickets: list[M.Ticket], *, caller: str = "huma
         tip = _commit(profile.root, f"refs/heads/{branch_of(ticket)}")
         if not tip:
             continue
-        why = _refused(profile, ticket, tip, caller, pleno)
+        why = _refused(profile, ticket, tip, caller, pleno) or _doubted(ticket)
         if why:
             left.append(Left(ticket.id, ticket.title, why))
         else:

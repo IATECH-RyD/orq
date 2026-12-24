@@ -1,17 +1,16 @@
-// Te esperan: what needs the person, in order of urgency. On top, four boxes with their counts that
-// lead to each section; below, the permissions an agent is stopped on, the questions the Maestro left
-// (each answered with one tap), the tickets ready for a decision, and the ones that failed or are
-// stuck. Notifications land here.
-//
-// Pinned above all that, the list «Te toca» (what the Maestro left for the person to do, views/tetoca.js); then
-// the autopilot's switch with full power beside it (views/pleno.js) and how the last «Integrar todos» ended
-// (views/lote.js), whose button heads «Listos para integrar». A computer whose orq sends none of these: no card.
+// Te esperan: what needs the person, in order of urgency. First of all, when there are any, the permissions an
+// agent is stopped on: each runs out, and says when. Then the list «Te toca» (what the Maestro left for the person
+// to do, views/tetoca.js), the autopilot's switch with full power beside it (views/pleno.js), how the last
+// «Integrar todos» ended (views/lote.js, whose button heads «Listos para integrar»), four boxes with their counts
+// that lead to each section, and below them the questions the Maestro left (each answered with one tap), the
+// tickets ready for a decision, and the ones that failed or are stuck. A computer whose orq sends none of these:
+// no card. Nothing is redrawn under a finger. Notifications land here.
 
 import { h, icon, clear, shorten, fmtAgo, reducedMotion } from '../dom.js';
 import { S, canOrder, keepFull, ticketById, waitingBySection, integrating } from '../state.js';
 import { labOf, modelTag, engineOf, parsePermission } from '../labs.js';
 import { labBadge, engineEl, whoLine, kindLabel, toast, emptyState, confirm, ageEl, waitBoxes } from '../ui.js';
-import { actionButtons, standing, reviewerOf, findingsOf, plural, mergeSteps, fileRoute } from './ticket.js';
+import { actionButtons, standing, reviewerOf, findingsOf, plural, mergeSteps, fileRoute, waitOf, sinceText } from './ticket.js';
 import { fileKind } from '../net.js';
 import { vLabel } from '../artefactos.js';
 import { route } from './esquema.js';
@@ -34,6 +33,16 @@ const ALLOW = 'Permitir';
 const ALWAYS = 'Permitir siempre en este proyecto';
 const DENY = 'Rechazar';
 
+/** How long a permission has left, from the hour the computer gives up on it (bridge._pending_decisions). */
+export function expiryText(expires, now = Date.now() / 1000) {
+  const left = Number(expires) - now;
+  if (left <= 0) return 'caducado';
+  return left < 60 ? 'caduca en menos de 1 min' : `caduca en ${Math.floor(left / 60)} min`;
+}
+
+/** How long after the finger lifts the tap it was part of may still arrive. */
+const TAP_MS = 400;
+
 export function mount(root, ctx, params) {
   const box = h('div', { class: 'waiting' });
   root.append(box);
@@ -42,8 +51,43 @@ export function mount(root, ctx, params) {
   const marking = new Set();      // steps of «Te toca» whose mark is on its way
   let alive = true;
   let drawn = '';
-  // full power counts down: only its time is written again, the card is not redrawn
-  const clock = setInterval(() => refreshCountdowns(box), 20000);
+  // full power and the permissions count down: only their time is written again, the cards are not redrawn
+  const clock = setInterval(() => {
+    refreshCountdowns(box);
+    for (const el of box.querySelectorAll('[data-expires]')) el.textContent = expiryText(el.dataset.expires);
+  }, 20000);
+
+  // A finger (or the mouse button) down on the list: what arrives meanwhile is drawn once the tap is over, so
+  // that no card moves from under it.
+  let held = false;
+  let owed = null;              // what to draw then: null nothing, false if it changed, true whatever it says
+  let letting = null;
+  const press = (event) => {
+    if (event.button) return;
+    clearTimeout(letting);
+    held = true;
+  };
+  const release = () => {
+    clearTimeout(letting);
+    if (!held) return;
+    held = false;
+    const force = owed;
+    owed = null;
+    if (alive && force !== null) render(force);
+  };
+  const later = (ms) => {
+    if (!held) return;
+    clearTimeout(letting);
+    letting = setTimeout(release, ms);
+  };
+  const lift = () => later(TAP_MS);       // the click comes after the finger lifts
+  box.addEventListener('pointerdown', press);
+  // once its default action is done: a checkbox redrawn inside its own click would lose its `change`
+  box.addEventListener('click', () => later(0));
+  window.addEventListener('pointerup', lift);
+  window.addEventListener('pointercancel', lift);
+  // the button let go outside the window may never be heard of: losing the focus lets go too
+  window.addEventListener('blur', release);
 
   async function answer(decision, value) {
     if (answering.has(decision.id)) return;
@@ -100,7 +144,9 @@ export function mount(root, ctx, params) {
         asked ? labBadge(labOf(asked.label)) : null,
         h('b', { class: 'perm-who', text: asked ? asked.who : d.id || 'Permiso' }),
         asked ? h('span', { class: 'perm-m', text: modelTag(model.split('@')[0]).name }) : null,
-        d.created ? h('span', { class: 'perm-age' }, 'espera hace ', ageEl(d.created)) : null),
+        // until when; a computer whose orq does not say it: since when
+        d.expires ? h('span', { class: 'perm-age', data: { expires: String(d.expires) }, text: expiryText(d.expires) })
+          : d.created ? h('span', { class: 'perm-age' }, 'espera hace ', ageEl(d.created)) : null),
       h('div', { class: 'perm-b' },
         h('div', { class: 'decision-top' }, h('span', { class: 'tk-id', text: d.id || '' }), asked ? engineEl(engineOf(asked.label), { bare: true }) : null, ticketLinks(d)),
         asked ? [
@@ -159,7 +205,8 @@ export function mount(root, ctx, params) {
       // the author's own lab approved it: that is not an approval (audit.js)
       return h('div', { class: 'wt-strip tone-warn' }, icon('warn'), h('span', null, h('b', { text: SAME_LAB_TEXT + '.' })));
     }
-    if (t.state === 'AWAITING_HUMAN' && last && last.verdict === 'APPROVE') {
+    // another reviewer's approval does not hide findings nobody could verify (models.waiting_for)
+    if (t.state === 'AWAITING_HUMAN' && last && last.verdict === 'APPROVE' && (t.waiting_for || {}).kind !== 'unverified') {
       const req = reviewerOf(t, last);
       return h('div', { class: 'wt-strip tone-ok' }, labBadge(req.lab, req.lab_name),
         h('span', null, h('b', { text: 'Aprobado' }), ` por ${modelTag(req.model, req.effort).name}` + (last.round != null ? ` en la ronda ${last.round}` : '')));
@@ -198,7 +245,8 @@ export function mount(root, ctx, params) {
         h('div', { class: 'tk-top' }, h('span', { class: 'tk-id', text: t.id }),
           h('span', { class: 'wt-when', text: [kindLabel(t.kind), t.updated ? fmtAgo(t.updated) : ''].filter(Boolean).join(' · ') }), icon('chevron', 'tk-go')),
         h('h3', { class: 'wt-title', text: t.title || '' }),
-        h('div', { class: 'wt-strip tone-live' }, icon('lock'), h('span', null, h('b', { text: st.title }))),
+        h('div', { class: 'wt-strip tone-live' }, icon('lock'), h('span', null, h('b', { text: st.title }),
+          waitOf(t) && waitOf(t).since ? ` ${sinceText(waitOf(t).since)}` : '')),
         batchLine(t)),
       t.batch && t.merge && t.merge.phase === 'queued' ? null : mergeSteps(t, t.merge, { compact: true }));
   }
@@ -242,7 +290,20 @@ export function mount(root, ctx, params) {
     if (title) title.focus({ preventScroll: true });
   }
 
+  function section(s, items) {
+    return h('section', { class: 'wsec tone-' + s.tone, data: { section: s.key } },
+      h('div', { class: 'wsec-h' },
+        h('span', { class: 'wsec-i' }, icon(s.icon)),
+        h('div', { class: 'wsec-t' }, h('h2', { tabIndex: -1, text: s.title }), h('span', { text: s.sub }))),
+      s.key === 'listos' ? integrateAllRow(ctx) : null,
+      h('div', { class: 'stack' }, items.map(CARD[s.key])));
+  }
+
   function render(force) {
+    if (held) {
+      owed = owed || !!force;
+      return;
+    }
     const groups = waitingBySection();
     const going = integrating();
     const tickets = [...groups.listos, ...groups.fallos];
@@ -255,6 +316,10 @@ export function mount(root, ctx, params) {
     const total = SECTIONS.reduce((sum, s) => sum + groups[s.key].length, 0);
     ctx.setTitle('Te esperan', total ? String(total) : '');
     if (!S.has) return;
+    const offline = total && !canOrder() ? h('p', { class: 'inline-warn' }, icon('warn'), 'El ordenador no está conectado: puedes mirar, pero no contestar.') : null;
+    const urgent = groups.permisos.length;
+    // what an agent is stopped on runs out: before everything else
+    if (urgent) box.append(...[offline, section(SECTIONS[0], groups.permisos)].filter(Boolean));
     const todo = todoCard(ctx, marking, () => alive && render(true));
     if (todo) box.append(todo);
     const pilot = pilotCard();
@@ -267,19 +332,13 @@ export function mount(root, ctx, params) {
       if (going.length) box.append(mergingSection(going));
       return;
     }
-    const urgent = groups.permisos.length;
     box.append(h('p', { class: 'ws-lead' }, plural(total, 'cosa', 'cosas'), urgent ? h('b', { text: ', ' + plural(urgent, 'urgente', 'urgentes') }) : null));
-    if (!canOrder()) box.append(h('p', { class: 'inline-warn' }, icon('warn'), 'El ordenador no está conectado: puedes mirar, pero no contestar.'));
+    if (offline && !urgent) box.append(offline);
     box.append(waitBoxes(groups, { onPick: (key) => jump(key), label: 'Saltar a una sección' }));
     for (const s of SECTIONS) {
       const items = groups[s.key];
-      if (!items.length) continue;
-      box.append(h('section', { class: 'wsec tone-' + s.tone, data: { section: s.key } },
-        h('div', { class: 'wsec-h' },
-          h('span', { class: 'wsec-i' }, icon(s.icon)),
-          h('div', { class: 'wsec-t' }, h('h2', { tabIndex: -1, text: s.title }), h('span', { text: s.sub }))),
-        s.key === 'listos' ? integrateAllRow(ctx) : null,
-        h('div', { class: 'stack' }, items.map(CARD[s.key]))));
+      if (!items.length || s.key === 'permisos') continue;      // the permissions are already on top
+      box.append(section(s, items));
       if (s.key === 'listos' && going.length) box.append(mergingSection(going));
     }
     if (going.length && !groups.listos.length) box.append(mergingSection(going));
@@ -299,6 +358,10 @@ export function mount(root, ctx, params) {
     unmount() {
       alive = false;
       clearInterval(clock);
+      clearTimeout(letting);
+      window.removeEventListener('pointerup', lift);
+      window.removeEventListener('pointercancel', lift);
+      window.removeEventListener('blur', release);
     },
   };
 }

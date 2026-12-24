@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Callable
 
 from .models import Decision
+from .resultado import CITED, quoted_whole
 
 ALLOW_WORDS = ("permitir", "allow", "si", "sí")
 ALWAYS_WORDS = ("siempre", "permitir-siempre", "always")
@@ -134,14 +135,16 @@ def refusal(request: dict, phone_holder: str | None = None) -> str | None:
 
 
 def tell_text(decision: Decision, pleno: bool = False) -> str:
+    # the command and its reason are the agent's words: whole, but never as lines of orq's (core/resultado.py)
+    head = f"[aviso de orq] {decision.id}: un agente pide permiso.\n{quoted_whole(decision.question)}\n{CITED}\n\n"
     if pleno:
-        return (f"[aviso de orq] {decision.id}: {decision.question}\n\n"
+        return (f"{head}"
                 f"Con el poder pleno lo contestas tú: `orq permiso answer {decision.id} permitir`, "
                 f"`orq permiso answer {decision.id} siempre` (una regla que sigue después del poder pleno) o "
                 f"`orq permiso answer {decision.id} rechazar --motivo \"…\"`. Lo que orq no te dejaría permitir sin el "
                 f"poder pleno (red, instalar, push/fetch, fuera de la carpeta del ticket, ajustes, perfil, claves, adb sin "
                 f"el cerrojo phone) lo puedes permitir con --motivo, y queda marcado en el rastro.")
-    return (f"[aviso de orq] {decision.id}: {decision.question}\n\n"
+    return (f"{head}"
             f"Puedes contestarlo tú (el proyecto lo permite): `orq permiso answer {decision.id} permitir` o "
             f"`orq permiso answer {decision.id} rechazar --motivo \"…\"`. Permite solo lo rutinario para el ticket; "
             f"lo que dudes, déjalo sin contestar y lo verá la persona. orq rechaza por su cuenta lo que nunca puedes "

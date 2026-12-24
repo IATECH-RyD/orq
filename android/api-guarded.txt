@@ -42,6 +42,14 @@ tech/novaia/orq/MainActivity android/view/WindowInsets$Type.tappableElement()I 3
 tech/novaia/orq/MainActivity android/view/WindowInsets.getInsets(I)Landroid/graphics/Insets; 30
 tech/novaia/orq/MainActivity android/view/WindowInsets.isVisible(I)Z 30
 
+# MainActivity, pantalla completa del vídeo (OverEverything.show() y hide(), immerse()): ramas SDK_INT >= 30; antes, los flags del decor
+tech/novaia/orq/MainActivity android/view/Window.getInsetsController()Landroid/view/WindowInsetsController; 30
+tech/novaia/orq/MainActivity android/view/WindowInsetsController 30
+tech/novaia/orq/MainActivity android/view/WindowInsetsController.getSystemBarsBehavior()I 30
+tech/novaia/orq/MainActivity android/view/WindowInsetsController.hide(I)V 30
+tech/novaia/orq/MainActivity android/view/WindowInsetsController.setSystemBarsBehavior(I)V 30
+tech/novaia/orq/MainActivity android/view/WindowInsetsController.show(I)V 30
+
 # NoticeService.foreground(): if (SDK_INT >= 34), con el tipo specialUse
 tech/novaia/orq/NoticeService tech/novaia/orq/NoticeService.startForeground(ILandroid/app/Notification;I)V 29
 

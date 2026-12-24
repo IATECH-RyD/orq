@@ -24,8 +24,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .context import needs_writer
+from .salud import log_lines, run_logs
 
-#: a run file is named <ticket>-<role>-<time>-<n>.ndjson, or maestro.ndjson
+#: a run file is named <ticket>-<role>-<time>-<n>.ndjson, or maestro.ndjson (with .gz once compressed: core/salud.py)
 _RUN = re.compile(r"^(?P<ticket>[A-Z]+-\d+)-(?P<role>.+?)-\d{6}-\d+$")
 #: how many identical calls in a row count as a loop
 LOOP = 3
@@ -61,19 +62,16 @@ class ProjectReport:
     findings: list[Finding] = field(default_factory=list)
 
 
-def _lines(path: Path):
-    try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    yield json.loads(line)
-                except ValueError:
-                    continue
-    except OSError:
-        return
+def _lines(*paths: Path):
+    for path in paths:
+        for line in log_lines(path):        # compressed or not
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
 
 
 def _short(value: object, size: int = 140) -> str:
@@ -88,14 +86,14 @@ def _detail(tool: str, data: dict) -> str:
     return _short(json.dumps(data, ensure_ascii=False)) if data else ""
 
 
-def scan_run(path: Path) -> tuple[str, list[tuple[str, str]], list[str]]:
-    """``(engine, denied (tool, detail), loops)`` of one agent's raw stream."""
+def scan_run(*paths: Path) -> tuple[str, list[tuple[str, str]], list[str]]:
+    """``(engine, denied (tool, detail), loops)`` of one agent's raw stream, in one file or several in order."""
     engine = "?"
     calls: dict[str, tuple[str, dict]] = {}
     sequence: list[tuple[str, str]] = []
     denied: list[tuple[str, str]] = []
     seen_steps: set[tuple[str, int]] = set()
-    for event in _lines(path):
+    for event in _lines(*paths):
         if event.get("type") == "assistant":
             engine = "claude"
             for block in (event.get("message") or {}).get("content") or []:
@@ -156,13 +154,13 @@ def _readers(mailbox: Path) -> set[tuple[str, str]]:
 
 def scan_project(folder: Path) -> ProjectReport:
     report = ProjectReport(name=_project_name(folder), folder=str(folder))
-    runs = sorted((folder / "logs" / "runs").glob("*.ndjson")) if (folder / "logs" / "runs").is_dir() else []
+    runs = run_logs(folder / "logs" / "runs")
     report.runs = len(runs)
     readers = _readers(folder / "mailbox")
-    for path in runs:
-        match = _RUN.match(path.stem)
-        ticket, role = (match["ticket"], match["role"]) if match else ("-", path.stem)
-        engine, denied, loops = scan_run(path)
+    for name, files in runs.items():
+        match = _RUN.match(name)
+        ticket, role = (match["ticket"], match["role"]) if match else ("-", name)
+        engine, denied, loops = scan_run(*files)
         if denied:
             report.runs_with_denials += 1
         readonly = (ticket, role) in readers or (ticket, "*") in readers

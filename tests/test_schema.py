@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from conftest import fake_argv, fixture_cwd, fixture_lines
-from textual.widgets import Input
 
 from orq.adapters import RunSpec, get_adapter
 from orq.adapters.base import classify_tool
@@ -22,6 +21,7 @@ from orq.core.maestro import MAESTRO_ID
 from orq.core.models import AgentReq, ReviewReq, RunRecord, Scope, Ticket
 from orq.tui import brand, render, schema
 from orq.tui.app import OrqApp
+from orq.tui.prompt import PromptBox
 from orq.tui.schema import AgentCard, SchemaView, TicketColumn
 from orq.tui.screens import AgentDetailScreen, TicketScreen
 
@@ -274,7 +274,7 @@ async def test_schema_is_the_default_and_starts_with_the_star(repo):
         assert app.orq_view == "schema" and app.screen.has_class("mode-schema")
         view = app.query_one(SchemaView)
         assert view.has_class("empty") and not view.col_map
-        assert isinstance(app.focused, Input)
+        assert isinstance(app.focused, PromptBox)
 
 
 async def test_ticket_gets_a_column_with_a_card_per_agent(repo, monkeypatch):

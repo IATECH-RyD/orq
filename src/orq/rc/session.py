@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -22,15 +23,17 @@ from ..core.mailbox import MailboxError, atomic_write_text
 from ..core.scheduler import Scheduler
 from . import VERSION, wake
 from .bridge import Bridge, Host
-from .devices import Book
-from .link import Channel, Link
-from .seal import House, HouseUnreadable
+from .devices import Book, BookError
+from .link import Channel, Link, LinkError
+from .seal import Boot, House, HouseUnreadable, unchanged
 
 #: ticket states the Maestro is told about when a ticket it created reaches them
 SETTLED = (M.AWAITING_HUMAN, M.ESCALATED, M.FAILED, M.DONE, M.PAUSED_QUOTA)
 
 #: after the house key could not be read, how long until it is asked for again
 KEY_RETRY_S = 2.0
+#: after the relay did not take a declaration of the phones, how long until it is told again
+DECLARE_RETRY_S = 10.0
 
 
 def session_id(pc: str, root: Path) -> str:
@@ -59,6 +62,9 @@ class Remote:
         self.channel: Channel | None = None
         self.bridge = Bridge(host, self.sid, send=self._send, put_file=self._put_file, redeclare=self._redeclare)
         self._told = ""
+        #: over everything below: the event loop, the channel's threads and the uploads all ask for the key
+        self._key_lock = threading.Lock()
+        House.load()                            # makes the file if there is none, so that there is one to stamp
         #: the house key and this start's own key; both change when a phone is revoked
         # stamped before it is read: a save that lands in between is read again, not missed
         self._house_stamp = House.stamp()
@@ -67,23 +73,36 @@ class Remote:
         #: why the key could not be read the last time (empty: it could), and what of that was already said
         self._key_trouble = self._trouble_told = ""
         self._key_retry_at = 0.0
-        #: when the device list has to be told again because the key could not be read for it (0: not owed)
+        #: when the device list has to be told again: the key changed, or telling it failed (0: not owed)
         self._declare_at = 0.0
+        #: the key of the last declaration, and whether the relay still has to be told of a change of key
+        self._declared_kid = ""
+        self._rekeyed = False
         #: something may have been left unsent: once the key is read, the phones are sent a whole picture
         self._picture_owed = False
 
     # -- what the bridge is given ------------------------------------------
 
-    def _keys(self) -> bool:
-        """Follow the house key on disk: ``orq rc revoke`` changes it from another process, and from that
-        moment nothing may be closed with the old one. False while the file changed and cannot be read: the
-        change may be that revocation, so nothing is sent. The key in hand is only kept so as not to make one
-        up, and the file is asked for again a moment later."""
+    def _keys(self) -> tuple[House, Boot] | None:
+        """The house key on disk and this start's own: ``orq rc revoke`` changes it from another process, and
+        from that moment nothing may be closed with the old one. None while the file changed and cannot be
+        read: the change may be that revocation, so nothing is sent. The key in hand is only kept so as not to
+        make one up, and the file is asked for again a moment later.
+
+        Any thread may ask. What it gets is a pair that goes together: use it, not the fields."""
+        with self._key_lock:
+            return self._keys_held()
+
+    def _keys_held(self) -> tuple[House, Boot] | None:
+        """``_keys``, for who already holds the lock."""
         stamp = House.stamp()
-        if stamp == self._house_stamp:
-            return True
+        if unchanged(stamp, self._house_stamp):
+            if self._key_retry_at:              # the failure was not a change: the key in hand is the one there
+                self._key_retry_at, self._key_trouble = 0.0, ""
+            return self._house, self._boot
         if time.monotonic() < self._key_retry_at:
-            return False
+            self._picture_owed = True
+            return None
         try:
             house = House.load()
         except HouseUnreadable as exc:
@@ -91,45 +110,77 @@ class Remote:
             self._key_trouble = str(exc)
             self._key_retry_at = time.monotonic() + KEY_RETRY_S
             self._picture_owed = True
-            return False
+            return None
         if house.kid != self._house.kid:
             self._house, self._boot = house, house.boot()
-        # last: another thread that sees this stamp must already find the key that goes with it
-        self._house_stamp, self._key_trouble = stamp, ""
-        return True
+            self._declare_at, self._rekeyed = time.monotonic(), True        # the phones need their copy of it
+        self._house_stamp, self._key_retry_at, self._key_trouble = stamp, 0.0, ""
+        return self._house, self._boot
 
     def _send(self, to: str, message: dict) -> None:
-        if self.channel is not None and self._keys():
-            self.channel.send(to, self._boot.envelope(self.sid, message))
+        keys = self._keys() if self.channel is not None else None
+        if keys is not None:
+            self.channel.send(to, keys[1].envelope(self.sid, message))
+
+    def _sift(self, batch: list[dict]) -> list[dict]:
+        """What of a batch about to leave is closed with the key in force: nothing while it cannot be read. The
+        rest is dropped, and made up for with a whole picture."""
+        keys = self._keys()
+        good = [item for item in batch if item["m"]["k"] == keys[1].k] if keys is not None else []
+        if len(good) < len(batch):
+            with self._key_lock:
+                self._picture_owed = True
+        return good
 
     def _put_file(self, key: str, path: Path) -> str:
         """Upload a file sealed with the house key. Returns the name the relay knows it by, which changes
         with the key: what was sealed for a revoked phone is never served again."""
-        if not self._keys():
+        keys = self._keys()
+        if keys is None:
             raise HouseUnreadable("la clave de la casa cambió y no se puede leer: no se manda nada hasta leerla")
-        house = self._house
+        house = keys[0]
+
+        def still() -> bool:
+            now = self._keys()
+            return now is not None and now[0].kid == house.kid
+
         # keyed with the house's key: the relay, which sees the size and about when, cannot try names against it
         sealed_key = house.file_name(key)
         if not self.link.has_file(self.sid, sealed_key):
-            self.link.put_file(self.sid, sealed_key, path, house)
+            self.link.put_file(self.sid, sealed_key, path, house, still)
         return sealed_key
 
     def _redeclare(self) -> dict:
-        if self.channel is None:
+        channel = self.channel
+        if channel is None:
             return {}
+        # the bridge drops a failed declaration until the next reconnection: tick asks for it again
         try:
-            return self.channel.redeclare()
+            answer = channel.redeclare()
         except HouseUnreadable as exc:
-            # the bridge drops a failed declaration until the next reconnection: tick asks for it again
-            self._key_trouble = str(exc)
-            self._declare_at = time.monotonic() + KEY_RETRY_S
+            with self._key_lock:
+                self._key_trouble = str(exc)
+                self._declare_at = time.monotonic() + KEY_RETRY_S
             raise
+        except BookError:
+            raise                               # the bridge does ask for this one again
+        except LinkError:
+            with self._key_lock:
+                self._declare_at = time.monotonic() + DECLARE_RETRY_S
+            raise
+        with self._key_lock:
+            if self._rekeyed and self._declared_kid == self._house.kid:
+                # on a change of key the relay throws away the picture it had, even one closed with the new key
+                self._rekeyed, self._picture_owed = False, True
+        return answer
 
     def _announce(self) -> tuple[dict, dict]:
         from .projects import is_home
 
         book, house = Book.load(), House.load()
-        self._key_trouble = ""              # read again: the next failure is said again
+        with self._key_lock:
+            self._key_trouble = ""          # read again: the next failure is said again
+            self._declared_kid = house.kid
         devices = {"v": VERSION, **book.declared(house)}
         card = {"name": self.spec.name, "project": self.host.hub.profile.name}
         title = session_title(self.host.hub.profile)
@@ -147,7 +198,7 @@ class Remote:
 
     def start(self) -> None:
         self.channel = Channel(self.link, self.sid, announce=self._announce, on_line=self.bridge.on_line,
-                               on_state=self._on_state, loop=asyncio.get_running_loop())
+                               on_state=self._on_state, loop=asyncio.get_running_loop(), sift=self._sift)
         self.channel.start()
 
     def _on_state(self, online: bool, why: str) -> None:
@@ -158,17 +209,24 @@ class Remote:
             self.host.hub.note(f"Control remoto: {text}." + ("" if online else " orq sigue trabajando y reconecta solo."))
 
     def tick(self) -> None:
-        if self._key_trouble != self._trouble_told:
-            self._trouble_told = self._key_trouble
-            if self._trouble_told:
-                held = " Hasta leerla no se manda nada a los teléfonos." if self._picture_owed else ""
-                self.host.hub.note(f"Control remoto: {self._trouble_told}. orq lo vuelve a intentar.{held}")
-        # asked from here too: with nothing to send, nobody else would read the key again
-        if self._picture_owed and self._keys():
-            self._picture_owed = False
+        with self._key_lock:
+            # asked from here too: with nothing to send, nobody else would see that the key changed
+            picture = self._keys_held() is not None and self._picture_owed
+            if picture:
+                self._picture_owed = False
+            # without a relay it stays owed: the bridge would drop it
+            declare = bool(self._declare_at) and self.bridge.online and time.monotonic() >= self._declare_at
+            if declare:
+                self._declare_at = 0.0
+            trouble, held = self._key_trouble, self._picture_owed
+        if trouble != self._trouble_told:
+            self._trouble_told = trouble
+            if trouble:
+                tail = " Hasta leerla no se manda nada a los teléfonos." if held else ""
+                self.host.hub.note(f"Control remoto: {trouble}. orq lo vuelve a intentar.{tail}")
+        if picture:
             self.bridge.send_snapshot("*")
-        if self._declare_at and time.monotonic() >= self._declare_at:
-            self._declare_at = 0.0
+        if declare:
             self.bridge._spawn(self.bridge._redeclare())
         self.bridge.tick()
 

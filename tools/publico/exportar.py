@@ -1,7 +1,7 @@
 """Export the public copy of orq from one commit of this repository.
 
     uv run python tools/publico/exportar.py [--commit HEAD] [--destino DIR] [--prohibidos FILE]
-                                            [--sin-pruebas] [--sin-gitleaks] [--repo CLONE]
+                                            [--sin-pruebas] [--sin-gitleaks] [--procesos N] [--repo CLONE]
                                             [--publicar CLONE --mensaje MSG [--autor NAME] [--correo EMAIL] [--push]]
 
 Export, never mirror: the files come from ``git archive <commit>`` (never from the working directory), only
@@ -10,6 +10,7 @@ lands at the root, and the gates (gitleaks, forbidden terms, generic leftovers, 
 when they fail. With ``--repo`` the result is staged in a clone of the public repository; with ``--publicar``
 all gates are mandatory, the commit is created with the configured organization identity (never global git
 user.name/user.email) and without session lines, and ``--push`` pushes the current branch to its remote.
+pytest runs in ``--procesos`` processes; what fails that way is repeated in series before the gate is lost.
 
 Nothing this script prints may carry a forbidden term, so every line goes through ``Console``.
 Standard library and git only.
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import unicodedata
 from dataclasses import dataclass
@@ -40,7 +42,9 @@ GITLEAKS_CONFIG = ".gitleaks.toml"
 ONLY_FROM_PUBLIC = {"README.md"}
 TESTS = (("pytest", ["uv", "run", "python", "-m", "pytest", "-q"]),
          ("node", ["node", "--test", "relay/test/"]))
-TEST_TIMEOUT = 60 * 60   # la batería de pytest ya tarda casi 30 minutos dentro de la copia
+TEST_TIMEOUT = 60 * 60   # per suite, the serial repetition included; in series pytest alone takes over half of it
+PROCESSES = 8            # pytest-xdist
+LAST_FAILED = ".pytest_cache/v/cache/lastfailed"
 IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".icns", ".svg", ".avif", ".tif", ".tiff"}
 OPAQUE = (IMAGES - {".svg"}) | {".woff", ".woff2", ".ttf", ".otf", ".pdf", ".zip", ".gz", ".7z", ".jar", ".apk",
                                 ".mp3", ".mp4", ".webm", ".wav", ".ogg", ".glb", ".bin", ".exe", ".dll"}
@@ -564,34 +568,72 @@ def binaries(files: dict[str, Entry]) -> list[str]:
             if PurePosixPath(path).suffix.lower() in IMAGES | OPAQUE or decode(entry.data) is None]
 
 
-def gate_tests(say: Console, copy: Path, scratch: Path) -> bool:
-    """The tests run in a second copy: they leave a .venv and caches behind that must not be published."""
+def run_suite(say: Console, name: str, command: list[str], cwd: Path, env: dict[str, str],
+              deadline: float) -> subprocess.CompletedProcess | None:
+    """One run of a suite, or None when its time is up."""
+    say(f"pruebas ({name}): {' '.join(command)} …")
+    try:
+        return subprocess.run([shutil.which(command[0]), *command[1:]], cwd=cwd, env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        say(f"pruebas ({name}): no terminaron en {TEST_TIMEOUT // 60} minutos.")
+        return None
+
+
+def last_failed(folder: Path) -> list[str] | None:
+    """What pytest wrote as failed in its last run, or None when that cannot be known."""
+    try:
+        found = json.loads((folder / LAST_FAILED).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return sorted(found) if isinstance(found, dict) else None
+
+
+def gate_tests(say: Console, copy: Path, scratch: Path, processes: int = PROCESSES) -> tuple[bool, str]:
+    """The tests run in a second copy: they leave a .venv and caches behind that must not be published.
+
+    Returns whether they pass and what the summary adds about a serial repetition."""
     shutil.copytree(copy, scratch)
     env = {k: v for k, v in os.environ.items()
            if k not in ("VIRTUAL_ENV", "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "PYTHONPATH", "PYTHONHOME")}
-    passed = True
+    passed, note = True, ""
     for name, command in TESTS:
-        program = shutil.which(command[0])
-        if not program:
+        if not shutil.which(command[0]):
             say(f"pruebas ({name}): no encuentro «{command[0]}»; instálalo o usa --sin-pruebas.")
             passed = False
             continue
-        say(f"pruebas ({name}): {' '.join(command)} …")
-        try:
-            done = subprocess.run([program, *command[1:]], cwd=scratch, env=env, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            say(f"pruebas ({name}): no terminaron en {TEST_TIMEOUT // 60} minutos.")
+        parallel = name == "pytest" and processes > 1
+        if parallel:
+            (scratch / LAST_FAILED).unlink(missing_ok=True)        # only what this run writes counts
+        deadline = time.monotonic() + TEST_TIMEOUT
+        done = run_suite(say, name, [*command, "-n", str(processes)] if parallel else command, scratch, env, deadline)
+        repeated = False
+        # 1 is «some test failed»: interrupted, broken or without tests, there is nothing a repetition could prove
+        if parallel and done is not None and done.returncode == 1 and (failed := last_failed(scratch)):
+            repeated = True
+            # xdist may give up on its processes and leave tests unrun without saying so under -q: then, all of them
+            lost = "crashed while running" in done.stdout
+            count = f"{len(failed)} repetida{'' if len(failed) == 1 else 's'} en serie"
+            note = " (se perdió un proceso en paralelo: batería entera repetida en serie)" if lost else f" ({count})"
+            say(f"pruebas ({name}): {len(failed)} fallan en paralelo; "
+                + ("se perdió un proceso, repito la batería entera en serie:" if lost else "las repito en serie:"))
+            for test in failed[:MAX_LISTED]:
+                say(f"  {test}")
+            again = command if lost else [*command, "--lf", "--lfnf=none"]
+            done = run_suite(say, name, again, scratch, env, deadline)
+        if done is None:
             passed = False
             continue
         tail = (done.stdout + done.stderr).strip().split("\n")
-        if done.returncode:
+        # after a repetition, nothing may be left as failed: one that was not run again is still there
+        if done.returncode or (repeated and last_failed(scratch) != []):
             say(f"pruebas ({name}): fallan (salida {done.returncode}). Últimas líneas:")
             say("\n".join(tail[-40:]))
             passed = False
         else:
             say("\n".join(tail[-8:]))
-    return passed
+    return passed, note
 
 
 # ---- the public clone -------------------------------------------------------------------------------
@@ -747,6 +789,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--prohibidos", type=Path, help="lista de términos prohibidos, fuera del repositorio")
     p.add_argument("--sin-pruebas", action="store_true", help="no correr las pruebas dentro de la copia")
     p.add_argument("--sin-gitleaks", action="store_true", help="no pasar gitleaks")
+    p.add_argument("--procesos", type=int, default=PROCESSES, metavar="N",
+                   help=f"procesos de pytest en paralelo (por defecto {PROCESSES}; 1 o 0, en serie)")
     p.add_argument("--repo", type=Path, help="clone del repositorio público donde dejar los cambios preparados")
     p.add_argument("--publicar", type=Path,
                    help="clone del repositorio público donde dejar los cambios y hacer commit (con todas las compuertas)")
@@ -765,6 +809,8 @@ def export(say: Console, args: argparse.Namespace) -> bool:
         raise Stop("Usa --repo o --publicar, no ambos a la vez.")
     if args.push and not args.publicar:
         raise Stop("--push solo puede usarse junto a --publicar.")
+    if args.procesos < 0:
+        raise Stop("--procesos no puede ser negativo.")
     if not args.publicar and any((args.mensaje, args.autor, args.correo)):
         raise Stop("--mensaje, --autor y --correo solo pueden usarse junto a --publicar.")
     author = email = message = ""
@@ -844,8 +890,8 @@ def export(say: Console, args: argparse.Namespace) -> bool:
     elif not passed:
         results["pruebas"] = "no se corrieron (falló una compuerta anterior)"
     else:
-        passed = gate_tests(say, copy, scratch)
-        results["pruebas"] = "pasan" if passed else "FALLAN"
+        passed, note = gate_tests(say, copy, scratch, args.procesos)
+        results["pruebas"] = ("pasan" if passed else "FALLAN") + note
 
     if passed:
         shutil.rmtree(scratch, ignore_errors=True)

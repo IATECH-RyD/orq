@@ -22,6 +22,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .resultado import CITED, _line, quoted
+
 _SEQ = itertools.count()
 
 #: a permission request unanswered this long is worth telling the Maestro
@@ -102,8 +104,10 @@ class Watcher:
                 if not free or holder.startswith(f"orq {self.project} "):
                     continue                # nothing to this project, still held, or one of its own tickets had it
                 since = time.strftime("%H:%M", time.localtime(float(before.get("since") or now)))
-                out.append(f"el cerrojo «{locks.label(name)}» quedó libre (lo tenía {holder} desde las {since}"
-                           + (f", para {before.get('purpose')}" if before.get("purpose") else "") + ")")
+                # who takes a lock names itself and says what for: its words
+                out.append(f"el cerrojo «{locks.label(name)}» quedó libre (lo tenía {_line(holder, 80)} desde las "
+                           f"{since})."
+                           + (f" Era para:\n{quoted(before['purpose'])}\n{CITED}" if before.get("purpose") else ""))
         self.holds = holds
         return out
 
@@ -121,8 +125,9 @@ class Watcher:
                 continue
             if now - float(decision.created or now) >= PERMISSION_STALE_S:
                 self.told_permissions.add(decision.id)
-                out.append(f"{decision.id} lleva {int((now - decision.created) / 60)} min sin respuesta: "
-                           f"{decision.question.splitlines()[0][:160]}")
+                first = next((line for line in decision.question.splitlines() if line.strip()), "")
+                out.append(f"{decision.id} lleva {int((now - decision.created) / 60)} min sin respuesta:\n"
+                           f"{quoted(first)}\n{CITED}")
         return out
 
 

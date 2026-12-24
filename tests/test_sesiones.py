@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import time
 
+import psutil
 import pytest
 from conftest import REAL_LOGIN_ARGV
 
@@ -19,7 +21,7 @@ from orq.core.models import AgentReq, ReviewReq, Ticket
 
 #: a stand-in for ``codex login status`` and ``claude auth status``: it says what ``<name>.mode`` tells it to
 FAKE = r'''
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 name = sys.argv[1]
 here = Path(__file__).parent
@@ -27,9 +29,20 @@ with (here / (name + ".calls")).open("a") as log:
     log.write(" ".join(sys.argv[2:]) + "\n")
 mode = (here / (name + ".mode")).read_text()
 if mode == "hang":
-    # with a child that keeps the output open, as the launcher npm installs for codex does
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    time.sleep(30)
+    # with a child that keeps the output open, as the launcher npm installs for codex does. The child writes both
+    # ids once it runs; whichever of the two is left to finish on its own says so
+    child = """
+import json, os, sys, time
+from pathlib import Path
+here = Path(sys.argv[1])
+(here / "hang.tmp").write_text(json.dumps([int(sys.argv[2]), os.getpid()]))
+os.replace(here / "hang.tmp", here / "hang.ready")
+time.sleep(120)
+(here / "child.ended").write_text("")
+"""
+    subprocess.Popen([sys.executable, "-c", child, str(here), str(os.getpid())])
+    time.sleep(120)
+    (here / "cli.ended").write_text("")
 elif mode == "broken":
     sys.exit("Error checking login status: no pude leer la configuracion")
 elif name == "codex":
@@ -107,12 +120,40 @@ def test_when_it_cannot_tell_nothing_is_marked(clis, name, mode):
     assert catalog.signed_out([name]) == set()
 
 
+def gone(process: psutil.Process) -> bool:
+    try:
+        return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
 def test_a_check_that_hangs_is_cut_and_not_repeated(clis, monkeypatch):
+    # nothing here is timed: a loaded machine may take any time to start the CLI and to end it
     clis.says("codex", "hang")
-    monkeypatch.setattr(catalog, "LOGIN_TIMEOUT_S", 2.0)
-    start = time.monotonic()
+    monkeypatch.setattr(catalog, "LOGIN_TIMEOUT_S", 0.5)
+    ready = clis.folder / "hang.ready"
+    hung: list[psutil.Process] = []
+    limits: list[float | None] = []
+
+    class Held(subprocess.Popen):
+        def wait(self, timeout=None):
+            if not limits:
+                # the limit starts once the CLI and its child run, or the cut could come before there is a tree
+                deadline = time.monotonic() + 100        # only so that a broken fake cannot hang the suite
+                while not ready.exists() and self.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                hung.extend(psutil.Process(pid) for pid in json.loads(ready.read_text()))
+            limits.append(timeout)
+            return super().wait(timeout)
+
+    monkeypatch.setattr(subprocess, "Popen", Held)
     assert catalog.signed_out(["codex"]) == set()
-    assert time.monotonic() - start < 15         # far from the 30 s the CLI and its child would take
+    assert limits[0] == 0.5 and len(hung) == 2
+    deadline = time.monotonic() + 100
+    while not all(map(gone, hung)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert all(map(gone, hung))                          # the CLI and its child
+    assert not list(clis.folder.glob("*.ended"))         # and neither got to finish: orq did not wait for them
     assert catalog.signed_out(["codex"]) == set() and len(clis.asked("codex")) == 1
 
 

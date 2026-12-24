@@ -9,7 +9,9 @@ sends it an ``internal="aviso"`` message.
   another session; quota is back. An idle Maestro gets it after ``WINDOW_S``, which gathers what arrives together
   (``LONG_WINDOW_S`` once its last call read more than ``LONG_WINDOW_FROM`` tokens).
 - **Informative**: new proposals of ``orq rsi``, a lock set free, a ticket paused for quota, a suggestion to
-  reassign one. It never sends anything by itself before ``MAX_WAIT_S``: it goes with the next urgent notice or
+  reassign one, and the two states of a ticket that leave the Maestro nothing to do: approved with no finding open
+  when integrating it is the person's (no full power either), and integrated with no other ticket waiting for it.
+  Anything not known for sure is urgent. It never sends anything by itself before ``MAX_WAIT_S``: it goes with the next urgent notice or
   the person's next message.
 
 While the Maestro works it depends on its CLI. One that takes a message into the turn under way (Claude Code)
@@ -18,10 +20,10 @@ gets the urgent ones inside it, with whatever else waits: no extra turn. One tha
 waiting and goes at once. Nothing goes to a Maestro cut for quota.
 
 ``tick`` (from ``Scheduler.tick``) delivers; ``MaestroSession.send`` takes what waits along with the person's
-message. A notice stays in ``avisos.json`` of the project's state until the turn of the process that carried it
-ends well, so closing the session or a Maestro that does not start loses none, and the person is told in the
-session's notes. A notice about a permission already answered, or about a problem of orq's health that is over, is
-dropped instead of delivered stale.
+message. A notice stays in ``avisos.json`` of the project's state until the turn that carried it ends well (with a CLI
+that opens a turn for each message, its own and not one of those before it), so closing the session or a Maestro that
+does not start loses none, and the person is told in the session's notes. A notice about a permission already answered,
+or about a problem of orq's health that is over, is dropped instead of delivered stale.
 
 When a turn is cut for quota and orq is not going to resume it (core/resume.py), what that turn carried is
 **held**: it wakes nobody, and goes with the person's next message or the next urgent notice.
@@ -33,7 +35,7 @@ import asyncio
 import json
 import time
 
-from . import models as M, resultado
+from . import models as M, pleno, resultado, review
 from .events import shorten
 
 PREFIX = "[aviso de orq]"
@@ -47,6 +49,8 @@ LONG_WINDOW_S = 60.0
 LONG_WINDOW_FROM = 100_000
 #: the longest an informative notice waits for company; also how long a failed delivery waits to be tried again
 MAX_WAIT_S = 15 * 60
+#: what the note of an integration (core/integrate.py) says when something of it is still to be done by someone
+LEFT_TO_DO = ("NO se publicó", "NO se pudo publicar", "el agente de cierre no", ". Aviso: ")
 FILE = "avisos.json"
 #: what of a notice is written to disk
 KEPT = ("ts", "text", "urgent", "at_once", "unless_person", "decision", "problem", "held", "resume", "owed")
@@ -80,9 +84,19 @@ def occupied(session) -> bool:
     return bool(getattr(session, "occupied", getattr(session, "busy", False)))
 
 
-def queued_behind(session) -> bool:
-    """Whether a message sent now waits behind the turn under way, for a turn of its own."""
-    return bool(getattr(session, "mid_turn", False)) and not getattr(session, "folds_mid_turn", False)
+def _approved_clean(ticket: M.Ticket) -> bool:
+    """Whether the ticket has just been approved by each of its reviewers, this round and on the commit handed over,
+    with no finding left open. An integration that failed or was cut leaves it waiting too, and is not this."""
+    if ticket.kind != "implement" or ticket.merged_commit or ticket.merge_requested or not ticket.delivered_commit:
+        return False
+    came_from = next((h.state for h in reversed(ticket.events) if h.state != ticket.state), "")
+    if came_from not in (M.REVIEW, M.GATE):     # GATE: only its gates were repeated (orq ticket compuertas)
+        return False
+    final = {str(v.get("reviewer")): v for v in resultado.last_verdicts(ticket)}
+    wanted = {r.label() for r in ticket.reviews} | set(final)
+    return bool(final) and all(
+        (v := final.get(r) or {}).get("verdict") == "APPROVE" and v.get("round") == ticket.round
+        and v.get("commit") == ticket.delivered_commit and not review.open_items(v) for r in wanted)
 
 
 class Avisos:
@@ -91,8 +105,11 @@ class Avisos:
     def __init__(self, hub) -> None:
         self.hub = hub
         #: oldest first; read from disk the first time it is needed. ``state``: None waits, "sending" is going
-        #: out now, "sent" went to the process ``run`` and its turn has not ended (``queued``: nor has the one before)
+        #: out now, "sent" went to the process ``run`` and its turn has not ended. ``ahead``: how many turns of ``run``
+        #: end before the one that carries it
         self._items: list[dict] | None = None
+        #: what ``_deliver`` is sending, for the session to mark as it writes it (``leaving``)
+        self.outgoing: list[dict] = []
         self._task: asyncio.Task | None = None
         self._closed = False
 
@@ -129,26 +146,56 @@ class Avisos:
         """A ticket reached a state worth telling its creator, when that is the Maestro."""
         if ticket.created_by != "maestro" or by_maestro(ticket):
             return
-        # a pause for quota asks for nothing: orq puts it back in the queue by itself
-        short = f"El ticket {ticket.id} («{ticket.title}») pasó a {ticket.state_label()}. {ticket.last_note}"
-        text = short
-        if ticket.state != M.PAUSED_QUOTA:
+        head = f"El ticket {ticket.id} («{shorten(ticket.title, 90)}») pasó a {ticket.state_label()}."
+        if ticket.state == M.PAUSED_QUOTA:
+            # it asks for nothing (orq puts it back in the queue by itself), and its note is the CLI's: one line
+            text = f"{head} {shorten(ticket.last_note, 280)}".strip()
+        else:
             try:
                 text = resultado.notice(ticket, self.hub.profile.limits, self.hub.state_dir, taken=len(PREFIX) + 1)
-            except Exception:       # a ticket written by hand, a file gone: told as before, never lost
-                text = f"{short} Consulta el detalle con `orq ticket show {ticket.id}`."
-        self.add(text, urgent=ticket.state != M.PAUSED_QUOTA)
+            except Exception:       # a ticket written by hand, a file gone: told in short, never lost
+                note = [resultado.quoted(ticket.last_note, 280), resultado.CITED] if ticket.last_note else []
+                text = "\n".join([head, *note, f"Consulta el detalle con `orq ticket show {ticket.id}`."])
+        self.add(text, urgent=ticket.state != M.PAUSED_QUOTA and not self._asks_nothing(ticket))
+
+    def _asks_nothing(self, ticket: M.Ticket) -> bool:
+        """Whether the news of this ticket leaves the Maestro nothing to do, so that it can wait for company. When that
+        cannot be told for sure it is not so: better a turn too many than a Maestro late for what is its own."""
+        try:
+            if ticket.state == M.AWAITING_HUMAN:
+                from .scheduler import pending_notes
+
+                profile = self.hub.profile
+                return (profile.integrate.by == "person" and pleno.active_of(profile) is None
+                        and _approved_clean(ticket) and not pending_notes(self.hub.state_dir, ticket.id))
+            if ticket.state != M.DONE or not ticket.merged_commit:
+                return False
+            note = ticket.last_note
+            if not note.startswith("integrado en") or any(said in note for said in LEFT_TO_DO):
+                return False
+            # every file is read: one that cannot be may be of a ticket that waits for this one
+            box = self.hub.mailbox
+            return not any(ticket.id in other.after and other.state not in M.TERMINAL_STATES
+                           for other in map(box.get, box.ids()))
+        except Exception:
+            return False
 
     def decision_answered(self, decision: M.Decision, answer: str) -> None:
         """The person answered a decision. A permission is answered to the agent that waits, not told here."""
         if decision.kind != "permiso":
-            self.add(f"La persona contestó la decisión {decision.id} («{decision.question}»): {answer}")
+            # an agent may have asked it, or orq rsi with the words of one: only the answer is the person's
+            self.add(f"La persona contestó la decisión {decision.id}: {answer}\nLa pregunta era:\n"
+                     f"{resultado.quoted(decision.question, 400)}\n{resultado.CITED}")
 
     def person_spoke(self) -> None:
-        """What only made sense while the person was silent («carry on where you were») is dropped."""
+        """What only made sense while the person was silent («carry on where you were») is dropped, and what was held
+        (``hold``) no longer is: a /command of theirs does not take the notices along, and they must not stay held."""
         items = self._load(time.time())
         kept = [i for i in items if not (i["unless_person"] and i["state"] is None)]
-        if len(kept) != len(items):
+        held = [i for i in kept if i["held"]]
+        for item in held:
+            item["held"] = False
+        if held or len(kept) != len(items):
             self._items = kept
             self._save()
 
@@ -192,21 +239,24 @@ class Avisos:
         self._drop_over()           # before asking what is due: what is over must not open a turn
         if not self._due(session, now):
             return
-        queued = queued_behind(session)
-        batch = self.take()
+        batch = self.outgoing = self.take()
         if not batch:
             return
         try:
+            # it may start, resume or hand over the session first: only it knows, as it writes the message, which
+            # process takes it and how many turns that one has before (``leaving``)
             await session.send(compose([i["text"] for i in batch]), internal="aviso")
         except asyncio.CancelledError:
-            self.give_back(batch)
+            self.give_back(self._unsent(batch))
             raise
         except Exception as exc:
-            self.failed(batch, str(exc))
+            self.failed(self._unsent(batch), str(exc))
         else:
-            self.sent(batch, getattr(session, "run", None), queued=queued)
+            self.sent(batch, getattr(session, "run", None))
             if session is not getattr(self.hub, "maestro_session", None):
                 self.give_back(batch)       # another took its place meanwhile: that one has not heard them
+        finally:
+            self.outgoing = []
 
     def take(self) -> list[dict]:
         """Everything waiting, oldest first, to go out in one message. Follow with ``sent``, ``failed`` or
@@ -216,18 +266,42 @@ class Avisos:
         self._drop_over()
         batch = [i for i in self._items or [] if i["state"] is None]
         for item in batch:
-            item["state"] = "sending"
+            item["state"], item["run"], item["ahead"] = "sending", None, 0
         return batch
 
-    def sent(self, batch: list[dict], run=None, *, queued: bool = False) -> None:
-        """The process ``run`` took the message; kept until its turn ends."""
+    def leaving(self, batch: list[dict], run, ahead: int) -> None:
+        """The message is about to be written to the process ``run``, which has ``ahead`` turns to end before it. Said
+        before writing, under the session's lock: a turn or a process that ends while it is written counts."""
         for item in batch:
-            item["state"], item["run"], item["queued"] = "sent", run, queued
+            item["state"], item["run"], item["ahead"] = "sending", run, ahead
+
+    def sent(self, batch: list[dict], run=None, *, folded: bool = False) -> None:
+        """The message was written: kept until its turn ends. ``run`` is for what was not ``leaving``. What its process
+        already answered, or lost by ending, stays as that left it. ``folded``: its CLI reads it inside the turn under
+        way, so there is none ahead."""
+        for item in batch:
+            if item["state"] != "sending":
+                continue
+            item["state"], item["run"] = "sent", item["run"] if item["run"] is not None else run
+            if folded:
+                item["ahead"] = 0
+
+    def _unsent(self, batch: list[dict]) -> list[dict]:
+        """Of a delivery that failed, what did not go out: not what was written before the failure."""
+        return [i for i in batch if i["state"] != "sent" and any(i is item for item in self._items or [])]
+
+    def undelivered(self, batch: list[dict], why: str | None = None) -> None:
+        """A message of the person's could not be sent, or was cancelled (``why`` None): the notices that went with it
+        wait again."""
+        if why is None:
+            self.give_back(self._unsent(batch))
+        else:
+            self.failed(self._unsent(batch), why)
 
     def give_back(self, batch: list[dict]) -> None:
         """The message did not go out, through no fault of the Maestro's: it waits as it did."""
         for item in batch:
-            item["state"], item["run"] = None, None
+            item["state"], item["run"], item["ahead"] = None, None, 0
 
     def failed(self, batch: list[dict], why: str) -> None:
         """The message did not reach the Maestro: it waits, and the person reads in the notes what it has not."""
@@ -244,14 +318,15 @@ class Avisos:
     # -- how the turn that carried them ended --------------------------------
 
     def _carried(self, run) -> list[dict]:
-        return [i for i in self._items or [] if i["state"] == "sent" and i["run"] is run]
+        return [i for i in self._items or [] if i["run"] is run
+                and (i["state"] == "sent" or (i["state"] == "sending" and run is not None))]
 
     def _turn_over(self, run) -> list[dict]:
-        """A turn of ``run`` ended. Returns what it carried; what was queued behind it goes with the next one."""
+        """A turn of ``run`` ended. Returns what it carried; what is behind it has one turn less ahead."""
         batch = self._carried(run)
-        over = [i for i in batch if not i["queued"]]
+        over = [i for i in batch if not i["ahead"]]
         for item in batch:
-            item["queued"] = False
+            item["ahead"] = max(0, item["ahead"] - 1)
         return over
 
     def confirmed(self, run=None) -> None:
@@ -284,10 +359,18 @@ class Avisos:
         """The process ``run`` ended without answering what it still had."""
         self.failed(self._carried(run), "su proceso terminó sin contestar")
 
+    def retry(self) -> None:
+        """What kept the Maestro from hearing them is solved (a session that was gone, replaced by a new one): the
+        notices whose delivery failed go now, not after ``MAX_WAIT_S``."""
+        now = time.time()
+        for item in self._items or []:
+            if item["state"] is None and item["told"]:
+                item["due"] = now
+
     def release(self, run=None, *, queued_only: bool = False) -> None:
         """Nobody will hear how ``run`` ends (another Maestro took its place, or none): what it carried waits
         again for whoever comes next."""
-        self.give_back([i for i in self._carried(run) if i["queued"] or not queued_only])
+        self.give_back([i for i in self._carried(run) if i["ahead"] or not queued_only])
 
     def stopped(self, run=None) -> None:
         """The turn was cut on purpose: by the person (what it was reading is delivered, what waited behind it is
@@ -389,7 +472,7 @@ def _notice(text: str, ts: float, now: float, *, urgent: bool, at_once: bool, un
     wait = 0 if at_once or unless_person else (window if urgent else MAX_WAIT_S)
     return {"ts": ts, "text": text, "urgent": urgent, "at_once": at_once, "unless_person": unless_person,
             "decision": decision, "problem": problem, "held": held, "resume": resume, "owed": owed, "cut": False,
-            "due": now + wait, "state": None, "told": False, "run": None, "queued": False}
+            "due": now + wait, "state": None, "told": False, "run": None, "ahead": 0}
 
 
 def _listed(items: list[dict]) -> str:

@@ -7,6 +7,7 @@ import functools
 import json
 import time
 from collections import deque
+from typing import Callable
 
 from rich.text import Text
 from textual import events, on
@@ -14,10 +15,10 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
-from textual.widgets import DataTable, Footer, Input, RichLog, Static
+from textual.widgets import DataTable, Footer, RichLog, Static
 
 from ..config import MaestroSpec, Profile
-from ..core import despues, events as E, locks, memory, models as M, pendientes
+from ..core import acciones, despues, events as E, locks, memory, models as M, pendientes
 from ..core.catalog import ModelChoice, all_choices
 from ..core.events import Ev, shorten
 from ..core.fleet import fmt_tokens
@@ -27,11 +28,15 @@ from ..core.maestro import INIT_PROMPT, MAESTRO_ID, MaestroSession
 from ..core.mailbox import MailboxError, atomic_write_text
 from ..core.scheduler import Scheduler
 from . import render
+from .prompt import PromptBox, Suggestions
 from .schema import AgentCard, SchemaView
 from .screens import (
     NEW_CONVERSATION,
     NO_MAESTRO,
     AgentDetailScreen,
+    AgentPicker,
+    AskScreen,
+    ChooseScreen,
     ConfirmScreen,
     DeliveriesScreen,
     DecisionScreen,
@@ -47,6 +52,8 @@ from .screens import (
 
 #: value of ``resume`` that means "show me the list and let me choose"
 PICK = "?"
+#: goes back to F3 from what was opened there; True: on that same item, since nothing was done with it
+Back = Callable[[bool], None]
 
 def local_server_up() -> bool:
     """True when a local Ollama server answers; looked up through the module so tests can replace it."""
@@ -172,8 +179,16 @@ class OrqApp(App[int]):
                     yield Static(id="detail-title")
                     yield RichLog(id="log", wrap=True, markup=False, max_lines=5000)
                     yield Static(id="typing")
-        yield Input(id="prompt", placeholder="Mensaje al Maestro y Enter.  F1 ayuda · F2 elegir Maestro · F3 te esperan · F7 te toca")
+        panel = Suggestions(id="suggest", markup=False)
+        yield panel
+        yield PromptBox(self.hub.state_dir / "mensaje.json", self._suggested_tickets, panel, id="prompt",
+                        placeholder="Mensaje al Maestro y Enter (Ctrl+J: otra línea).  F1 ayuda · F2 elegir Maestro · F3 te esperan · F7 te toca")
         yield Footer()
+
+    def _suggested_tickets(self) -> list[tuple[str, str]]:
+        """The tickets for the message box, the open ones first and the newest of each before."""
+        tickets = sorted(self._tickets.values(), key=lambda t: (t.state in M.TERMINAL_STATES, -t.created))
+        return [(t.id, t.title) for t in tickets]
 
     def _main(self, selector, expect_type=None):
         """A widget of the main screen, even while a dialog (adopting a project, a decision) is on top:
@@ -216,7 +231,7 @@ class OrqApp(App[int]):
         self._refresh_tickets()
         self._refresh_pendientes()
         self._show_agent(GENERAL)
-        self._main("#prompt", Input).focus()
+        self._main("#prompt", PromptBox).focus()
 
     def _adopt_answered(self, answer: str | None) -> None:
         from ..config import load_profile
@@ -424,7 +439,8 @@ class OrqApp(App[int]):
                         table.update_cell(agent_id, f"c{index}", cell, update_width=index == last)
         self._fleet_cells = {k: [c.plain + str(c.style) for c in cells] for k, cells in rows.items()}
 
-        waiting = len(self.hub.decisions.pending()) + sum(1 for t in self._tickets.values() if t.state in render.NEEDS_HUMAN)
+        waiting = len(self.hub.decisions.pending()) + sum(
+            1 for t in self._tickets.values() if render.needs_person(t) or self._other_lab(t))
         open_tickets = sum(1 for t in self._tickets.values() if t.state not in M.TERMINAL_STATES)
         self._main("#header", Static).update(render.header_text(
             self.profile.name, self.maestro_spec, self.hub.quota, live=len(self.hub.fleet.live()),
@@ -646,10 +662,9 @@ class OrqApp(App[int]):
 
     # -- talking to the Maestro ------------------------------------------
 
-    @on(Input.Submitted, "#prompt")
-    def _submitted(self, event: Input.Submitted) -> None:
+    @on(PromptBox.Submitted, "#prompt")
+    def _submitted(self, event: PromptBox.Submitted) -> None:
         text = event.value.strip()
-        event.input.value = ""
         if not text:
             return
         if text.startswith("/"):
@@ -905,7 +920,7 @@ class OrqApp(App[int]):
     # -- actions ---------------------------------------------------------
 
     def action_focus_prompt(self) -> None:
-        self._main("#prompt", Input).focus()
+        self._main("#prompt", PromptBox).focus()
         if self.detail_mode == "ticket":
             self._show_agent(self.selected)
 
@@ -927,7 +942,7 @@ class OrqApp(App[int]):
         self.orq_view = "table" if self.orq_view == "schema" else "schema"
         self.screen.add_class(f"mode-{self.orq_view}")
         self.profile.save_session(view=self.orq_view)
-        self._main("#prompt", Input).focus()
+        self._main("#prompt", PromptBox).focus()
         if self.orq_view == "schema":
             self._sync_schema()
         else:
@@ -990,16 +1005,68 @@ class OrqApp(App[int]):
         else:
             apply(True)
 
-    def action_inbox(self) -> None:
-        tickets = [t for t in self.hub.mailbox.list() if t.state in render.NEEDS_HUMAN]
-        self.push_screen(InboxScreen(self.hub.decisions.pending(), tickets), self._inbox_picked)
+    def _other_lab(self, ticket: M.Ticket) -> str:
+        """The phone's other reason to be waiting for the person (rc/bridge.py ``_quota_alt``): with the automatic mode
+        off, a ticket paused for days that another laboratory could take. "" when it is not one."""
+        from ..core.autopilot import autopilot
+        from ..core.reassign import quota_suggestion
 
-    def _inbox_picked(self, result) -> None:
+        if ticket.state != M.PAUSED_QUOTA or autopilot(self.hub):
+            return ""
+        found = quota_suggestion(ticket, self.profile, self.hub.quota)
+        return str(found.waiting_for().get("label") or "") if found is not None else ""
+
+    def action_inbox(self) -> None:
+        self._show_inbox()
+
+    def _show_inbox(self, at: str = "", after: list[str] | None = None) -> None:
+        """F3. ``at``: the item to start on. ``after``: coming back from one, those that followed it when it was
+        opened: it starts on the first that is still there, and with nothing left it does not open again."""
+        labels: dict[str, str] = {}
+        tickets = []
+        for ticket in self.hub.mailbox.list():
+            label = self._other_lab(ticket)
+            if label:
+                labels[ticket.id] = label
+            if label or render.needs_person(ticket):
+                tickets.append(ticket)
+        screen = InboxScreen(self.hub.decisions.pending(), tickets, labels=labels)
+        keys = screen.keys()
+        if after is not None:
+            if not keys:
+                self.notify("No te espera nada más.", timeout=4)
+                return
+            at = next((k for k in after if k in keys), keys[-1])
+        screen.at = at
+
+        def picked(result) -> None:
+            if not result:
+                return
+            here = ":".join(result)
+
+            def back(stay: bool = False) -> None:
+                """To the list again: on the next item, or on this same one (``stay``: nothing was done with it)."""
+                if stay and here in keys:
+                    self._show_inbox(after=[here, *keys[keys.index(here) + 1:]])
+                else:
+                    self._show_inbox(after=keys[keys.index(here) + 1:])
+
+            self._inbox_picked(result, back)
+
+        self.push_screen(screen, picked)
+
+    def _back_later(self, back: Back | None, stay: bool = False) -> None:
+        """``back`` once some work ended, unless the person opened something else meanwhile."""
+        if back is not None and self._can_draw() and len(self.screen_stack) == 1:
+            back(stay)
+
+    def _inbox_picked(self, result, back: Back | None = None) -> None:
+        """Open a decision or a ticket. ``back``: how to go back to the list it was picked from, if it was."""
         if not result:
             return
         kind, item_id = result
         if kind == "ticket":
-            self._open_ticket(item_id)
+            self._open_ticket(item_id, back)
             return
         try:
             decision = self.hub.decisions.get(item_id)
@@ -1009,14 +1076,23 @@ class OrqApp(App[int]):
         def answered(answer: str | None) -> None:
             if not answer:
                 return
+            # as with a ticket's dialog: answering is the person's, whoever opened this interface
+            refused = acciones.refused_to(acciones.caller_here(self.profile, self.hub.mailbox.list()))
+            if refused:
+                self._say(refused, severity="error")
+                return
             decision.answer, decision.state = answer, "answered"
             self.hub.decisions.save(decision)
             self.hub.note(f"Decisión {decision.id} contestada: {answer}")
             self.hub.avisos.decision_answered(decision, answer)
+            if back is not None:
+                back(False)
 
         self.push_screen(DecisionScreen(decision), answered)
 
-    def _open_ticket(self, ticket_id: str) -> None:
+    def _open_ticket(self, ticket_id: str, back: Back | None = None) -> None:
+        """A ticket's dialog. ``back``: how to go back to F3, when it was opened from there: after doing something
+        with it, not on Esc, which leaves."""
         try:
             ticket = self.hub.mailbox.get(ticket_id)
         except MailboxError:
@@ -1027,33 +1103,215 @@ class OrqApp(App[int]):
             if not action:
                 return
             if action == "deliveries":
-                self.push_screen(DeliveriesScreen(ticket_id, self.hub.state_dir))
+                # once read, the ticket again: what comes next is deciding on it
+                self.push_screen(DeliveriesScreen(ticket_id, self.hub.state_dir),
+                                 lambda _: self._open_ticket(ticket_id, back))
+                return
+            # everything from here on changes something: only the person may
+            refused = acciones.refused_to(acciones.caller_here(self.profile, self.hub.mailbox.list()))
+            if refused:
+                self._say(refused, severity="error")
                 return
             if action == "integrate_all":
-                self._integrate_all()
+                self._integrate_all(back)
                 return
             if action == "integrate":
                 def confirmed(yes: bool | None) -> None:
                     if yes:
-                        self._spawn(self._request_integration(ticket_id))
+                        self._spawn(self._request_integration(ticket_id, back))
+                    elif yes is False and back is not None:
+                        back(True)
 
                 self._spawn(self._ask_integrate(ticket_id, confirmed))
                 return
             if action == "approve":
-                self._spawn(self._approve(ticket_id))
+                self._spawn(self._approve(ticket_id, back))
+                return
+            if action in ("reassign", "budget", acciones.NOTE, acciones.RESOLVE, acciones.GATES):
+                self._ticket_more(action, ticket_id, back)
                 return
             target = {"requeue": M.QUEUED, "cancel": M.CANCELLED}[action]
             try:
                 self.hub.mailbox.transition(ticket_id, target, {"requeue": "devuelto a la cola",
                                                                 "cancel": "cancelado por la persona"}[action], by="humano")
             except MailboxError as exc:
-                self.notify(str(exc), severity="error")
+                self.notify(str(exc), severity="error", markup=False)
+                if back is not None:
+                    back(True)
                 return
             self._person_moved(ticket_id, target)
+            if back is not None:
+                back(False)
 
         from ..core import deliveries, lote
         self.push_screen(TicketScreen(ticket, delivered=len(deliveries.files_of(self.hub.state_dir, ticket_id)),
                                       waiting=lote.count(self.profile, self.hub.mailbox.list())), acted)
+
+    def _ticket_more(self, action: str, ticket_id: str, back: Back | None) -> None:
+        """The dialog's actions that ask something first. Each does what its ``orq ticket`` command does, with its
+        checks (core/acciones.py). Those that leave the ticket where it was, and Esc, go back to its dialog."""
+        box = self.hub.mailbox
+        try:
+            ticket = box.get(ticket_id)
+        except MailboxError as exc:
+            self._say(str(exc), severity="error")
+            return
+
+        def again() -> None:
+            self._open_ticket(ticket_id, back)
+
+        def moved() -> None:
+            self._person_moved(ticket_id, box.get(ticket_id).state)
+            if back is not None:
+                back(False)
+
+        def attempt(work: Callable[[], str], then: Callable[[], None]) -> None:
+            try:
+                said = work()
+            except MailboxError as exc:
+                self._say(str(exc), severity="error")
+                again()
+                return
+            if said:
+                self._say(said, severity="information")
+            then()
+
+        if action == acciones.NOTE:
+            def noted(text: str | None) -> None:
+                if text is None:
+                    again()
+                    return
+
+                def leave() -> str:
+                    warning = acciones.leave_note(self.profile, box, ticket_id, text)
+                    return f"Nota para {ticket_id}: su autor la lee al acabar su turno, o al volver a la cola. {warning}".strip()
+
+                attempt(leave, again)
+
+            self.push_screen(AskScreen(f"Nota para el autor de {ticket_id}", placeholder="Qué debe saber o cambiar",
+                                       lines=True), noted)
+        elif action == "budget":
+            from ..core import presupuesto
+
+            def raised(text: str | None) -> None:
+                if text is None:
+                    again()
+                    return
+                attempt(lambda: acciones.raise_budget(box, self.profile, ticket_id, text.replace("$", "").replace(",", ".")),
+                        moved)
+
+            self.push_screen(AskScreen(f"Subir el presupuesto de {ticket_id}",
+                                       presupuesto.show(ticket, self.profile.limits), "Presupuesto nuevo, en dólares"),
+                             raised)
+        elif action == acciones.RESOLVE:
+            self._resolve_finding(ticket, attempt, again)
+        elif action == acciones.GATES:
+            self._spawn(self._repeat_gates(ticket_id, back))
+        else:
+            self._ask_reassign(ticket, again, back)
+
+    def _resolve_finding(self, ticket: M.Ticket, attempt, again) -> None:
+        from ..core import review
+
+        def why_for(n: int) -> None:
+            def reasoned(why: str | None) -> None:
+                if why is None:
+                    again()
+                    return
+
+                def resolve() -> str:
+                    item = acciones.resolve(self.hub.mailbox, ticket.id, n, why)
+                    now = self.hub.mailbox.get(ticket.id)
+                    left = [str(i.get("n")) for v in review.round_verdicts(now.verdicts) for i in review.blocking(v)]
+                    return f"{ticket.id}: hallazgo {item['n']} dado por resuelto. " + (
+                        f"Siguen bloqueando: {', '.join(left)}." if left else "Ya no queda ninguno que bloquee la integración.")
+
+                attempt(resolve, again)
+
+            self.push_screen(AskScreen(f"Dar por resuelto el hallazgo {n} de {ticket.id}", labels[str(n)],
+                                       "Por qué no hace falta arreglarlo, con algo que otro pueda comprobar"), reasoned)
+
+        labels = {str(i["n"]): f"{i['n']}. {i.get('severity')} · {i.get('file') or 'sin archivo'}"
+                               + (f":{i['line']}" if i.get("line") else "") + f" · {i.get('problem') or ''}"
+                  for i in acciones.open_findings(ticket)}
+        self.push_screen(ChooseScreen(f"¿Qué hallazgo de {ticket.id} das por resuelto?", list(labels.items())),
+                         lambda n: why_for(int(n)) if n else again())
+
+    async def _repeat_gates(self, ticket_id: str, back: Back | None) -> None:
+        """The same as `orq ticket compuertas` (core/compuertas.py). It asks git: out of the interface's thread."""
+        from ..core import caller, compuertas
+        from ..core.scheduler import claimed_elsewhere
+
+        mine = set(self.scheduler.active)
+        try:
+            said = await asyncio.to_thread(lambda: compuertas.request(
+                self.profile, self.hub.mailbox, ticket_id, caller=caller.PERSON, by=caller.PERSON,
+                busy=mine | claimed_elsewhere(self.profile.state_dir)))
+        except MailboxError as exc:
+            self._say(str(exc), severity="error")
+            self._back_later(back, stay=True)
+            return
+        self.hub.note(said)
+        self._person_moved(ticket_id, self.hub.mailbox.get(ticket_id).state)
+        self._back_later(back)
+
+    def _ask_reassign(self, ticket: M.Ticket, again: Callable[[], None], back: Back | None) -> None:
+        """Whose engine, which one and why; then `orq ticket reasignar` (core/reassign.py)."""
+        reviewers = ", ".join(r.label() for r in ticket.reviews) or "ninguno"
+        words = {"author": f"El autor (ahora: {ticket.author.label() if ticket.author else 'nadie'})",
+                 "reviewer": f"El revisor (ahora: {reviewers})"
+                             + ("; el que elijas sustituye a todos" if len(ticket.reviews) > 1 else "")}
+
+        def pick(role: str | None) -> None:
+            if role is None:
+                again()
+                return
+            now = ticket.author if role == "author" else next(iter(ticket.reviews), None)
+            spec = MaestroSpec(engine=now.engine, model=now.model, effort=now.effort) if now is not None else None
+            what = "autor" if role == "author" else "revisor"
+
+            def chosen(new: MaestroSpec | None) -> None:
+                if new is None:
+                    again()
+                    return
+                self.push_screen(
+                    AskScreen(f"{ticket.id}: nuevo {what}, {new.label()}", placeholder="Motivo (opcional)", optional=True),
+                    lambda why: again() if why is None else self._spawn(self._reassign(ticket.id, role, new, why, back)))
+
+            async def show() -> None:
+                if self._choices is None:
+                    self._choices = await all_choices()
+                self.push_screen(AgentPicker(f"Elige el {what} de {ticket.id}", self._choices, self.hub.quota, spec,
+                                             self.profile.confirm_models), chosen)
+
+            self._spawn(show())
+
+        self.push_screen(ChooseScreen(f"Reasignar {ticket.id}: ¿a quién cambias?",
+                                      [(role, words[role]) for role in acciones.reassign_roles(ticket)]), pick)
+
+    async def _reassign(self, ticket_id: str, role: str, new: MaestroSpec, why: str, back: Back | None) -> None:
+        from ..core import catalog, reassign as R
+
+        def engines() -> tuple[set[str], set[str] | None]:
+            # as the command: a reviewer orq picks by itself has to have a session on this computer
+            out = catalog.signed_out(catalog.SIGN_IN)
+            return out, (set(catalog.installed_quota_engines()) - out if out else None)
+
+        no_session, usable = await asyncio.to_thread(engines)
+        try:
+            done = R.reassign(self.profile, self.hub.mailbox, ticket_id, new.label() if role == "author" else None,
+                              reviews=[new.label()] if role == "reviewer" else None, motivo=why, by="humano",
+                              hub=self.hub, scheduler=self.scheduler, installed_engines=usable)
+        except (R.ReassignError, MailboxError) as exc:
+            self._say(str(exc), severity="error")
+            self._back_later(back, stay=True)
+            return
+        self.hub.note(done.summary + (f" {done.warning}" if done.warning else ""))
+        if new.engine in no_session:
+            self._say(f"{new.engine} está sin sesión en este ordenador y {ticket_id} fallará así: inicia sesión con "
+                      f"{catalog.SIGN_IN[new.engine]}.")
+        self._person_moved(ticket_id, done.ticket.state)
+        self._back_later(back)
 
     def _person_moved(self, ticket_id: str, state: str) -> None:
         self._states[ticket_id] = state           # the user did this: no need to announce it back
@@ -1065,7 +1323,7 @@ class OrqApp(App[int]):
         if self._can_draw():
             self.notify(text, severity=severity, markup=False, timeout=12)
 
-    async def _approve(self, ticket_id: str) -> None:
+    async def _approve(self, ticket_id: str, back: Back | None = None) -> None:
         """The same as `orq ticket approve` (core/aprobar.py): work not integrated yet is not closed, and it says so.
         What git has to say is asked out of the interface's thread."""
         from ..core import aprobar
@@ -1076,12 +1334,14 @@ class OrqApp(App[int]):
             done = aprobar.approve(self.profile, box, ticket_id, "aprobado por la persona", by="humano", left_out=left_out)
         except (aprobar.Refused, MailboxError) as exc:
             self._say(str(exc), severity="error")
+            self._back_later(back, stay=True)
             return
         self._person_moved(ticket_id, box.get(ticket_id).state)
         if not done.closed:
             self._say(done.text)
+        self._back_later(back)
 
-    async def _request_integration(self, ticket_id: str) -> None:
+    async def _request_integration(self, ticket_id: str, back: Back | None = None) -> None:
         """The same checks as `orq ticket integrate`, on the ticket as it is now: it may have moved while the dialogs
         were open. Out of the interface's thread: the early look may run the project's commit-msg hook."""
         from ..core import aprobar, integrate
@@ -1090,8 +1350,10 @@ class OrqApp(App[int]):
             await asyncio.to_thread(integrate.request, self.profile, aprobar.Unmoved(self.hub.mailbox), ticket_id)
         except (integrate.Stop, MailboxError) as exc:
             self._say(str(exc))
+            self._back_later(back, stay=True)
             return
         self.hub.note(f"{ticket_id}: integración pedida; orq fusiona, pasa las compuertas y no hace push.")
+        self._back_later(back)
 
     async def _ask_integrate(self, ticket_id: str, confirmed) -> None:
         """The question before integrating one ticket, with what it should know first (core/lote.py): it never stops
@@ -1104,10 +1366,10 @@ class OrqApp(App[int]):
         self.push_screen(ConfirmScreen(f"¿Integrar {ticket_id} en {target}? Un commit, sus compuertas y sin push."
                                        + warned, yes="Sí, integrar", no="No"), confirmed)
 
-    def _integrate_all(self) -> None:
-        self._spawn(self._integrate_all_async())
+    def _integrate_all(self, back: Back | None = None) -> None:
+        self._spawn(self._integrate_all_async(back))
 
-    async def _integrate_all_async(self) -> None:
+    async def _integrate_all_async(self, back: Back | None = None) -> None:
         """«Integrar todos»: the plan in the question, and on a yes the batch asked for as `orq ticket integrate --todos`
         does (core/lote.py). If the plan changed while the question was open (another ticket, another order or another
         commit), nothing is asked for. The plan is worked out, and the batch asked for, out of the interface's thread."""
@@ -1125,6 +1387,7 @@ class OrqApp(App[int]):
         text = "\n".join(shown.lines())
         if shown.problem or not shown.places:
             self.notify(text, severity="warning", markup=False, timeout=15)
+            self._back_later(back, stay=True)
             return
 
         def check_and_ask() -> tuple[lote.Plan, tuple[str, list[str], str] | None]:
@@ -1150,9 +1413,15 @@ class OrqApp(App[int]):
             if stopped:
                 self._say(f"No se pidió el resto: {stopped}")
 
+        async def ask_and_back() -> None:
+            await ask()
+            self._back_later(back, stay=True)   # on this one if it is still there
+
         def confirmed(yes: bool | None) -> None:
             if yes:
-                self._spawn(ask())
+                self._spawn(ask_and_back())
+            elif yes is False and back is not None:
+                back(True)
 
         self.push_screen(ConfirmScreen(f"¿Integrar todos en este orden? Cada uno, un commit con sus compuertas; si uno "
                                        f"no se integra, los que quedan no se intentan.\n\n{text}",
@@ -1206,6 +1475,7 @@ class OrqApp(App[int]):
                 pass
         for task in list(self.scheduler.active.values()):
             task.cancel()
+        self.scheduler.leave_queue()    # nobody looks at the queue from here on: why each one waits is not kept
         self.hub.avisos.close()         # before the Maestro closes: what it has not heard goes to the notes
         if self.maestro is not None:
             try:

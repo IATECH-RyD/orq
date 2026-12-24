@@ -820,7 +820,10 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 steps.mark("cleanup", "ok", kept)
         if push:
             steps.run("publish")
-        published = await _publish(root, spec, target, hub, push=push, pleno_id=ticket.merge_pleno, ticket_id=ticket_id)
+        # where the branch is once its closing steps passed (its closing agent may have added a commit)
+        done = await gitops.rev_parse(root, f"refs/heads/{target}") if push else None
+        published = await _publish(root, spec, target, hub, push=push, pleno_id=ticket.merge_pleno, ticket_id=ticket_id,
+                                   commit=done or "")
         steps.finish()
         sched._move(ticket_id, M.DONE, f"integrado en {target} como {short}{closing}. {published}"
                                        + (f". Aviso: {kept}" if kept else ""))
@@ -861,10 +864,12 @@ def _filled(brief: str, ticket_id: str, commit: str) -> str:
 
 
 async def _publish(root: Path, spec, target: str, hub, push: bool | None = None, pleno_id: str | None = None,
-                   ticket_id: str = "") -> str:
+                   ticket_id: str = "", commit: str = "") -> str:
     """Push the target branch if the project asks for it (or the integration was asked with ``--publicar``).
     Returns what to tell the person. Never forces, and never fails the integration: the work is already in the
-    branch. A push asked for with full power is written in its trail first; if it cannot be, there is no push."""
+    branch. A push asked for with full power is written in its trail first; if it cannot be, there is no push.
+    ``commit``: the one that was checked, and the only one that goes out: the branch may move on meanwhile. Whoever
+    checks something first gives it (an integration, core/publicar.py); without it, the branch as it is."""
     if not (spec.push if push is None else push):
         return "orq no hace push: publícalo con `git push` cuando quieras"
     remote = spec.remote or "origin"
@@ -884,7 +889,8 @@ async def _publish(root: Path, spec, target: str, hub, push: bool | None = None,
             hub.note(f"no se publicó {target}: {exc}")
             return f"NO se publicó: {exc}. Hazlo con `git push {remote} {target}`"
     try:
-        code, out, err = await gitops.git(root, "push", remote, f"refs/heads/{target}:refs/heads/{target}", timeout=300)
+        code, out, err = await gitops.git(root, "push", remote, f"{commit or f'refs/heads/{target}'}:refs/heads/{target}",
+                                         timeout=300)
     except (gitops.GitError, OSError) as exc:
         code, out, err = 1, "", str(exc)
     if code == 0:

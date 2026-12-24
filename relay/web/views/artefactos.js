@@ -14,11 +14,14 @@ import { emptyState, button, toast } from '../ui.js';
 import { fileRoute, baseName } from './ticket.js';
 
 /** What the search and the filters were, kept while the app is open: going back finds them as they were. */
-const memo = { query: '', origin: 'all', kind: 'all' };
+const memo = { query: '', origin: 'all', kind: 'all', limit: 0 };
 /** The search waits this long after the last key before it draws again (typing fast draws once). */
 const SEARCH_WAIT_MS = 150;
 /** The cards drawn at a time: past them, «Ver más» draws as many again. */
 export const CARDS_PAGE = 60;
+
+/** The files the list shows with its search and filters as they are: what the viewer goes through, one by one. */
+export const listed = () => (S.index && S.index.sid === S.sid ? filterRows(S.index.rows, memo) : []);
 
 // -- the index, kept --------------------------------------------------------------------------------------------
 
@@ -162,12 +165,13 @@ export function mount(root, ctx) {
   let alive = true;
   let loading = false;
   let failed = '';
-  let limit = CARDS_PAGE;
+  // as many cards as there were: coming back from one of them, the list is as long as it was, and in its place
+  memo.limit = Math.max(memo.limit, CARDS_PAGE);
   let typing = 0;
   /** Draw again from the first cards: the search or a filter changed. */
   const repaint = () => {
     clearTimeout(typing);
-    limit = CARDS_PAGE;
+    memo.limit = CARDS_PAGE;
     paint();
   };
 
@@ -258,14 +262,14 @@ export function mount(root, ctx) {
     }
     // a day's count is of all its cards, also those past the page
     const perDay = new Map(byDay(shown).map((day) => [day.label, day.cards.length]));
-    for (const day of byDay(shown.slice(0, limit))) {
+    for (const day of byDay(shown.slice(0, memo.limit))) {
       list.append(h('section', { class: 'af-day' },
         h('h2', { class: 'af-day-t' }, h('span', { text: day.label }), h('span', { class: 'af-day-n', text: String(perDay.get(day.label) || day.cards.length) })),
         h('div', { class: 'af-grid' }, day.cards.map((c) => card(c, seen)))));
     }
-    if (shown.length > limit) {
-      list.append(h('div', { class: 'af-more' }, button(`Ver más (${limit} de ${shown.length})`, { iconName: 'down', onClick: () => {
-        limit += CARDS_PAGE;
+    if (shown.length > memo.limit) {
+      list.append(h('div', { class: 'af-more' }, button(`Ver más (${memo.limit} de ${shown.length})`, { iconName: 'down', onClick: () => {
+        memo.limit += CARDS_PAGE;
         paint();
       } })));
     }

@@ -17,3 +17,4 @@ import "./web-md.test.ts";
 import "./web-auditoria.test.ts";
 import "./web-telefono.test.ts";
 import "./web-actividad.test.ts";
+import "./web-foto.test.ts";

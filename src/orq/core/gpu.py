@@ -17,6 +17,10 @@ Three things decide it:
   person running Unity said it would stay idle, and lets local work in anyway.
 - **Free memory**: if other programs hold so much of the card that a local model would not fit.
 
+Reading the machine launches ``nvidia-smi`` and walks the process list. While nothing local runs, holds the card or
+waits for it (``set_idle``), ``state()`` answers with what it read in the last ``IDLE_EVERY_S``; whoever is about
+to use the card goes through ``can_use``, which always reads it again.
+
 Nothing here kills anything or waits: callers decide.
 """
 
@@ -37,9 +41,12 @@ from .. import paths
 GPU_ENGINES = ("ollama", "comfy")
 #: holder name orq uses for its own local runs
 ORQ = "orq"
+#: how often the card is read while nothing local wants it
+IDLE_EVERY_S = 60.0
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 _cache: dict[str, tuple[float, object]] = {}
+_idle = False
 
 
 def lease_file() -> Path:
@@ -144,6 +151,13 @@ def clear_cache() -> None:
     _cache.clear()
 
 
+def set_idle(idle: bool) -> None:
+    """Said by whoever knows the queue (``Hub.gpu_watch``): nothing local runs or waits for the card here. A
+    reservation or a request for the card, from anyone, is seen by ``state`` itself."""
+    global _idle
+    _idle = idle
+
+
 def read_card() -> tuple[int | None, int | None, int | None]:
     """(MB used, MB total, % utilisation) of the first NVIDIA card, or Nones."""
     def compute():
@@ -168,12 +182,17 @@ def _processes() -> list[tuple[int, str, str]]:
     except ImportError:
         return []
     out = []
-    for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
-        info = proc.info
-        name = (info.get("name") or "").lower()
+    # only the names of all of them: path and arguments are asked of the few that matter, they cost much more
+    for proc in psutil.process_iter(["name"]):
+        called = proc.info.get("name") or ""
+        name = called.lower()
         if not name.startswith("unity") and name not in _watched_names():
             continue
-        out.append((info["pid"], info.get("exe") or info.get("name") or "", " ".join(info.get("cmdline") or [])))
+        try:
+            info = proc.as_dict(["exe", "cmdline"])
+        except psutil.NoSuchProcess:
+            continue
+        out.append((proc.pid, info.get("exe") or called, " ".join(info.get("cmdline") or [])))
     return out
 
 
@@ -309,17 +328,27 @@ def pending_requests(except_holder: str | None = None) -> dict[str, dict]:
 
 # -- the decision --------------------------------------------------------------
 
-def state() -> GpuState:
-    used, total, util = read_card()
-    found = find_blockers()
-    return GpuState(lease=read_lease(), blockers=[b for b in found if b.graphics],
+def _measure() -> tuple:
+    return read_card(), find_blockers(), loaded_local_models()
+
+
+def state(fresh: bool = False) -> GpuState:
+    """Who has the card. ``fresh``: read it now, also while idle (``set_idle``). The reservation is always read."""
+    lease = read_lease()
+    if fresh or not _idle or lease is not None or pending_requests():
+        reading = _measure()
+        _cache["state"] = (time.monotonic(), reading)
+    else:
+        reading = _cached("state", IDLE_EVERY_S, _measure)
+    (used, total, util), found, loaded = reading
+    return GpuState(lease=lease, blockers=[b for b in found if b.graphics],
                     idle=[b for b in found if not b.graphics], used_mb=used, total_mb=total,
-                    utilization=util, loaded=loaded_local_models())
+                    utilization=util, loaded=loaded)
 
 
 def can_use(holder: str = ORQ, need_mb: int = 0, current: GpuState | None = None) -> tuple[bool, str]:
     """Whether ``holder`` may start local work on the card now, and if not, why not."""
-    s = current or state()
+    s = current or state(fresh=True)
     lease = s.lease
     if lease is not None and lease.holder != holder:
         return False, "la tarjeta está reservada por " + lease.describe()

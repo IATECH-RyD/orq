@@ -2,7 +2,7 @@
 // draws the header, the banner and the bottom bar, and routes the hash to a view.
 
 import { h, icon, clear, nova, wordmark, setText, fmtAgo, fmtWhen, plainWords } from './dom.js';
-import { S, on, emit, setPhase, setSid, session, online, waitingCount, liveAgents } from './state.js';
+import { S, on, emit, setPhase, setSid, session, online, waitingCount, waitingTabLabel, liveAgents } from './state.js';
 import * as keys from './keys.js';
 import { createNet } from './net.js';
 import * as native from './native.js';
@@ -14,6 +14,7 @@ import { createPush } from './push.js';
 import { labColor } from './labs.js';
 import './nova.js';      // the nova's halo follows the store from here on
 import { offerGuide } from './guia.js';
+import { createTrail } from './historia.js';
 import { phaseScreen } from './views/estado.js';
 import * as inicio from './views/inicio.js';
 import * as conversacion from './views/conversacion.js';
@@ -75,8 +76,8 @@ let net = null;
 let current = null;          // {name, params, key, api}
 let blocked = false;         // a phase screen is up instead of a view
 let lastTab = 'esquema';
-let forward = false;         // the next route change was asked for from inside the app
-let depth = 0;               // how many in-app steps back there are
+const trail = createTrail(window.history);      // where the person is in the app's history (historia.js)
+let leaving = 0;             // when a step back was asked for that has not arrived yet
 let installEvent = null;
 let preferSid = '';
 const scrolls = new Map();
@@ -93,6 +94,12 @@ const ctx = {
   hasDevice: false,
   offer: null,       // a pairing code waiting for the person to say where it goes: {app, door, accept}
   go,
+  swap,
+  back: goBack,
+  /** The view this screen was opened from ('' if it is the first one): a step back leaves there. */
+  get under() {
+    return trail.under;
+  },
   setTitle(title, sub) {
     if (title && title !== 'orq') setText(el.topT, title);
     else if (!el.topT.querySelector('.nova-word')) clear(el.topT).append(...wordmark());
@@ -202,20 +209,31 @@ const hashOf = (name, params = []) => '#view=' + [name, ...params.map(encodeURIC
 function go(name, ...params) {
   const target = hashOf(name, params);
   if (target === location.hash) return;
-  forward = true;
   location.hash = target;
 }
 
-function goBack(fallback) {
-  if (depth > 0) history.back();
-  else {
-    forward = true;
-    location.replace(hashOf(fallback));
-  }
+/** Another screen in the place of this one, in the same entry of the history (from an artefact to the next). */
+function swap(name, ...params) {
+  trail.swap(hashOf(name, params));
+  route();
 }
 
-function route() {
+/** One step back in the app: what «Volver» does, and the same Android's back button and the browser's do. */
+function goBack(fallback) {
+  if (trail.at > 0) {
+    // the step takes a moment to arrive: a second touch meanwhile must not leave two screens
+    if (Date.now() - leaving < 600) return;
+    const asked = leaving = Date.now();
+    history.back();
+    // and if the browser had nothing below after all, the screen above this one is shown in its place
+    setTimeout(() => leaving === asked && swap(fallback), 1000);
+  } else swap(fallback);
+}
+
+/** Draw the screen the address names. `again`: the same one, after a phase screen was in front of it. */
+function route({ again = false } = {}) {
   closeSheet();
+  leaving = 0;
   const parsed = parseHash();
   if (parsed.sid) {
     // a link only chooses among the sessions this phone already has: it never points it at another one
@@ -224,6 +242,9 @@ function route() {
   }
   if (parsed.rewrite) history.replaceState(history.state, '', location.pathname + location.search + hashOf(parsed.name, parsed.params));
   const key = hashOf(parsed.name, parsed.params);
+  const how = trail.arrive(parsed.name);
+  const up = VIEWS[parsed.name].up;
+  if (how === 'first' && trail.at === 0 && up) trail.ground(hashOf(up), up, key);
   if (current && current.key === key && !blocked) return;
   if (current) {
     scrolls.set(current.key, el.view.scrollTop);
@@ -233,8 +254,6 @@ function route() {
       console.error(err);
     }
   }
-  if (forward) depth += 1;
-  else depth = Math.max(0, depth - 1);
   const screen = phaseScreen(ctx);
   // The list of sessions stays reachable with nothing to show: it is how to leave a PC that is off.
   const pass = parsed.name === 'sesiones' && S.phase === 'ready' && S.link === 'open' && S.sessions.length > 0;
@@ -244,7 +263,6 @@ function route() {
     current = null;
     el.view.append(screen);
     chrome(null);
-    forward = false;
     return;
   }
   blocked = false;
@@ -253,7 +271,7 @@ function route() {
   current = { name: parsed.name, params: parsed.params, key, api: null };
   chrome(spec);
   el.view.className = 'view v-' + parsed.name + (spec.flush ? ' flush' : '');
-  const holder = h('div', { class: 'page' + (forward ? ' in' : '') });
+  const holder = h('div', { class: 'page' + (again || how === 'new' || how === 'first' ? ' in' : '') });
   el.view.append(holder);
   try {
     current.api = spec.mount(holder, ctx, parsed.params) || {};
@@ -261,9 +279,8 @@ function route() {
     console.error(err);
     holder.append(h('p', { class: 'inline-warn', text: 'Esta pantalla no se pudo dibujar: ' + (err && err.message) }));
   }
-  const top = forward ? 0 : scrolls.get(key) || 0;
-  if (!spec.keeps) el.view.scrollTop = top;
-  forward = false;
+  // a step in the history finds its screen where it was; what is opened starts at its top
+  if (!spec.keeps) el.view.scrollTop = how === 'back' || how === 'forward' ? scrolls.get(key) || 0 : 0;
   tickAges();
 }
 
@@ -296,9 +313,7 @@ function gate() {
   } else if (blocked || !current) {
     blocked = false;
     current = null;
-    forward = true;
-    depth = Math.max(0, depth - 1);
-    route();
+    route({ again: true });
   }
 }
 
@@ -357,6 +372,8 @@ function status() {
   clear(el.topR).append(h('i', { class: 'dot' }), h('span', { text }));
   el.topR.className = 'top-r ' + cls;
   const count = waitingCount();
+  const waitTab = tabEls.get('esperan');
+  if (waitTab) waitTab.setAttribute('aria-label', waitingTabLabel(count));
   if (badge) {
     badge.hidden = !count;
     setText(badge, count > 9 ? '9+' : String(count));
@@ -444,11 +461,11 @@ function notice(m) {
   toast(text, { kind: 'info', action: { label: 'Abrir', run: open }, ms: seconds * 1000 });
 }
 
-window.addEventListener('hashchange', route);
-// A link followed inside the app is a step forward: the screen opens at its top and Back returns here.
+window.addEventListener('hashchange', () => route());
+// A link to the screen that is already up goes nowhere: the browser would only wipe this entry's mark (historia.js).
 document.addEventListener('click', (event) => {
   const link = event.target instanceof Element ? event.target.closest('a[href^="#"]') : null;
-  if (link && link.getAttribute('href') !== location.hash) forward = true;
+  if (link && link.getAttribute('href') === location.hash) event.preventDefault();
 });
 window.addEventListener('beforeinstallprompt', (event) => {
   event.preventDefault();
@@ -483,10 +500,7 @@ async function registerWorker() {
     registration.update().catch(() => {});      // a new version of the app shows on the next opening, not days later
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = event.data || {};
-      if (data.t === 'open' && typeof data.hash === 'string' && data.hash.startsWith('#')) {
-        forward = true;
-        location.hash = data.hash;
-      }
+      if (data.t === 'open' && typeof data.hash === 'string' && data.hash.startsWith('#')) location.hash = data.hash;
     });
   } catch (err) {
     console.warn('[orq] sin service worker', err);

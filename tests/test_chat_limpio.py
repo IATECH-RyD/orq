@@ -157,7 +157,7 @@ def test_hours_of_orders_do_not_push_the_messages_out_of_the_picture(repo):
 def test_what_counts_as_a_message_is_what_the_chat_shows(repo):
     talk = Talk(repo)
     first = talk.me("el que ya no cabe")
-    said = [talk.maestro(f"mensaje {k}") for k in range(MESSAGES_KEPT - 1)]
+    said = [talk.maestro(f"mensaje {k}") for k in range(MESSAGES_KEPT - 2)]     # with the card and the next, sixty
     card = talk.write(E.STATUS, {"orq": True, "artifact": {"id": "A-001", "version": 1, "name": "x.md"}}, "orq")
     mixed = talk.maestro(f"{REGISTRO} anotado\nPara ti.")
     for _ in range(10):

@@ -9,16 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import deliver_notices, fake_argv
+from conftest import deliver_notices, fake_argv, git
 
 from orq import cli
 from orq.config import MaestroSpec, load_profile
-from orq.core import avisos, deliveries, events as E, locks, maestro_permits, models as M, resultado
+from orq.core import avisos, deliveries, events as E, locks, maestro_permits, models as M, pleno, resultado
 from orq.core.events import Ev
 from orq.core.hub import Hub, LaunchRefused
 from orq.core.maestro import MAESTRO_ID, MaestroSession
-from orq.core.models import Decision, Ticket
-from orq.core.scheduler import Scheduler
+from orq.core.models import AgentReq, Decision, ReviewReq, Ticket
+from orq.core.scheduler import Scheduler, leave_note
 from orq.rc.session import Session
 
 SRC = Path(__file__).parent.parent / "src" / "orq"
@@ -45,12 +45,14 @@ class Maestro:
         assert internal == "aviso"
         if self.refuse:
             raise LaunchRefused(self.refuse)
+        self.hub.avisos.leaving(self.hub.avisos.outgoing, self.run, int(self.busy and not self.folds_mid_turn))
         self.sent.append(text)
 
 
 def _hub(repo) -> tuple[Hub, Maestro]:
     hub = Hub(load_profile(repo))
     hub.maestro_session = maestro = Maestro()
+    maestro.hub = hub
     return hub, maestro
 
 
@@ -233,6 +235,32 @@ async def test_a_turn_that_fails_for_quota_delivers_nothing_and_nothing_else_is_
     await deliver_notices(hub, after=LATE)
     await session.run.wait_turn()
     assert len(_received(log)) == 2 and _order(_received(log)[1], "Salud: algo va mal", "otro urgente")
+    await session.close()
+
+
+@pytest.mark.parametrize("order", ["/plan ordena esto", "/goal acaba esto"])
+async def test_an_order_of_the_person_after_a_quota_cut_frees_what_was_held(repo, tmp_path, monkeypatch, order):
+    hub, session, log = _claude(repo, tmp_path, monkeypatch, "quota")
+    hub.avisos.add("algo pasó")
+    await deliver_notices(hub)
+    await session.run.wait_turn()                               # only orq opened it and nothing is open: held
+    assert session.quota_cut and [i["held"] for i in hub.avisos._items] == [True]
+    await session.interrupt()
+    hub.argv_factory = fake_argv({"*": "ok"})
+    await session.send(order)
+    await session.run.wait_turn()
+    assert not session.quota_cut and [i["held"] for i in hub.avisos._items] == [False]
+    assert not any(e["held"] for e in json.loads((hub.state_dir / avisos.FILE).read_text(encoding="utf-8")))
+    assert "algo pasó" not in _received(log)[-1]                # the order opens its message
+
+    hub.avisos.add("cerrojo libre", urgent=False)
+    before = len(_received(log))
+    await deliver_notices(hub, after=60)
+    assert len(_received(log)) == before                        # informative: in its time, not before
+    await deliver_notices(hub, after=LATE)
+    await session.run.wait_turn()
+    assert len(_received(log)) == before + 1 and _order(_received(log)[-1], "algo pasó", "cerrojo libre")
+    assert not hub.avisos._items
     await session.close()
 
 
@@ -596,3 +624,150 @@ async def test_an_attachment_is_never_named_as_the_report_of_the_author(repo):
         path.write_text("x", encoding="utf-8")
     text = await _told(hub, maestro, _settled(hub, M.AWAITING_HUMAN, delivery="veredicto.md"))
     assert f"informe del autor: {report}" in text and "ORDEN" not in text
+
+
+# -- news that leaves the Maestro nothing to do waits for company (T-105) -----------------
+
+COMMIT = "a" * 40
+
+
+def _ok(findings: tuple = (), **changes) -> dict:
+    return {"reviewer": "agy:gemini-4-neon", "mode": "blind_audit", "round": 0, "verdict": "APPROVE",
+            "commit": COMMIT, "findings": len(findings), "items": list(findings), **changes}
+
+
+def _moved(hub: Hub, tid: str, *states: tuple[str, str], **fields) -> Ticket:
+    hub.mailbox.create(Ticket(id=tid, title=f"trabajo {tid}", created_by="maestro", delivered_commit=COMMIT,
+                              **{"kind": "implement", "verdicts": [_ok()], **fields}))
+    ticket = hub.mailbox.get(tid)
+    for state, note in states:
+        ticket.state = state
+        ticket.history.append(M.HistoryItem(state=state, by="orq", note=note))
+    return hub.mailbox.save(ticket)
+
+
+APPROVED = ((M.REVIEW, ""), (M.AWAITING_HUMAN, "listo para que lo revises"))
+DONE = ((M.MERGING, "integrando"), (M.DONE, "integrado en main como abc1234. orq no hace push"))
+
+
+def _urgency(hub: Hub, ticket: Ticket) -> bool:
+    hub.avisos.ticket_settled(ticket)
+    return hub.avisos._items[-1]["urgent"]
+
+
+async def test_an_approval_for_the_person_and_an_integration_nobody_waits_for_travel_together(repo):
+    hub, maestro = _hub(repo)
+    # a dependent already closed or cancelled is not in the queue
+    hub.mailbox.create(Ticket(id="T-009", title="ya no", after=["T-002"], state=M.CANCELLED))
+    assert not _urgency(hub, _moved(hub, "T-001", *APPROVED))
+    assert not _urgency(hub, _moved(hub, "T-002", *DONE, merged_commit=COMMIT))
+    await deliver_notices(hub)                                          # past the window of the urgent ones
+    await deliver_notices(hub, after=avisos.MAX_WAIT_S - 60)
+    assert maestro.sent == []
+    await deliver_notices(hub, after=LATE)
+    [text] = maestro.sent
+    assert _order(text, "T-001", "T-002") and text.count("[aviso de orq]") == 1
+
+
+async def test_what_waited_goes_with_the_next_urgent_one(repo):
+    hub, maestro = _hub(repo)
+    assert not _urgency(hub, _moved(hub, "T-001", *APPROVED))
+    hub.avisos.add("Salud: algo va mal")
+    await deliver_notices(hub)
+    [text] = maestro.sent
+    assert _order(text, "T-001", "Salud: algo va mal")
+
+
+async def test_only_its_gates_repeated_on_an_approved_one_still_asks_nothing(repo):
+    hub, _ = _hub(repo)
+    ticket = _moved(hub, "T-001", (M.GATE, ""), APPROVED[1])
+    assert not _urgency(hub, ticket)
+
+
+@pytest.mark.parametrize("states, fields", [
+    (((M.REVIEW, ""), (M.ESCALATED, "no converge")), {}),
+    (((M.AUTHORING, ""), (M.FAILED, "el autor no arrancó")), {}),
+    (APPROVED, {"kind": "research"}),                                                   # a read-only report
+    (APPROVED, {"kind": "spec_review"}),
+    (APPROVED, {"verdicts": []}),                                                       # nobody reviewed it
+    (APPROVED, {"verdicts": [_ok(({"n": 1, "severity": "minor"},))]}),
+    (APPROVED, {"verdicts": [_ok(({"n": 1, "severity": "major"},))]}),
+    (APPROVED, {"verdicts": [_ok(verdict="REQUEST_CHANGES")]}),
+    (APPROVED, {"verdicts": [_ok(commit="b" * 40)]}),                                   # not what was handed over
+    (APPROVED, {"round": 1}),                                                           # an earlier round's approval
+    (APPROVED, {"reviews": [ReviewReq(engine="agy", model="gemini-4-argon")]}),         # one has not approved
+    (((M.MERGING, ""), (M.AWAITING_HUMAN, "no se integró: falló la compuerta")), {}),
+    (((M.MERGING, ""), (M.AWAITING_HUMAN, "integrado en main como abc, pero falló el cierre")),
+     {"merged_commit": COMMIT}),
+    (DONE, {}),                                                                         # closed, nothing integrated
+    (((M.AWAITING_HUMAN, ""), (M.DONE, "cerrado")), {"merged_commit": COMMIT}),
+    (((M.MERGING, ""), (M.DONE, "integrado en main como abc. NO se pudo publicar en origin (x)")),
+     {"merged_commit": COMMIT}),
+    (((M.MERGING, ""), (M.DONE, "integrado en main como abc (el agente de cierre no terminó: x). Publicado")),
+     {"merged_commit": COMMIT}),
+    (((M.MERGING, ""), (M.DONE, "integrado en main como abc. Publicado. Aviso: la carpeta sigue")),
+     {"merged_commit": COMMIT}),
+])
+async def test_what_may_ask_something_of_the_maestro_stays_urgent(repo, states, fields):
+    hub, _ = _hub(repo)
+    assert _urgency(hub, _moved(hub, "T-001", *states, **fields))
+
+
+@pytest.mark.parametrize("who", ["poder pleno", "integra el Maestro"])
+async def test_an_approval_the_maestro_can_integrate_is_urgent(repo, who):
+    hub, _ = _hub(repo)
+    if who == "poder pleno":
+        pleno.turn_on(hub.state_dir, by="humano", hours=1, objective="cerrar la tanda")
+    else:
+        hub.profile.integrate.by = "maestro"
+    assert _urgency(hub, _moved(hub, "T-001", *APPROVED))
+
+
+async def test_an_integration_another_ticket_waits_for_is_urgent(repo):
+    hub, _ = _hub(repo)
+    hub.mailbox.create(Ticket(id="T-002", title="va después", after=["T-001"]))
+    assert _urgency(hub, _moved(hub, "T-001", *DONE, merged_commit=COMMIT))
+
+
+async def test_a_ticket_file_that_cannot_be_read_leaves_the_integration_urgent(repo):
+    hub, _ = _hub(repo)
+    ticket = _moved(hub, "T-001", *DONE, merged_commit=COMMIT)
+    _moved(hub, "T-002", *APPROVED)
+    hub.mailbox._path("T-002").write_text("{", encoding="utf-8")
+    assert _urgency(hub, ticket)
+
+
+async def test_an_approval_with_notes_its_author_has_not_read_is_urgent(repo):
+    hub, _ = _hub(repo)
+    ticket = _moved(hub, "T-001", *APPROVED)
+    leave_note(hub.state_dir, ticket.id, "mira también esto", wait=True)
+    assert _urgency(hub, ticket)
+
+
+def _run_cli(repo: Path, *args: str) -> int:
+    return cli.main([*args, "-C", str(repo)])
+
+
+@pytest.mark.parametrize("publish", [False, True])
+async def test_the_notices_of_a_real_approval_and_integration(repo, monkeypatch, publish):
+    """What the scheduler and the integration really write, not tickets made by hand. ``publish``: with no remote to
+    push to, the integration ends well and something is left to do."""
+    monkeypatch.setenv("FAKE_VERDICT", json.dumps({"verdict": "APPROVE", "summary": "bien", "findings": []}))
+    if publish:
+        (repo / "orq.toml").write_text("[integrate]\npush = true\n", encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "perfil")
+    hub, _ = _hub(repo)
+    hub.argv_factory = fake_argv({"autor": "author", "auditor": "verdict"})
+    scheduler = Scheduler(hub)
+    hub.mailbox.create(Ticket(id="T-001", kind="implement", title="añadir archivo", created_by="maestro",
+                              author=AgentReq(model="opus", role="autor"),
+                              reviews=[ReviewReq(engine="agy", model="gemini-4-neon-high", role="auditor")]))
+    approved = await scheduler.run_ticket("T-001")
+    assert approved.state == M.AWAITING_HUMAN, approved.last_note
+    assert not _urgency(hub, approved)
+    assert _run_cli(repo, "ticket", "integrate", "T-001") == 0
+    await scheduler._guard("T-001")
+    done = hub.mailbox.get("T-001")
+    assert done.state == M.DONE, done.last_note
+    assert _urgency(hub, done) is publish

@@ -1,0 +1,71 @@
+[
+  {
+    "name": "lo que dice la persona y lo que el Maestro le dice",
+    "events": [
+      {"kind": "user", "data": {"text": "¿Cómo va?"}},
+      {"kind": "text", "data": {"text": "Va bien."}},
+      {"kind": "text", "data": {"text": "[registro] miré el estado"}},
+      {"kind": "tool_start", "data": {"id": "t1", "name": "Bash"}},
+      {"kind": "tool_end", "data": {"id": "t1", "name": "Bash"}},
+      {"kind": "text", "data": {"text": "palabras de un subagente"}, "parent": "t1"},
+      {"kind": "result", "data": {"ok": true, "text": "Va bien."}}
+    ],
+    "ranks": [2, 2, 1, 1, 1, 1, 1]
+  },
+  {
+    "name": "un artefacto publicado es un mensaje",
+    "events": [
+      {"kind": "status", "data": {"orq": true, "artifact": {"id": "A-001", "version": 1, "name": "maestro/A-001/plan.md"}}},
+      {"kind": "status", "data": {"orq": true, "artifact": {"id": "A-1000", "name": "x.md"}}}
+    ],
+    "ranks": [2, 2]
+  },
+  {
+    "name": "una nota que no es un artefacto que se pueda abrir es actividad",
+    "events": [
+      {"kind": "status", "data": {"orq": true}},
+      {"kind": "status", "data": {"artifact": {"id": "A-001", "name": "x.md"}}},
+      {"kind": "status", "data": {"orq": true, "artifact": {"id": "A-1", "name": "x.md"}}},
+      {"kind": "status", "data": {"orq": true, "artifact": {"id": "T-001", "name": "x.md"}}},
+      {"kind": "status", "data": {"orq": true, "artifact": {"id": "A-001"}}},
+      {"kind": "status", "data": {"orq": true, "artifact": "A-001"}}
+    ],
+    "ranks": [1, 1, 1, 1, 1, 1]
+  },
+  {
+    "name": "un error y un turno fallido se enseñan en el chat",
+    "events": [
+      {"kind": "error", "data": {"text": "se cortó"}},
+      {"kind": "result", "data": {"ok": false, "error": "sin cuota"}},
+      {"kind": "exit", "data": {"ok": false}},
+      {"kind": "exit", "data": {"ok": true}},
+      {"kind": "result", "data": {"ok": true}},
+      {"kind": "result", "data": {}},
+      {"kind": "result", "data": {"ok": false}, "parent": "t1"}
+    ],
+    "ranks": [2, 2, 2, 1, 1, 1, 1]
+  },
+  {
+    "name": "el «Listo» de una apertura se va antes que su petición",
+    "events": [
+      {"kind": "user", "data": {"text": "solo es contexto", "internal": "apertura"}},
+      {"kind": "user", "data": {"text": "/goal que pase todo"}},
+      {"kind": "text", "data": {"text": "Listo."}},
+      {"kind": "result", "data": {"ok": true, "text": "Listo."}},
+      {"kind": "text", "data": {"text": "Listo."}}
+    ],
+    "ranks": [1, 2, 0, 1, 2]
+  },
+  {
+    "name": "el resumen de un relevo no es un mensaje, con avisos en medio o sin texto",
+    "events": [
+      {"kind": "user", "data": {"text": "resume", "internal": "relevo"}},
+      {"kind": "user", "data": {"text": "[aviso de orq] T-001", "internal": "aviso"}},
+      {"kind": "text", "data": {"text": "  "}},
+      {"kind": "text", "data": {"text": "1. Quiere reservas."}},
+      {"kind": "result", "data": {"ok": true}},
+      {"kind": "text", "data": {"text": "Sigo."}}
+    ],
+    "ranks": [1, 1, 1, 0, 1, 2]
+  }
+]

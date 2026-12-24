@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -43,6 +44,25 @@ FIRST_TURNS = 3
 NO_PER_CALL = ("codex",)
 #: who opened a turn, when it was the person (orq's own messages carry their ``internal``: "aviso", "relevo"...)
 PERSON_TURN = "persona"
+#: how the turns are shared out by who opened them (``Stretch.spent``), in the order and words they are shown;
+#: "otros": orq's own messages that are not notices (a hand-over, a compaction) and turns no message opened
+OPENERS = {PERSON_TURN: "persona", "aviso": "avisos", "otros": "otros"}
+
+
+class Spent(BaseModel):
+    """What the turns that one kind of opener started have used."""
+
+    turns: int = 0
+    #: only Claude Code says what it costs
+    cost_usd: float = 0.0
+    #: read over all the calls, what came from cache included; ``cache_tokens`` is that part
+    input_tokens: int = 0
+    cache_tokens: int = 0
+    output_tokens: int = 0
+
+    def add(self, other: "Spent") -> None:
+        for name in type(self).model_fields:
+            setattr(self, name, getattr(self, name) + getattr(other, name))
 
 
 class Stretch(BaseModel):
@@ -77,6 +97,31 @@ class Stretch(BaseModel):
     #: counts what they grew by
     seen_cost_usd: float | None = None
     seen_tokens: list[int] | None = None
+    #: agy's output total, apart from those: a stretch saved before orq counted it has none
+    seen_output: int | None = None
+    #: the same use shared out by who opened each turn (``OPENERS``). Turns measured by an earlier version are in
+    #: ``turns`` and in none of these
+    spent: dict[str, Spent] = Field(default_factory=dict)
+    #: ``read_tokens`` and ``turns`` when its CLI last compacted this session (``compacted``); 0: it has not, and the
+    #: stretch counts from its start (a hand-over opens a new one)
+    read_at_compact: int = 0
+    turns_at_compact: int = 0
+
+    def compacted(self) -> None:
+        """Its CLI has just compacted the session: what is read from here on is counted anew."""
+        self.read_at_compact, self.turns_at_compact = self.read_tokens, self.turns
+
+    def reread(self) -> int:
+        """Tokens read over all the calls, cache included, since the last compaction."""
+        return self.read_tokens - self.read_at_compact
+
+    def turns_since_compact(self) -> int:
+        """Turns since the last compaction; the turn that did it, when orq asked for it, is one of them."""
+        return self.turns - self.turns_at_compact
+
+    def from_compact(self) -> bool:
+        """Whether what it has now comes from a compaction, by its CLI or into a clean session."""
+        return self.origin == "compacta" or self.turns_at_compact > 0
 
     def label(self) -> str:
         return f"{self.engine}:{self.model}" + (f"@{self.effort}" if self.effort else "")
@@ -101,24 +146,35 @@ class Stretch(BaseModel):
             self.heavy_turns += context > self.heavy_at
             self.peak_tokens = max(self.peak_tokens, context)
         read, cached = int(result.get("input_tokens") or 0), int(result.get("cache_read_tokens") or 0)
+        written = int(result.get("output_tokens") or 0)
         if self.engine == "agy":
             # its RESULT counts from the start of the process, not of the turn, and leaves the cache out of the input
             totals = (int(result.get("input_total") or 0), int(result.get("cache_total") or 0))
             if not any(totals):
-                read = cached = 0
+                read = cached = written = 0
             else:
                 if self.seen_tokens is not None:
                     read, cached = run_tokens(totals, tuple(self.seen_tokens))
                 self.seen_tokens = list(totals)
+                # with nothing seen yet, what the RESULT says of the process is this turn's: it has just started
+                output = int(result.get("output_total") or 0)
+                if self.seen_output is not None:
+                    written = run_tokens((output,), (self.seen_output,))[0]
+                self.seen_output = output
             read += cached
         self.read_tokens += read
         self.cache_tokens += cached
         total = float(result.get("cost_total_usd") or 0.0)
+        cost = 0.0
         if self.engine == "claude" and total:
             # likewise the whole session's: ``cost_usd`` is only right for the first turn of a process
-            self.cost_usd += (float(result.get("cost_usd") or 0.0) if self.seen_cost_usd is None
-                              else run_cost(total, self.seen_cost_usd))
+            cost = (float(result.get("cost_usd") or 0.0) if self.seen_cost_usd is None
+                    else run_cost(total, self.seen_cost_usd))
             self.seen_cost_usd = total
+        self.cost_usd += cost
+        who = opener if opener in OPENERS else "otros"
+        self.spent.setdefault(who, Spent()).add(
+            Spent(turns=1, cost_usd=cost, input_tokens=read, cache_tokens=cached, output_tokens=written))
 
 
 class Conversation(BaseModel):
@@ -158,8 +214,41 @@ class Conversation(BaseModel):
             parts.append(f"lee {round(self.context_tokens / 1000)} k por llamada{apart}")
         cost = sum(s.cost_usd for s in self.stretches)
         if cost >= 0.005:
-            parts.append(f"{cost:.2f}".replace(".", ",") + " USD")
-        return ", ".join(parts)
+            parts.append(_usd(cost))
+        return f"{', '.join(parts)}; {self._shared_out()}"
+
+    def _shared_out(self) -> str:
+        """The use by who opened the turns, and how many turns say nothing of it (measured by an earlier version)."""
+        out, measured = [], 0
+        for key, name in OPENERS.items():
+            use = Spent()
+            for stretch in self.stretches:
+                use.add(stretch.spent.get(key) or Spent())
+            if not use.turns:
+                continue
+            measured += use.turns
+            cost = f"{_usd(use.cost_usd)}, " if use.cost_usd >= 0.005 else ""
+            out.append(f"{name} ({use.turns}): {cost}entrada {_count(use.input_tokens)} "
+                       f"({_count(use.cache_tokens)} de caché), salida {_count(use.output_tokens)}")
+        missing = sum(s.turns for s in self.stretches) - measured
+        if not measured:
+            return "por quién abrió el turno: sin medir"
+        if missing > 0:
+            out.append(f"{missing} turno{'' if missing == 1 else 's'} sin medir")
+        return "por quién abrió el turno: " + " · ".join(out)
+
+
+def _usd(value: float) -> str:
+    return f"{value:.2f}".replace(".", ",") + " USD"
+
+
+def _count(tokens: int) -> str:
+    """Tokens, short: ``850``, ``12 k``, ``3,4 M``."""
+    if tokens < 1000:
+        return str(tokens)
+    if tokens < 999_500:
+        return f"{round(tokens / 1000)} k"
+    return f"{tokens / 1_000_000:.1f}".replace(".", ",") + " M"
 
 
 class ConversationStore:
@@ -250,15 +339,23 @@ class ConversationStore:
                 raw = fh.read().decode("utf-8", errors="replace")
         except OSError:
             return []
-        out = []
-        for line in raw.splitlines():
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            out.append(Ev(obj.get("kind") or "", obj.get("summary") or "", obj.get("data") or {},
-                          agent_id=obj.get("agent_id") or "", ts=float(obj.get("ts") or 0)))
+        out = [ev for ev in map(_event, raw.splitlines()) if ev is not None]
         return out[-limit:] if limit else out
+
+    def read_from(self, conversation_id: str, offset: int, feed: Callable[[Ev], None]) -> int:
+        """Hand ``feed`` the events of the complete lines from byte ``offset`` on, one at a time, and return where
+        the next read starts: a transcript only grows, so whoever follows it reads each line once. A line still
+        being written is left for the next read."""
+        with self.transcript_path(conversation_id).open("rb") as fh:
+            fh.seek(offset)
+            for line in fh:
+                if not line.endswith(b"\n"):
+                    break
+                offset += len(line)
+                ev = _event(line.decode("utf-8", errors="replace"))
+                if ev is not None:
+                    feed(ev)
+        return offset
 
     def text(self, conversation_id: str, *, chars: int | None = None, tools: bool = True) -> str:
         """The transcript as plain text. With ``chars``, the most recent part that fits, whole messages only."""
@@ -288,6 +385,16 @@ class ConversationStore:
             kept.append(line)
             used += len(line) + 1
         return "\n".join(reversed(kept))
+
+
+def _event(line: str) -> Ev | None:
+    """One line of a transcript as an event, or ``None`` when it is not one."""
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return None
+    return Ev(obj.get("kind") or "", obj.get("summary") or "", obj.get("data") or {},
+              agent_id=obj.get("agent_id") or "", ts=float(obj.get("ts") or 0))
 
 
 def spoken(ev: Ev, tools: bool = True) -> str:

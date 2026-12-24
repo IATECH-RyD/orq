@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import bisect
 import fnmatch
 import re
 import shutil
@@ -161,55 +162,94 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
+#: letters and digits a quote needs before orq trusts it to find its own line (a quote near the line it gave needs
+#: none). Punctuation does not count: ``});`` is everywhere. Measured on orq's own code: a fragment with 8 to 11 of
+#: them also turns up exactly once in some unrelated file 7-13% of the time; from 12 on, 1-4%, and it keeps falling.
+MIN_RELOCATE = 12
+
+
+def _places(quote: str, lines: list[str]) -> list[tuple[int, bool]]:
+    """The line where each appearance of a normalized quote starts, over the whole file compared as ``_norm`` does, and
+    whether it is there in its own right: not as a piece of a longer word or identifier."""
+
+    def word(chars: str) -> bool:
+        return chars.isalnum() or chars == "_"
+
+    rows = [(number, clean) for number, line in enumerate(lines, start=1) if (clean := _norm(line))]
+    text, starts, size = " ".join(clean for _, clean in rows), [], 0
+    for _, clean in rows:
+        starts.append(size)
+        size += len(clean) + 1
+    found, at = [], text.find(quote)
+    while at >= 0:
+        end = at + len(quote)
+        cut = (word(quote[0]) and word(text[at - 1:at])) or (word(quote[-1]) and word(text[end:end + 1]))
+        found.append((rows[bisect.bisect_right(starts, at) - 1][0], not cut))
+        at = text.find(quote, at + 1)
+    return found
+
+
 def verify_findings(findings: list[dict], snapshot: Path, window: int = 3) -> list[dict]:
     """Check each finding's citation against the files, without any model.
 
-    Adds ``citation`` to every finding: ``ok``, or the reason it does not hold.
+    Adds ``citation`` to every finding: ``ok``, or the reason it does not hold. A quote that is not near the line
+    the reviewer gave, but appears exactly once in that file, not as a piece of a longer word, and is long enough
+    (``MIN_RELOCATE``), holds too: the text is there and names one place. The line given must at least be one the file
+    has. ``line`` is then the real one, and ``line_given`` (only present in that case)
+    the reviewer's.
     A finding whose quote cannot be found is not thrown away here; the caller
     decides, but it must never go back to an author as if it were verified.
     """
     checked = []
     for finding in findings:
         item = dict(finding)
-        item["citation"] = _check_one(item, snapshot, window)
+        item.pop("line_given", None)            # orq's note, never the reviewer's
+        item["citation"], line = _check_one(item, snapshot, window)
+        if line is not None and line != item.get("line"):
+            item["line_given"], item["line"] = item.get("line"), line
         checked.append(item)
     return checked
 
 
-def _check_one(finding: dict, snapshot: Path, window: int) -> str:
+def _check_one(finding: dict, snapshot: Path, window: int) -> tuple[str, int | None]:
+    """``ok`` or why the citation does not hold; and the line of the quote when it is not where the reviewer said."""
     rel = str(finding.get("file") or "").strip().replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
     if not rel:
-        return "sin archivo"
+        return "sin archivo", None
     if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
-        return "ruta fuera del repositorio"
+        return "ruta fuera del repositorio", None
     path = (snapshot / rel)
     try:
         path.resolve().relative_to(snapshot.resolve())
     except ValueError:
-        return "ruta fuera del repositorio"
+        return "ruta fuera del repositorio", None
     if not path.is_file():
-        return "el archivo no existe en ese commit"
+        return "el archivo no existe en ese commit", None
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return "no se pudo leer el archivo"
+        return "no se pudo leer el archivo", None
     line = int(finding.get("line") or 0)
-    if line < 1 or line > max(len(lines), 1):
-        return f"línea {line} fuera de rango (el archivo tiene {len(lines)})"
+    if not 1 <= line <= max(len(lines), 1):
+        return f"línea {line} fuera de rango (el archivo tiene {len(lines)})", None
     quote = _norm(str(finding.get("quote") or ""))
+    if quote:
+        lo, hi = max(0, line - 1 - window), min(len(lines), line + window)
+        if quote in _norm(" ".join(lines[lo:hi])):
+            return "ok", None
+    places = _places(quote, lines) if quote else []
+    long_enough = sum(c.isalnum() for c in quote) >= MIN_RELOCATE
+    if len(places) == 1 and places[0][1] and long_enough:
+        return "ok", places[0][0]
     if not quote:
-        return "sin cita literal"
-    lo, hi = max(0, line - 1 - window), min(len(lines), line + window)
-    if quote in _norm(" ".join(lines[lo:hi])):
-        return "ok"
-    for index, text in enumerate(lines, start=1):
-        if quote in _norm(text):
-            return f"la cita está en la línea {index}, no en la {line}"
-    if quote in _norm(" ".join(lines)):
-        return "la cita existe pero abarca otras líneas"
-    return "la cita no aparece en el archivo"
+        return "sin cita literal", None
+    if not places:
+        return "la cita no aparece en el archivo", None
+    why = (f"aparece {len(places)} veces" if len(places) > 1 else "es demasiado corta" if not long_enough
+           else "solo coincide dentro de una palabra más larga")
+    return f"la cita está en la línea {places[0][0]}, no en la {line}; no se recoloca porque {why}", None
 
 
 def out_of_scope(files: list[str], allowed: list[str], forbidden: list[str]) -> list[str]:
@@ -241,6 +281,7 @@ def render_verdict(ticket_title: str, reviewer: str, verdict: dict, checked: lis
     """Markdown report of a verdict, with the citation check next to each finding. ``marked``: a same-lab audit,
     said next to the verdict so that an APPROVE never reads as an independent approval."""
     ok = [f for f in checked if f.get("citation") == "ok"]
+    moved = sum(1 for f in ok if "line_given" in f)
     reviewer_model = reviewer.split(":", 1)[-1].split("@")[0]
     lines = [
         f"# Veredicto: {verdict.get('verdict', '?')}" + (f" · auditoría {NOT_INDEPENDENT}" if marked else ""),
@@ -248,7 +289,8 @@ def render_verdict(ticket_title: str, reviewer: str, verdict: dict, checked: lis
         f"- Ticket: {ticket_title}",
         f"- Revisor: {reviewer} ({lab_name(lab_of(reviewer_model))})",
         *([f"- Independencia entre laboratorios: {independence}"] if independence else []),
-        f"- Hallazgos: {len(checked)}; con cita verificada: {len(ok)}; con cita que no se sostiene: {len(checked) - len(ok)}",
+        f"- Hallazgos: {len(checked)}; con cita verificada: {len(ok)}"
+        + (f" (con la línea recolocada: {moved})" if moved else "") + f"; con cita que no se sostiene: {len(checked) - len(ok)}",
         "",
         str(verdict.get("summary") or "").strip(),
         "",
@@ -263,6 +305,8 @@ def render_verdict(ticket_title: str, reviewer: str, verdict: dict, checked: lis
         lines += ["## Hallazgos", ""]
         for i, f in enumerate(checked, start=1):
             mark = "cita verificada" if f.get("citation") == "ok" else f"CITA NO VERIFICADA: {f.get('citation')}"
+            if "line_given" in f:
+                mark += f"; línea recolocada: el revisor dio la {f['line_given']}"
             lines += [
                 f"### {i}. [{f.get('severity', '?')}] {f.get('file')}:{f.get('line')} ({mark})",
                 "",
@@ -298,7 +342,8 @@ def finding_items(findings: list[dict], start: int = 0) -> list[dict]:
         out.append({"n": start + i + 1, "severity": severity if severity in SEVERITIES else "major",
                     "file": str(f.get("file") or "")[:200], "line": f.get("line"),
                     "problem": " ".join(str(f.get("problem") or "").split())[:240],
-                    "citation": str(f.get("citation") or "")})
+                    "citation": str(f.get("citation") or ""),
+                    **({"line_given": f["line_given"]} if "line_given" in f else {})})
     return out
 
 

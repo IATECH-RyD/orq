@@ -92,6 +92,7 @@ src/tech/novaia/orq/
     Native.java            lo que firma la puerta y el guion de cada evento orq-native
     FileNames.java         nombres de archivo y qué se ofrece abrir
     Backoff.java           esperas del servicio
+    FullScreen.java        entrar y salir de la pantalla completa del vídeo, una vez cada cosa
     Json.java              JSON pequeño y estricto
 test/                    CoreTest.java: las pruebas, contra docs/protocolo-rc-vectores.json
 ```
@@ -137,6 +138,12 @@ apaga y lo dice.
 
 **Olvidar** borra el relé, `D` y `S`, las claves del Keystore, las cookies y lo que guardó la vista
 (IndexedDB incluida), y en el siguiente arranque sin emparejar, la carpeta entera de la vista.
+
+**Vídeo a pantalla completa.** El botón del reproductor pone el vídeo sobre toda la ventana, sin las
+barras del sistema (deslizando desde un borde salen un momento). Se sale con el mismo botón o con el
+atrás del sistema, que entonces no hace nada más; también si la app pasa a segundo plano. La actividad
+no fija la orientación, así que el giro es el del teléfono; si algún día se fija en vertical, mientras
+dure el vídeo se deja girar.
 
 **Pantalla.** `FLAG_SECURE` (sin capturas ni miniatura en recientes; la construcción depurable sí
 las deja). De borde a borde, con `env(safe-area-inset-*)` del cliente, solo donde el WebView del

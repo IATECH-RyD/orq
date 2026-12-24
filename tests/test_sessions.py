@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import fake_argv
+from conftest import deliver_notices, fake_argv
 from textual.widgets import RichLog
 
 from orq import cli
@@ -19,6 +19,7 @@ from orq.core.conversations import ConversationStore
 from orq.core.hub import Hub
 from orq.core.maestro import MAESTRO_ID, MaestroSession
 from orq.core.models import AgentReq, Decision, Ticket
+from orq.core.runner import AgentRun
 from orq.tui.app import PICK, OrqApp
 from orq.tui.screens import SessionPicker, TextScreen
 
@@ -278,6 +279,160 @@ async def test_a_session_that_cannot_be_resumed_starts_over_from_what_was_said(r
     resent = messages(heard)[-1]["text"]
     assert "persona: hola" in resent and "maestro: respuesta 1" in resent
     await session.run.wait_turn()
+    await session.close()
+
+
+def recording(hub: Hub, scenario: str = "ok") -> list[str | None]:
+    """The scripted CLI playing ``scenario``; returns the session each process launched from now on resumes."""
+    resumed: list[str | None] = []
+    fake = fake_argv({"*": scenario})
+    hub.argv_factory = lambda spec: (resumed.append(spec.resume), fake(spec))[1]
+    return resumed
+
+
+@pytest.mark.parametrize("raw_log_kept", [True, False])
+async def test_a_session_the_cli_answers_it_does_not_have_starts_over_too(repo, heard, monkeypatch, raw_log_kept):
+    # Claude Code 2.1.355 does not die in silence: it delivers an error result, also with a message already written.
+    # The result's event says why: the run's raw log, which rotates and is compressed, is not read for it.
+    if not raw_log_kept:
+        monkeypatch.setattr("orq.core.hub.AgentRun", lambda *a, raw_log, **k: AgentRun(*a, **k))
+    hub, notes = new_hub(repo)
+    resumed = recording(hub)
+    session = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(session, "hola")
+    lost = session.session_id
+    await session.interrupt()
+    monkeypatch.setenv("FAKE_ON_RESUME", "unknown")                      # every process that resumes says so
+    hub.avisos.add("T-001 terminó")
+
+    await session.send("sigues ahí")
+    await eventually(lambda: len(session.conversation.stretches) == 2 and session.run.spec.resume is None
+                     and session.run.outcome.results == 1)
+
+    assert [s.origin for s in session.conversation.stretches] == ["nueva", "relevo"]
+    assert resumed == [None, lost, None] and session.run.outcome.ok and session.session_id != lost
+    assert sum("No se pudo retomar la sesión" in note for note in notes) == 1
+    heard_now = [m["text"] for m in messages(heard)]
+    assert len(heard_now) == 2 and heard_now[1].endswith("sigues ahí")   # once: the failed process read nothing
+    assert "persona: hola" in heard_now[1] and "maestro: respuesta 1" in heard_now[1]
+    assert "T-001 terminó" in heard_now[1]                               # the notice it carried goes again
+    await session.close()
+
+
+@pytest.mark.parametrize("spoke_before", [False, True])
+async def test_a_lost_session_a_notice_finds_out_starts_over_and_hears_it(repo, heard, monkeypatch, spoke_before):
+    hub, notes = new_hub(repo)
+    first = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(first, "hola")
+    lost = first.session_id
+    if spoke_before:
+        session = first
+        await session.interrupt()                                       # «hola» was answered: not to be sent again
+    else:
+        first.detach()
+        await first.close()
+        session = MaestroSession(hub, MaestroSpec.parse(OPUS))          # orq reopened; nobody has written yet
+        assert session.session_id == lost
+    resumed = recording(hub)
+    monkeypatch.setenv("FAKE_ON_RESUME", "unknown")
+    hub.avisos.add("T-001 terminó")
+
+    await deliver_notices(hub)
+    await eventually(lambda: len(session.conversation.stretches) == 2)
+    assert session.session_id is None and resumed == [lost]
+    await deliver_notices(hub, after=0)                                 # at once, not after the wait of a failure
+    await session.run.wait_turn()
+
+    assert [s.origin for s in session.conversation.stretches] == ["nueva", "relevo"]
+    assert resumed == [lost, None] and session.run.outcome.ok and session.session_id not in (None, lost)
+    heard_now = [m["text"] for m in messages(heard)]
+    assert len(heard_now) == 2 and heard_now[1].endswith("[aviso de orq] T-001 terminó")
+    assert "persona: hola" in heard_now[1]                              # the hand-over goes with it
+    assert not hub.avisos._items                                        # delivered, once
+    assert sum("No se pudo retomar la sesión" in note for note in notes) == 1
+    assert not any("reenvía tu mensaje" in note for note in notes)
+    await session.close()
+
+
+async def test_a_new_session_that_fails_too_is_not_replaced_again(repo, heard, monkeypatch):
+    hub, notes = new_hub(repo)
+    session = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(session, "hola")
+    lost = session.session_id
+    await session.interrupt()
+    resumed = recording(hub, "fail")
+    monkeypatch.setenv("FAKE_ON_RESUME", "unknown")
+    hub.avisos.add("T-001 terminó")
+
+    await deliver_notices(hub)
+    await eventually(lambda: len(session.conversation.stretches) == 2)
+    await deliver_notices(hub, after=0)
+    failed = session.run
+    await failed.wait_turn()
+    await failed.close_input()
+    await asyncio.wait_for(failed.wait(), 20)
+    await deliver_notices(hub, after=60)
+
+    assert resumed == [lost, None] and len(session.conversation.stretches) == 2
+    assert [i["state"] for i in hub.avisos._items] == [None]            # kept, for later
+    assert sum("No se pudo retomar la sesión" in note for note in notes) == 1
+    await session.close()
+
+
+async def test_a_lost_session_asked_for_its_summary_is_replaced_once(repo, heard, monkeypatch):
+    hub, notes = new_hub(repo)
+    session = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(session, "hola")
+    await session.interrupt()
+    monkeypatch.setenv("FAKE_ON_RESUME", "unknown")
+
+    await session.compact()
+
+    assert [s.origin for s in session.conversation.stretches] == ["nueva", "compacta"]
+    assert not any("No se pudo retomar" in note for note in notes)
+    await session.close()
+
+
+@pytest.mark.parametrize(("said", "scenario"), [
+    ("notice", "quota"),                    # out of quota
+    ("notice", "fail"),                     # the model failed
+    ("startup", "ok"),                      # a start that failed for something else: same result, without the reason
+])
+async def test_another_error_of_a_resumed_session_keeps_it(repo, heard, monkeypatch, said, scenario):
+    hub, notes = new_hub(repo)
+    session = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(session, "hola")
+    await session.interrupt()
+    resumed = recording(hub, scenario)
+    monkeypatch.setenv("FAKE_ON_RESUME", said)
+
+    await say(session, "sigues ahí")
+    failed = session.run
+    await failed.close_input()
+    await asyncio.wait_for(failed.wait(), 20)                            # its end is when a recovery is decided
+
+    assert failed.spec.resume and failed.outcome.results == 1 and not failed.outcome.ok
+    assert len(session.conversation.stretches) == 1 and len(resumed) == 1
+    assert not any("No se pudo retomar" in note for note in notes)
+    await session.close()
+
+
+async def test_a_turn_of_a_resumed_session_cut_by_the_person_keeps_it(repo, heard, monkeypatch):
+    hub, notes = new_hub(repo)
+    session = MaestroSession(hub, MaestroSpec.parse(OPUS))
+    await say(session, "hola")
+    await session.interrupt()
+    resumed = recording(hub, "slow")
+    monkeypatch.setenv("FAKE_ON_RESUME", "notice")
+
+    await session.send("algo largo")
+    cut = session.run
+    await eventually(lambda: any(m["text"] == "algo largo" for m in messages(heard)))
+    await session.interrupt()
+    await asyncio.wait_for(cut.wait(), 20)
+
+    assert cut.spec.resume and len(session.conversation.stretches) == 1 and len(resumed) == 1
+    assert not any("No se pudo retomar" in note for note in notes)
     await session.close()
 
 

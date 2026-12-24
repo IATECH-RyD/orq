@@ -78,7 +78,10 @@ seal(clave, texto, aad) = base64url( nonce(12 bytes) || cifrado || etiqueta )   
 - **Rotación.** Al revocar un teléfono, el ordenador genera otra `MK` (otro `kid`) y vuelve a declarar
   sus dispositivos con las envolturas nuevas. El relé cierra los sockets de ese ordenador (código
   `4001`) y tira su foto y sus avisos guardados; los teléfonos que siguen emparejados reconectan y
-  reciben la clave nueva.
+  reciben la clave nueva. La clave cambia antes que la lista de teléfonos, y su archivo dice contra quién
+  se hizo (`out`): una sesión que la lea antes que la lista nueva no la envuelve para ese teléfono. Lo que
+  la sesión ya había cerrado con la clave anterior y no ha salido (en cola o en reintento) se descarta, y
+  la subida de un archivo se corta; en su lugar manda una foto entera con la clave nueva.
 
 ## 3. Ordenador ↔ relé (HTTP/1.1)
 
@@ -410,13 +413,16 @@ y no sale. Un orq anterior no manda `limits`: la app no enseña esos ajustes.
 
 `maestro` es `null` si la sesión no tiene Maestro. `conversation.events` van en orden de tiempo, sin
 repetir, con la misma forma que los de `ev`: los últimos 120 eventos de la transcripción guardada y, delante,
-lo que falte de los últimos 60 mensajes de la conversación (los de la persona y los textos del Maestro que van
-al chat, abajo; las líneas `[registro]` y los resúmenes de relevo no cuentan), con los artefactos publicados
-entre ellos. No hay campo nuevo: un cliente anterior recibe solo algunos eventos más. Si la foto pasa de
-400 000 bytes se quitan primero los eventos que no son mensajes, los más antiguos antes, y solo al final
-mensajes. Lo mismo vale para `conversation`. En `decisions`, `kind` es `"decision"`
+lo que falte de los últimos 60 mensajes de la conversación (lo que va al chat, abajo: también los artefactos
+publicados y los turnos fallidos; las líneas `[registro]`, los resúmenes de relevo y el «Listo» de una apertura
+no cuentan). Si los 120 últimos empiezan dentro de un relevo o de una apertura, va también el `user` de orq que
+lo pidió. No hay campo nuevo: un cliente anterior recibe solo algunos eventos más. Si la foto pasa de 400 000
+bytes se quitan primero los resúmenes de relevo y los «Listo» de apertura, luego lo demás que no son mensajes,
+los más antiguos antes, y solo al final mensajes. Lo mismo vale para `conversation`. Con mucha transcripción por
+leer, la foto puede llegar un momento después de pedirla (y después del `result` de la orden `snapshot`). En `decisions`, `kind` es `"decision"`
 (una pregunta del Maestro) o `"permiso"` (un agente está parado hasta que se conteste; sus opciones son las
-de `core/permissions.py`), y `created` es cuándo se preguntó. `artifacts` son los artefactos que la pregunta
+de `core/permissions.py`), y `created` es cuándo se preguntó. Una de `"permiso"` lleva además `expires`
+(segundos epoch): cuándo deja de esperarla su agente. `artifacts` son los artefactos que la pregunta
 pide leer (`orq decision ask --artefacto`): con su `id` y su `name` se abren con `file.get`.
 
 **`state`**: como `snapshot` pero solo con las claves que cambiaron, de entre `maestro`, `tickets`,
@@ -449,9 +455,12 @@ registro: se quita del chat y se lee en «Actividad». Un cliente anterior ense�
 
 Una foto (`snapshot`) de la conversación que el cliente ya tiene se **suma** a lo que tenía (la foto trae
 solo una parte de la transcripción guardada, que no guarda todos los tipos): no borra nada de lo que la
-persona está leyendo. La nota de un artefacto es la misma por su `id` y su `version` (la que llega en vivo y
-la guardada tienen horas distintas). Al pasar de 400 eventos, el cliente quita primero los que no son
-mensajes.
+persona está leyendo, tampoco si llega sin eventos. Lo que solo se vio en vivo queda detrás de lo que trae la
+foto con su misma hora. El texto que el Maestro está escribiendo (`text_delta`) se conserva, salvo que cambie
+la conversación, el Maestro ya no esté ocupado o la foto traiga un `text` o `result` suyo posterior. La nota de
+un artefacto es la misma por su `id` y su `version` (la que llega en vivo y la guardada tienen horas
+distintas). Al pasar de 400 eventos, el cliente quita primero lo que responde a orq (resúmenes de relevo y
+«Listo» de apertura) y luego lo que no son mensajes.
 
 **`result`**: la respuesta a una orden.
 
@@ -464,7 +473,9 @@ ninguno de los dos: entonces cada aviso va aparte y suena, como antes. Uno de un
 `"decision":"D-012","answers":["Permitir","Rechazar"],"free":false` (§7, contestar desde el aviso).
 Algo espera a la persona: un ticket (`ticket` dice cuál), una pregunta (`decision`), o el Maestro acabó
 de contestar a lo que se le dijo desde el teléfono cuando ya nadie miraba (`reply`; las líneas
-`[registro]` no cuentan: un turno que solo escribió registro no avisa y la respuesta sigue pendiente). `done`: un ticket
+`[registro]` no cuentan: un turno sin nada para la persona (solo registro, el «Listo» de una apertura, un
+resumen de relevo o una compactación) no avisa y la respuesta sigue pendiente; uno fallido avisa igual).
+`done`: un ticket
 terminó solo. `quota`: la cuota de una cuenta cortó el trabajo (el texto dice a qué hora vuelve y qué
 quedó en pausa); `resumed`: volvió y el trabajo siguió por su cuenta. `artifact`: el Maestro (o la persona)
 publicó un artefacto; añade `"artifact":"A-003","name":"maestro/A-003/plan.md"` para abrirlo. Un cliente trata
@@ -494,6 +505,14 @@ vista dice su causa de siempre y la marca va aparte. Ausente vale `false`.
 Un ticket en cola que va después de otro (`--despues-de`) y aún lo espera dice `"note": "espera a T-001"` en lugar de
 su última nota, y `"waiting_for": {"kind": "after", "label": "Espera a T-001", "action": ""}`. No pide nada a la
 persona (`needs_human` es `false`).
+
+`wait` va en todos los resúmenes, en cualquier estado: `null` o `{"kind": "seat", "text": "Espera plaza: …",
+"since": 1764300000.0}`, lo que retiene ahora al ticket y desde cuándo. `kind` es `seat` (plaza), `card`
+(tarjeta gráfica), `quota` (cuota), `disk` (disco), `lock` (cerrojo), `batch` (su turno en un lote) o `after`
+(otro ticket); `since` puede ser `null`. Cuando hay `wait`, `waiting_for` añade además `reason` (su `kind`),
+`why` y `since`; en pausa por cuota no, y ahí `waiting_for` sigue siendo la oferta de otro laboratorio o
+`null`. `waiting_for.kind` es `"unverified"` (`action: "decide"`) cuando un revisor pide cambios con
+hallazgos graves sin ninguna cita verificada.
 
 `batch` (2026-12-11), solo en los tickets de un lote que no ha terminado: `{"id": "L-…", "pos": 2, "total": 3,
 "running": false, "wait": "antes va T-019"}`. `running`: se está integrando ahora; `wait`: por qué espera su turno.
@@ -556,11 +575,13 @@ Agente (en `snapshot.fleet`):
  "effort": null, "lab": "google", "lab_name": "Google", "ticket": "T-012", "parent": null,
  "state": "HERRAMIENTA", "activity": "Edit src/calc.py", "live": true, "conversation": false,
  "started": 1764300000.0, "ended": null, "turns": 3, "cost": 0.04,
- "tokens_in": 52000, "tokens_out": 3100, "context": 0.26, "tools": 14, "error": ""}
+ "tokens_in": 52000, "tokens_out": 3100, "context": 0.26, "tools": 14, "error": "", "loop": null}
 ```
 
 El Maestro es el agente con `"conversation": true`. `state` es el que enseña `orq`
-(`fleet.AgentView.shown_state`), en español.
+(`fleet.AgentView.shown_state`), en español. `loop` es `{"times": 7, "call": "Bash: npm test"}` si el agente,
+aún en marcha, repite la misma llamada (`[limits] loop_warn_at`); `null` si no. `state` vale entonces
+`DA VUELTAS` mientras usa una herramienta o piensa, salvo que espere un cerrojo o lleve mucho en silencio.
 
 ## 6. Archivos (entregas y artefactos)
 
@@ -671,7 +692,9 @@ de `orq`; ahí está también el identificador del ordenador. La clave de la cas
 Un fallo de lectura del libro de teléfonos o de la clave de la casa nunca los sobrescribe, y un archivo
 ilegible se aparta como `<nombre>.roto-<fecha>` antes de empezar uno nuevo (hay que reiniciar `orq rc` y
 volver a emparejar). Una sesión en marcha que ve cambiada la clave de la casa y no puede leerla no manda
-nada hasta leerla (el cambio puede ser una revocación), y entonces manda una foto entera.
+nada hasta leerla (el cambio puede ser una revocación), y entonces manda una foto entera. Si ni siquiera
+puede mirar la fecha del archivo, lo lee: un fallo al mirarlo no cuenta como «sin cambios». Cuando la clave
+cambia, la sesión vuelve a declarar los teléfonos, y lo repite si el relé no la atiende.
 
 ## 10. La puerta
 

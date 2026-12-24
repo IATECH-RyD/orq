@@ -4,6 +4,58 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.15.0 (2026-12-24)
+- **Al actualizar.** Reinicia las sesiones de orq abiertas. Para ver lo nuevo en el teléfono hacen falta el relé
+  desplegado y un APK nuevo.
+- **Por qué espera un ticket.** Cada ticket parado dice el motivo y desde cuándo (plaza, tarjeta, cuota, disco,
+  cerrojo, lote, otro ticket), también cuando es su revisor el que no arranca: en `orq status`, `orq ticket show`,
+  la terminal, la web y la app. **Costumbre que sobra:** deducirlo mirando cerrojos y cuotas.
+- **Tiempo por turno.** `orq ticket tiempo <id> --min <N> --motivo '<por qué>'` cambia los minutos por turno del
+  autor y los revisores de un ticket ya creado (rige desde el siguiente turno), y `[limits] turn_timeout_min` fija
+  los de los tickets nuevos. **Costumbre que sobra:** cancelar un ticket y crearlo otra vez para darle más tiempo.
+- **El agente de cierre no espera plaza.** El agente de cierre de una integración arranca aunque su laboratorio
+  tenga todas las plazas ocupadas; si no puede (cuota, tarjeta), a los 30 segundos lo sabéis la persona y tú.
+- **Agente que da vueltas.** A las 5 llamadas idénticas seguidas se marca `DA VUELTAS` y te llega un aviso; a las
+  12 orq corta el turno y retoma su sesión diciéndole qué repite; si reincide, escala
+  (`[limits] loop_warn_at`, `loop_cut_at`).
+- **Compuertas de una vez.** Tras fallar una compuerta corren también las cortas (`timeout_min` hasta
+  `[limits] gate_after_fail_max_min`, sin cerrojos ni `needs`): el autor recibe todos los fallos en una sola
+  corrección.
+- **Solapes.** `orq ticket new` avisa si el ticket toca los mismos archivos que otro abierto y sugiere
+  `--despues-de`. «Integrar todos» deja fuera al ticket con hallazgos graves cuya cita no se pudo verificar.
+- **Citas de los revisores.** Una línea mal contada ya no pierde el hallazgo si el texto citado aparece una sola
+  vez en el archivo; el que no se puede comprobar sale como «cita sin verificar».
+- **Leer solo una parte.** `--context` admite `ruta#sección` y `ruta:inicio-fin`: el agente recibe solo ese texto.
+  La lista de lectura dice cuánto pesa cada archivo y `orq ticket new` avisa si pasa de `[context] warn_tokens`.
+- **Te despiertas menos.** Un `implement` aprobado limpio que integra la persona, o un integrado que nadie
+  espera, viajan con el siguiente aviso en vez de abrirte un turno. Con `[maestro] compact_reread_tokens` la
+  conversación se compacta por lo releído, y la compactación automática ya no espera a que no haya tickets en
+  marcha. `orq status` reparte tu coste y tus tokens entre turnos de la persona, de avisos y otros.
+- **Cambiar de modelo o esfuerzo** ya no hace esperar al siguiente mensaje: el proceso nuevo se abre por
+  adelantado.
+- **Instrucciones de `asset`** solo en proyectos que generan recursos (`[comfy]` con alguna clave o un ticket
+  asset previo). La prohibición de arrancar ComfyUI u Ollama vale siempre.
+- **Seguridad.** Un agente de un ticket no puede lanzar `orq self-update` ni `orq ticket tiempo`; `orq publicar`
+  empuja exactamente el commit que comprobó y vuelve a validar el poder pleno; lo que escribe un agente llega
+  citado en tus avisos; tras revocar un teléfono no sale nada cifrado con la clave anterior. Una parte de
+  `--context` solo sale de la carpeta del proyecto o de las entregas de orq, nunca de `.git`. En la terminal,
+  decidir sobre un ticket o contestar una decisión solo lo puede hacer la persona.
+- **Cuota.** Un ticket de agy ya no arranca con una lectura vieja de la cuota: espera en la cola sin ocupar
+  cerrojos. Si un agente se queda sin cuota justo al arrancar, su ticket pasa a PAUSA CUOTA y los suelta. Las
+  notas y correcciones al autor no se pierden si su turno se corta al reanudar.
+- **Sesión perdida.** Recuperas una conversación que tu CLI perdió aunque te despierte un aviso de orq, y tras un
+  corte por cuota un `/plan` o `/goal` ya no deja avisos retenidos.
+- **Terminal.** La ficha de un ticket permite nota, presupuesto, reasignar, resolver hallazgos y repetir
+  compuertas; la caja de mensaje admite varias líneas (Ctrl+J), historial y borrador; F3 abre lo siguiente que
+  espera.
+- **App y web.** Visor de artefactos a pantalla completa con zoom y anterior/siguiente, «atrás» que vuelve a
+  donde estabas, conversación ancha en pantallas grandes, permisos primero y con su plazo (si contestas uno ya
+  caducado, te lo dice), y vídeo a pantalla completa en Android.
+- **Menos consumo.** Un solo sondeo de cuota de agy compartido, la tarjeta se mira cada minuto si nada local
+  trabaja, el buzón relee solo lo que cambió, los registros crudos no guardan mensajes parciales y se comprimen a
+  los 7 días, y `orq status` contesta en segundos con carpetas enormes (enseña la última medida y su antigüedad, o
+  «al menos»).
+
 ## 0.14.0 (2026-12-23)
 - **Al actualizar.** Reinicia todas las sesiones de orq abiertas: las antiguas no ven la cola de cerrojos. La
   primera sesión limpia también las carpetas de los tickets ya cerrados (con el trabajo integrado, carpeta y rama;

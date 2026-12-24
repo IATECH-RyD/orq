@@ -101,7 +101,10 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
 ## 4. Lo que ves en la app
 
 - **Esquema.** El Maestro arriba y una columna por ticket abierto, con quién trabaja en cada uno, su
-  modelo y lo que hace ahora.
+  modelo y lo que hace ahora. Un ticket que no avanza dice por qué y desde cuándo (plaza, tarjeta
+  gráfica, cuota, sitio en disco, cerrojo, su turno en un lote u otro ticket). Un agente que repite la
+  misma llamada sale como «DA VUELTAS», y su detalle dice cuál y cuántas veces seguidas; orq lo corta solo
+  si insiste.
 - **Espacio.** La misma información como un sistema: el Maestro en el centro, los tickets orbitando y
   los agentes como lunas. Se cambia con el botón de vista. La leyenda (botón ⓘ) va arriba; la tarjeta de
   lo que tocas sale abajo, sin taparla.
@@ -117,7 +120,10 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
     que pediste o cuando preguntas. Si un aviso de orq no trae nada para ti, deja una línea que empieza por
     «[registro]»: va a Actividad y no suena. En el ordenador esa línea se ve atenuada.
 - **Te esperan.** Lo que necesita tu decisión: aprobar, devolver, cancelar o integrar un ticket, y las
-  preguntas que te dejó el Maestro. **Devolver al autor** vuelve a poner el ticket en la cola con tu nota
+  preguntas que te dejó el Maestro. Los **permisos pendientes** van arriba del todo, cada uno con lo que le
+  queda («caduca en N min»); la lista no se redibuja mientras tienes un dedo encima. La ficha del ticket
+  dice por qué espera y desde cuándo. Un ticket con hallazgos graves sin cita verificada no sale como listo
+  para integrar, sino en «Fallos y atascos». **Devolver al autor** vuelve a poner el ticket en la cola con tu nota
   para el mismo agente; **Pasar al Maestro** le cuenta al Maestro qué falló o qué quieres (escrito o
   dictado) y él decide cómo seguir: devolverlo con una nota, rehacerlo en tickets nuevos o lo que pidas.
   Lo ves en la conversación. Al pedir **Integrar**, el ticket sale de aquí y queda «POR INTEGRAR»
@@ -126,7 +132,7 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
   «Aprobar sin integrar» cierra lo que no tiene nada que integrar (un informe, algo ya integrado). Con
   trabajo sin integrar, el ticket queda aprobado pero sigue aquí, y orq te dice cómo integrarlo; si está
   escalado, no lo aprueba: se integra tal como está o se cancela (su rama se conserva).
-  - **Te toca**, fijada arriba: lo que el Maestro te dejó por hacer a ti (probar algo en el móvil,
+  - **Te toca**, arriba, solo por debajo de los permisos pendientes: lo que el Maestro te dejó por hacer a ti (probar algo en el móvil,
     contestar una pregunta, mirar un ticket), con una casilla por paso. Tocas la fila entera para marcarlo
     hecho y otra vez para deshacerlo; el Maestro lo ve al momento. Si el Maestro cambió la lista mientras
     la mirabas, no se marca nada y ves la nueva. Poner o borrar la lista es cosa suya (`orq pendientes`).
@@ -143,7 +149,8 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
     acabe antes, apágalo). Cada vez que se enciende o se alarga desde un teléfono te llega un aviso.
   - **Integrar todos**, sobre «Listos para integrar» cuando hay dos o más: orq calcula el orden y te lo
     enseña antes de pedir nada (por qué va cada uno donde va, y cuáles se quedan fuera y por qué; por
-    ejemplo, porque chocan con otro), y si después de cada uno se publica la rama o no, como lo dice la
+    ejemplo, porque chocan con otro, o porque su revisor pide cambios con hallazgos graves sin cita
+    verificada), y si después de cada uno se publica la rama o no, como lo dice la
     terminal. Si al confirmar el plan ya no es el que viste (llegó otro ticket, alguno cambió), no se pide
     nada y ves el nuevo. Si otro orq pide uno de esos tickets justo en ese instante, el lote se pide hasta
     ahí y te lo dice. Mientras el lote avanza, cada ticket dice si se
@@ -175,6 +182,18 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
   enseña aislada (sin scripts, sin red, los enlaces no se abren) o como código. JSON se pliega y CSV se ve
   como tabla; una muy grande enseña su principio (60 columnas y unas 20 000 celdas como mucho), lo dice, y
   entera está en «Texto». Si hay varias versiones de un título, se salta entre ellas arriba.
+  - **Imágenes y vídeos** ocupan la pantalla entera, también con el teléfono en horizontal. En una imagen:
+    pellizca o toca dos veces para acercar, arrastra para moverla y toca una vez para dejar solo la imagen
+    (otra vez, y vuelve la barra). El vídeo lleva los controles del teléfono. La **ⓘ** enseña la nota, la
+    versión y de dónde viene. En la app de Android, el botón de pantalla completa del vídeo lo pone sobre
+    toda la ventana, sin las barras del sistema (deslizando desde un borde salen un momento); se sale con el
+    mismo botón o con el atrás del teléfono, que entonces no cierra el visor, y también al pasar la app a
+    segundo plano.
+  - **Pasar de uno a otro** sin volver a la lista: desliza a los lados, o usa las flechas de la pantalla o
+    del teclado. Va en el orden de la lista, con la búsqueda y los filtros que tenías; si lo abriste desde
+    un ticket o la conversación, por los archivos de ese ticket o artefacto.
+  - **Cerrar**: la ✕ (o «Volver»), el gesto o botón atrás del teléfono, o Escape. La lista sigue donde
+    estaba, por muchos que hayas pasado.
 - **Entregas** (desde la ficha de un ticket). Los informes y archivos de ese ticket, con el mismo visor.
   Todo se descifra en el teléfono.
 - **Sesiones.** Los proyectos abiertos, «Abrir un proyecto», este teléfono, los avisos, el tema y la

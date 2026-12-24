@@ -405,7 +405,7 @@ export function createDemo(variant) {
     decisions: [
       // a permission: an agent stopped mid-turn, as src/orq/core/permissions.py words it
       { id: 'D-006', kind: 'permiso', question: 'autor de T-013 (claude:sonnet) pide usar Bash: npm install --save-dev stripe-mock\nPara qué: Probar el webhook contra una pasarela simulada, sin tocar la de verdad.\n«Permitir siempre en este proyecto» añade la regla Bash(npm install*).',
-        options: ['Permitir', 'Permitir siempre en este proyecto', 'Rechazar'], recommended: null, interim: null, tickets: ['T-013'], created: t0 - 134 },
+        options: ['Permitir', 'Permitir siempre en este proyecto', 'Rechazar'], recommended: null, interim: null, tickets: ['T-013'], created: t0 - 134, expires: t0 - 134 + 1800 },
       { id: 'D-007', kind: 'decision', created: t0 - 1470, question: 'Falta que confirmes si seguimos con el Plan de implementación v01: tres tickets, el calendario y el cobro uno detrás de otro.', options: ['Seguir con el plan', 'Cambiar el orden de las fases', 'Esperar'], recommended: 'Seguir con el plan', interim: 'Seguir con el plan', tickets: [], artifacts: [PLAN_REF] },
       { id: 'D-004', kind: 'decision', created: t0 - 1800, question: '¿Hasta cuándo se puede cancelar una reserva sin coste?', options: ['Hasta 24 h antes', 'Hasta 2 h antes', 'Siempre'], recommended: 'Hasta 24 h antes', interim: 'Hasta 24 h antes', tickets: ['T-012'] },
       { id: 'D-005', kind: 'decision', created: t0 - 900, question: '¿Con qué se mandan los correos?', options: ['Un servicio de envío con API', 'Un servidor SMTP propio', 'Solo avisos dentro de la app'], recommended: 'Un servicio de envío con API', interim: 'Un servicio de envío con API', tickets: ['T-014'] },
@@ -450,6 +450,11 @@ export function createDemo(variant) {
 
   // -- tickets ---------------------------------------------------------------
 
+  /** What holds a ticket as the bridge sends it: `wait`, and the same in `waiting_for` (models.py). */
+  function held(kind, text, since) {
+    return { wait: { kind, text, since }, waiting_for: { kind, label: text, action: '', reason: kind, since } };
+  }
+
   function ticket(id, kind, title, state, label, extra) {
     const t = {
       id, kind, title, state, label, needs_human: false, active: false, closed: false, round: 0,
@@ -485,6 +490,7 @@ export function createDemo(variant) {
     needs_human: true, author: FLASH, reviewers: [SONNET], cost: 0, note: 'ventana de 5h agotada en Gemini', updated: t0 - 1200,
     waiting_for: { kind: 'quota_reassign', label: 'Espera cuota de Gemini; Anthropic tiene margen', action: 'reassign_suggested', from_label: 'Gemini', to_label: 'Anthropic', agent: 'claude:sonnet@medium' },
     brief: 'Una página con los tres planes, sus precios y lo que incluye cada uno, enlazada desde la portada.', gates: ['lint', 'tests'], actions: ['reassign', 'requeue', 'cancel'],
+    wait: { kind: 'quota', text: 'Espera cuota: ventana de 5h agotada en Gemini', since: t0 - 86400 * 3 },
     history: [{ ts: t0 - 86400 * 3 - 500, state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' },
       { ts: t0 - 86400 * 3, state: 'PAUSED_QUOTA', label: 'PAUSA CUOTA', by: 'orq', note: 'ventana de 5h agotada en Gemini' }],
     runs: [],
@@ -664,8 +670,23 @@ export function createDemo(variant) {
 
   ticket('T-015', 'asset', 'Ilustraciones para el calendario vacío', 'WAITING_LOCK', 'ESPERA CERROJO', {
     author: SDXL, reviewers: [HAIKU], note: 'espera la tarjeta gráfica: la usa qwen en local (T-014)', updated: t0 - 500, actions: ['cancel'],
+    ...held('card', 'Espera la tarjeta gráfica: la usa qwen en local (T-014)', t0 - 500),
     brief: 'Tres ilustraciones planas, con los colores de la marca, para la pantalla «No quedan horas libres esta semana».', locks: ['gpu'],
     history: [{ ts: t0 - 520, state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' }, { ts: t0 - 500, state: 'WAITING_LOCK', label: 'ESPERA CERROJO', by: 'orq', note: 'espera la tarjeta gráfica: la usa qwen en local (T-014)' }],
+  });
+
+  // at work and not going on: its author delivered, its reviewer has no seat
+  ticket('T-021', 'implement', 'Avisar al negocio de cada reserva nueva', 'REVIEW', 'REVISION', {
+    active: true, author: SONNET, reviewers: [GPT], cost: 0.27, updated: t0 - 800, gates: ['lint', 'tests'], actions: ['cancel'],
+    brief: 'Un aviso al negocio cuando entra una reserva, con la hora y el nombre.',
+    ...held('seat', 'Espera plaza para lanzar revisor: ya hay 2 agentes de OpenAI en marcha (tope 2)', t0 - 780),
+    history: [{ ts: t0 - 1400, state: 'AUTHORING', label: 'AUTOR', by: 'orq', note: '' }, { ts: t0 - 800, state: 'REVIEW', label: 'REVISION', by: 'orq', note: '' }],
+  });
+  ticket('T-022', 'implement', 'Recibo del pago por correo', 'QUEUED', 'EN COLA', {
+    author: FLASH, reviewers: [SONNET], updated: t0 - 300, actions: ['reassign', 'cancel'],
+    brief: 'Mandar el recibo cuando el cobro se confirma.',
+    ...held('after', 'Espera a T-013', t0 - 300),
+    history: [{ ts: t0 - 300, state: 'QUEUED', label: 'EN COLA', by: 'maestro', note: '' }],
   });
 
   const summary = (t) => {
@@ -676,6 +697,7 @@ export function createDemo(variant) {
 
   function move(t, state, label, note = '', by = 'orq') {
     t.waiting_for = null;        // the PC says it again on every summary: a demo ticket that moves stops waiting
+    t.wait = null;
     t.state = state;
     t.label = label;
     t.note = note;
@@ -721,7 +743,8 @@ export function createDemo(variant) {
     delete out.pleno;
     delete out.todo;
     delete out.batch;
-    if (Array.isArray(out.tickets)) out.tickets = out.tickets.map(({ same_lab_audit: _a, batch: _b, ...rest }) => rest);
+    if (Array.isArray(out.tickets)) out.tickets = out.tickets.map(({ same_lab_audit: _a, batch: _b, wait: _w, ...rest }) => rest);
+    if (Array.isArray(out.decisions)) out.decisions = out.decisions.map(({ expires: _x, ...rest }) => rest);
     return out;
   };
 

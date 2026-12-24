@@ -6,6 +6,7 @@ The forbidden terms here are invented: the real list lives outside the repositor
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 import tempfile
@@ -204,6 +205,89 @@ def test_the_tests_run_in_a_second_copy_and_stop_the_export_when_they_fail(priva
     assert run(private, terms, "--destino", str(tmp_path / "mal"), gates=("--sin-gitleaks",)) == 1
     assert "pruebas: FALLAN" in capsys.readouterr().out
     assert not (tmp_path / "mal").exists()
+
+
+#: a «pytest» that only writes down how it was launched
+RECORDS = "import json, sys; open({log!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n'); sys.exit({code})"
+
+
+@pytest.mark.parametrize(("option", "added"), [
+    ((), ["-n", "8"]), (("--procesos", "3"), ["-n", "3"]), (("--procesos", "1"), []), (("--procesos", "0"), [])])
+def test_pytest_runs_in_as_many_processes_as_asked(private, terms, tmp_path, monkeypatch, option, added):
+    log = tmp_path / "ordenes.txt"
+    code = RECORDS.format(log=str(log), code=0)
+    monkeypatch.setattr(exportar, "TESTS", (("pytest", [sys.executable, "-c", code]),
+                                            ("node", [sys.executable, "-c", code, "relay"])))
+    assert run(private, terms, *option, gates=("--sin-gitleaks",)) == 0
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [added, ["relay"]]      # node, as it was
+
+
+def test_a_negative_number_of_processes_stops_the_export(private, terms, capsys):
+    assert run(private, terms, "--procesos", "-1") == 1
+    assert "--procesos" in capsys.readouterr().out
+
+
+def test_a_failure_that_says_of_no_test_is_not_repeated(private, terms, tmp_path, capsys, monkeypatch):
+    log = tmp_path / "ordenes.txt"
+    monkeypatch.setattr(exportar, "TESTS",
+                        (("pytest", [sys.executable, "-c", RECORDS.format(log=str(log), code=1)]),))
+    assert run(private, terms, gates=("--sin-gitleaks",)) == 1
+    assert len(log.read_text().splitlines()) == 1
+    assert "pruebas: FALLAN\n" in capsys.readouterr().out
+
+
+#: a suite for a real pytest inside the copy. Each test leaves a file of its own every time it runs: two that write
+#: to the same one at once lose a line on Windows
+SUITE = """import os, tempfile
+
+def seen(name):
+    os.close(tempfile.mkstemp(prefix=name + '-', dir=os.environ['CORRIDAS'])[0])
+
+def test_bien():
+    seen('bien')
+
+def test_otra():
+    seen('otra')
+    {body}
+"""
+
+
+@pytest.fixture
+def real_pytest(private, tmp_path, monkeypatch):
+    """Commit a small suite and run it with the real pytest and xdist; returns the names of what ran, in order."""
+    for name in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT"):
+        monkeypatch.delenv(name, raising=False)                   # those of the run this test is part of
+    monkeypatch.setattr(exportar, "TESTS", (("pytest", [sys.executable, "-m", "pytest", "-q"]),))
+    ran = tmp_path / "corridas"
+    ran.mkdir()
+    monkeypatch.setenv("CORRIDAS", str(ran))     # not in the suite: a path of this computer is a leftover
+
+    def with_body(body: str):
+        commit(private, {"tools/publico/publico.allow": ALLOW + "tests/**\npytest.ini\n", "pytest.ini": "[pytest]\n",
+                         "tests/test_suelta.py": SUITE.format(body=body)})
+        return lambda: sorted(path.name.split("-")[0] for path in ran.iterdir())
+    return with_body
+
+
+@pytest.mark.parametrize(("body", "processes", "code", "summary", "ran"), [
+    # fails only beside others: repeated in series, alone
+    ("assert 'PYTEST_XDIST_WORKER' not in os.environ", "2", 0, "pasan (1 repetida en serie)", ["bien", "otra", "otra"]),
+    ("assert False", "2", 1, "FALLAN (1 repetida en serie)", ["bien", "otra", "otra"]),
+    # asked to run in series, there is nothing to repeat
+    ("assert False", "1", 1, "FALLAN", ["bien", "otra"]),
+    # a process that dies may leave tests unrun: everything again
+    ("if 'PYTEST_XDIST_WORKER' in os.environ: os._exit(1)", "2", 0, "batería entera repetida en serie",
+     ["bien", "bien", "otra", "otra"]),
+])
+def test_what_fails_in_parallel_is_repeated_in_series(private, terms, capsys, real_pytest, body, processes, code,
+                                                      summary, ran):
+    names = real_pytest(body)
+    assert run(private, terms, "--procesos", processes, gates=("--sin-gitleaks",)) == code
+    said = capsys.readouterr().out
+    assert summary in said.split("== Resumen ==")[1], said
+    assert names() == ran, said
+    if "repetida" in summary:
+        assert "  tests/test_suelta.py::test_otra" in said
 
 
 def test_a_destination_with_things_in_it_is_left_alone(private, terms, tmp_path):

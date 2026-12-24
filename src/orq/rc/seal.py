@@ -41,6 +41,17 @@ TAG = 16
 READ_ATTEMPTS = 5
 READ_WAIT_S = 0.03
 
+#: the stamp of a file that could not be looked at. It says nothing, so it is never the same as another
+NO_STAMP = (0, 0, 0)
+
+#: making, setting aside and changing the key file, one thread at a time (they also share a temporary name)
+_writing = threading.RLock()
+
+
+def unchanged(stamp: tuple[int, int, int], known: tuple[int, int, int]) -> bool:
+    """Whether a file is the one that was read, by its stamps. Two looks that failed are not a match."""
+    return stamp != NO_STAMP and stamp == known
+
 
 class Unsealed(Exception):
     """Something sealed did not open: wrong key, wrong context, or tampered with."""
@@ -100,6 +111,9 @@ class House:
 
     kid: str
     key: bytes
+    #: the phones this key was made against. It travels in the key's own file: whoever reads the new key
+    #: knows, even with a device list read a moment before, that it is not for them
+    out: tuple[str, ...] = ()
 
     @staticmethod
     def path() -> Path:
@@ -109,28 +123,52 @@ class House:
     def load(cls) -> "House":
         """The house key on disk; a new one only when there is no file. A read that fails is tried again and
         then said (``HouseUnreadable``), never answered with another key: the paired phones would stop opening
-        what the computer sends. A file that holds no key is set aside, not written over."""
+        what the computer sends. A file that holds no key, read as many times, is set aside, not written over."""
         path = cls.path()
-        for attempt in range(READ_ATTEMPTS):
+        for attempt in range(1, READ_ATTEMPTS + 1):
             try:
-                data = path.read_bytes()
-                break
+                house = cls._parse(path.read_bytes())
             except FileNotFoundError:
-                return cls.rotate()
+                break
             except OSError as exc:      # on Windows, a read that meets another process's rename
-                if attempt == READ_ATTEMPTS - 1:
-                    raise HouseUnreadable(f"no se pudo leer la clave de la casa ({path}): {exc.strerror or exc}. "
-                                          "No se ha cambiado ni escrito nada") from exc
-                time.sleep(READ_WAIT_S * (attempt + 1))
+                if attempt == READ_ATTEMPTS:
+                    raise cls._unread(path, exc) from exc
+            else:
+                if house is not None:
+                    return house
+            if attempt < READ_ATTEMPTS:
+                time.sleep(READ_WAIT_S * attempt)
+        with _writing:
+            # read again: another thread may have put a good key there while this one waited for its turn
+            try:
+                house = cls._parse(path.read_bytes())
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise cls._unread(path, exc) from exc
+            else:
+                if house is not None:
+                    return house
+                cls._set_aside(path)
+            try:
+                return cls.rotate()
+            except OSError as exc:
+                raise HouseUnreadable(f"no se pudo guardar una clave de la casa nueva ({path}): "
+                                      f"{exc.strerror or exc}") from exc
+
+    @classmethod
+    def _parse(cls, data: bytes) -> "House | None":
         try:
             raw = json.loads(data.decode("utf-8"))
-            house = cls(kid=str(raw["kid"]), key=unb64u(str(raw["key"])))
-            if len(house.key) == 32 and len(house.kid) == 8:
-                return house
+            house = cls(kid=str(raw["kid"]), key=unb64u(str(raw["key"])), out=tuple(str(d) for d in raw.get("out") or ()))
         except (ValueError, TypeError, KeyError):
-            pass
-        cls._set_aside(path)
-        return cls.rotate()
+            return None
+        return house if len(house.key) == 32 and len(house.kid) == 8 else None
+
+    @staticmethod
+    def _unread(path: Path, exc: OSError) -> HouseUnreadable:
+        return HouseUnreadable(f"no se pudo leer la clave de la casa ({path}): {exc.strerror or exc}. "
+                               "No se ha cambiado ni escrito nada")
 
     @staticmethod
     def _set_aside(path: Path) -> None:
@@ -149,26 +187,30 @@ class House:
               "y se crea una clave nueva.", file=sys.stderr)
 
     @classmethod
-    def rotate(cls) -> "House":
-        """A new house key. Whoever held the old one (a revoked phone) opens nothing sent from now on."""
-        house = cls(kid=secrets.token_hex(4), key=secrets.token_bytes(32))
+    def rotate(cls, out: tuple[str, ...] = ()) -> "House":
+        """A new house key. Whoever held the old one (a revoked phone) opens nothing sent from now on. ``out``:
+        the phones it is made against, which are never given it (``Book.declared``)."""
+        house = cls(kid=secrets.token_hex(4), key=secrets.token_bytes(32), out=tuple(out))
         path = cls.path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps({"kid": house.kid, "key": b64u(house.key)}))
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        kept = {"kid": house.kid, "key": b64u(house.key), **({"out": list(house.out)} if house.out else {})}
+        with _writing:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(path, json.dumps(kept))
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         return house
 
     @classmethod
     def stamp(cls) -> tuple[int, int, int]:
         """What tells one save of the key from another. The time alone does not: the file clock moves in steps
-        of some milliseconds. Every save is a new file renamed over the old one, so its id changes."""
+        of some milliseconds. Every save is a new file renamed over the old one, so its id changes.
+        ``NO_STAMP`` when it cannot be looked at: compare with ``unchanged``."""
         try:
             stat = cls.path().stat()
         except OSError:
-            return 0, 0, 0
+            return NO_STAMP
         return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
     def wrap(self, pc: str, dev: str, device_key_: bytes) -> str:

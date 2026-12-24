@@ -15,7 +15,7 @@ from orq.core.labs import ANTHROPIC, GOOGLE, OPENAI, UNKNOWN, lab_of, same_lab
 from orq.core.mailbox import DecisionStore, Mailbox, MailboxError
 from orq.core.models import Decision, Ticket
 from orq.core.quota import POOL_AGY_3P, POOL_ANTHROPIC, POOL_ARGON, POOL_GEMINI, QuotaBoard, pool_for
-from orq.core.review import lab_rule_violation, out_of_scope, verify_findings
+from orq.core.review import MIN_RELOCATE, finding_items, lab_rule_violation, out_of_scope, render_verdict, verify_findings
 
 
 # -- labs ----------------------------------------------------------------
@@ -117,12 +117,79 @@ def test_citations_are_checked_against_the_files(tmp_path):
     ]
     got = [f["citation"] for f in verify_findings(findings, tmp_path)]
     assert got[0] == "ok" and got[1] == "ok"
-    assert got[2] == "la cita está en la línea 5, no en la 1"
+    assert got[2] == "la cita está en la línea 5, no en la 1; no se recoloca porque es demasiado corta"
     assert got[3] == "la cita no aparece en el archivo"
     assert got[4] == "el archivo no existe en ese commit"
     assert "fuera de rango" in got[5]
     assert got[6] == "ruta fuera del repositorio"
     assert got[7] == "sin cita literal"
+
+
+def _cited(tmp_path, quote, line, text=None, **extra):
+    rows = [f"relleno_{n} = {n}" for n in range(1, 41)]
+    rows[19] = "    total = precio * cantidad"
+    rows[29], rows[34] = "    return calcular(total)", "    return calcular(total)"
+    rows[9] = "    x = y"
+    (tmp_path / "a.py").write_text("\n".join(rows) if text is None else text, encoding="utf-8")
+    return verify_findings([{"file": "a.py", "line": line, "quote": quote, "severity": "major", "problem": "p", **extra}],
+                           tmp_path)[0]
+
+
+def test_a_misplaced_quote_that_appears_once_is_moved_to_its_line(tmp_path):
+    moved = _cited(tmp_path, "total  =  Precio *\n cantidad", 3)              # compared as always: spaces and case
+    assert (moved["citation"], moved["line"], moved["line_given"]) == ("ok", 20, 3)
+    assert finding_items([moved])[0]["line"] == 20 and finding_items([moved])[0]["line_given"] == 3
+    report = render_verdict("T-1", "agy:gemini-4-neon-high", {"verdict": "REQUEST_CHANGES"}, [moved])
+    assert "a.py:20 (cita verificada; línea recolocada: el revisor dio la 3)" in report
+    assert "con cita verificada: 1 (con la línea recolocada: 1); con cita que no se sostiene: 0" in report
+    several = _cited(tmp_path, "relleno_18 = 18\nrelleno_19 = 19\n\n    total = precio", 2)   # it starts at the first one
+    assert (several["citation"], several["line"]) == ("ok", 18)
+
+
+def test_a_misplaced_quote_that_identifies_nothing_stays_unverified(tmp_path):
+    for quote, line, why in [
+        ("return calcular(total)", 5, "la cita está en la línea 30, no en la 5; no se recoloca porque aparece 2 veces"),
+        ("x = y", 30, "la cita está en la línea 10, no en la 30; no se recoloca porque es demasiado corta"),
+        ("total = precio / cantidad", 3, "la cita no aparece en el archivo"),
+        ("return calcular(total)", 900, "línea 900 fuera de rango (el archivo tiene 40)"),
+        ("x = y", 0, "línea 0 fuera de rango (el archivo tiene 40)"),
+    ]:
+        got = _cited(tmp_path, quote, line, line_given=7)                      # the reviewer cannot write orq's note
+        assert (got["citation"], got["line"], "line_given" in got) == (why, line, False)
+        assert "línea recolocada" not in render_verdict("T-1", "agy:gemini-4-neon-high", {}, [got])
+        assert "line_given" not in finding_items([got])[0]
+
+
+@pytest.mark.parametrize("line", [0, -1, 41, 900])
+def test_a_quote_is_not_moved_from_a_line_the_file_does_not_have(tmp_path, line):
+    got = _cited(tmp_path, "total = precio * cantidad", line)
+    assert got["citation"] == f"línea {line} fuera de rango (el archivo tiene 40)"
+    assert got["line"] == line and "line_given" not in got
+
+
+def test_a_quote_is_not_moved_into_a_longer_identifier(tmp_path):
+    text = "\n" * 20 + "x = recalcular_total_2(Aa)\n"
+    for quote in ("calcular_total_2(Aa)", "recalcular_total", "recalcular_total_2(A", "calcular_total"):
+        got = _cited(tmp_path, quote, 1, text)
+        assert got["citation"].endswith("no se recoloca porque solo coincide dentro de una palabra más larga"), quote
+        assert got["line"] == 1 and "line_given" not in got
+        assert _cited(tmp_path, quote, 20, text)["citation"] == "ok"           # near its line, as before
+    # whole words, and a quote that starts or ends in punctuation, are moved
+    for quote in ("recalcular_total_2", "= recalcular_total_2(", "x = recalcular_total_2(Aa)"):
+        assert (_cited(tmp_path, quote, 1, text)["citation"], _cited(tmp_path, quote, 1, text)["line"]) == ("ok", 21)
+
+
+def test_a_quote_near_its_line_is_verified_as_before(tmp_path):
+    for quote, line in [("x = y", 7), ("x = y", 13), ("return calcular(total)", 32), ("total = precio * cantidad", 23)]:
+        got = _cited(tmp_path, quote, line)                                    # short or repeated: near is enough
+        assert (got["citation"], got["line"], "line_given" in got) == ("ok", line, False)
+
+
+def test_the_length_of_a_quote_counts_letters_and_digits(tmp_path):
+    enough, short = "a" * MIN_RELOCATE, "b" * (MIN_RELOCATE - 1)
+    text = "\n" * 20 + f"{enough}\n{short} ((((( ))))) -----\n"
+    assert _cited(tmp_path, enough, 1, text)["citation"] == "ok"
+    assert "demasiado corta" in _cited(tmp_path, f"{short} ((((( ))))) -----", 1, text)["citation"]
 
 
 def test_scope():
@@ -243,7 +310,9 @@ def test_fleet_tells_waiting_on_a_process_from_silence():
     view.set_state(F.THINKING, "", now - 1200)
     view.shell_running, view.last_event = False, now - 1200
     assert view.shown_state(now, stall_s=600) == F.SILENT
-    view.recent_tools = ["Read a"] * 5
+    for _ in range(5):
+        assert not view.looping()
+        view.called({"name": "Read", "input": {"file_path": "a"}}, "Read a")
     assert view.looping()
 
 

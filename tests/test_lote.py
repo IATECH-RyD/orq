@@ -344,6 +344,44 @@ def test_as_the_maestro_what_it_could_not_integrate_alone_stays_out_named(repo, 
     assert "1. T-002" in shown and "2. T-003" in shown and "Quedan fuera" not in shown
 
 
+def _doubt(hub: Hub, ticket: Ticket) -> None:
+    """A reviewer asks for changes with a major finding whose citation orq could not verify."""
+    ticket.verdicts = [{"reviewer": "agy:x", "round": 0, "verdict": "REQUEST_CHANGES", "findings": 1,
+                        "items": [{"n": 1, "severity": "major", "citation": "no_encontrada", "problem": "p"}]}]
+    hub.mailbox.save(ticket)
+
+
+async def test_the_person_may_still_integrate_a_doubted_one_on_its_own(repo, capsys, told):
+    hub, scheduler = _setup(repo)
+    _branch(repo, "T-001", {"a.txt": "a\n"})
+    _doubt(hub, _waiting(hub, repo, "T-001", 100))
+    assert cli.main(["ticket", "integrate", "T-001", "-C", str(repo)]) == 0
+    await _work(scheduler)
+    assert hub.mailbox.get("T-001").state == M.DONE
+
+
+async def test_grave_findings_without_a_verified_citation_keep_a_ticket_out_until_decided(repo, capsys, told):
+    hub, scheduler = _setup(repo)
+    _branch(repo, "T-001", {"a.txt": "a\n"})
+    _branch(repo, "T-002", {"b.txt": "b\n"})
+    _branch(repo, "T-003", {"c.txt": "c\n"}, base="orq/t-002")
+    _waiting(hub, repo, "T-001", 100)
+    _doubt(hub, _waiting(hub, repo, "T-002", 200))
+    _waiting(hub, repo, "T-003", 300)
+    assert lote.count(hub.profile, hub.mailbox.list()) == 2
+    assert cli.main(["ticket", "integrate", "--todos", "-C", str(repo)]) == 0
+    shown = capsys.readouterr().out
+    assert "1. T-001" in shown and "2." not in shown and "Quedan fuera (2)" in shown
+    assert "T-002 «trabajo T-002»: el revisor pide cambios con hallazgos graves sin cita verificada" in shown
+    assert "orq ticket resolve T-002 <n>" in shown and "T-003 «trabajo T-003»: su rama está hecha sobre T-002" in shown
+    assert _asked(hub, "T-002") == [] and _asked(hub, "T-003") == []
+    await _work(scheduler)
+    assert hub.mailbox.get("T-001").state == M.DONE and hub.mailbox.get("T-002").state == M.AWAITING_HUMAN
+    # once the person settles the finding it goes in with the rest
+    assert cli.main(["ticket", "resolve", "T-002", "1", "--why", "no aplica", "-C", str(repo)]) == 0
+    assert lote.plan(hub.profile, hub.mailbox.list()).ids() == ["T-002", "T-003"]
+
+
 # -- the interface -----------------------------------------------------------------------------------------------
 
 @pytest.fixture

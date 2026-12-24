@@ -309,7 +309,19 @@ export function mergeSteps(t, merge, { compact = false } = {}) {
 }
 
 const WAITING_STATES = new Set(['AWAITING_HUMAN', 'ESCALATED', 'FAILED', 'PAUSED_QUOTA']);
-const WAIT_TONE = { ready: 'ok', review: 'ok', queued: 'live', integrating: 'live', budget: 'warn', quota_reassign: 'quota' };
+const WAIT_TONE = { ready: 'ok', review: 'ok', queued: 'live', integrating: 'live', budget: 'warn', quota_reassign: 'quota', unverified: 'warn' };
+
+/** What holds a ticket and since when, `{text, since}` (bridge.wait_view: a seat, the graphics card, quota, the
+ *  disk, a lock, its batch, another ticket); null when nothing does. */
+export function waitOf(t) {
+  if (!t) return null;
+  if (t.wait && t.wait.text) return { kind: t.wait.kind, text: String(t.wait.text), since: Number(t.wait.since) || 0 };
+  const why = t.waiting_for;        // a computer whose orq sends the reason only there
+  return why && why.since && why.label ? { kind: why.reason || why.kind, text: String(why.label), since: Number(why.since) || 0 } : null;
+}
+
+export const sinceText = (since) => (since ? `desde ${fmtWhen(since)}` : '');
+const sentence = (text) => String(text).replace(/\.?$/, '.');
 
 export function standing(t, verdicts = []) {
   // an approval of the author's own lab is not one: that goes first, over any «Listo para integrar» (audit.js)
@@ -318,9 +330,18 @@ export function standing(t, verdicts = []) {
   }
   const said = baseStanding(t, verdicts);
   const why = t.waiting_for;
-  if (!why || !why.label || !WAITING_STATES.has(t.state)) return said;
-  // the PC names why it waits («Te espera» alone meant too many things): that is the title
-  return { tone: WAIT_TONE[why.kind] || 'bad', title: String(why.label).replace(/\.?$/, '.'), text: waitText(t, why, said.text), kind: why.kind };
+  const holds = waitOf(t);
+  const since = holds && holds.since ? `Desde ${fmtWhen(holds.since)}.` : '';
+  if (why && why.label && WAITING_STATES.has(t.state)) {
+    // the PC names why it waits («Te espera» alone meant too many things): that is the title
+    // the line under a held one would only say the reason again; its place in a batch is more than that
+    const text = [waitText(t, why, holds && !t.batch ? '' : said.text), since].filter(Boolean).join(' ');
+    return { tone: WAIT_TONE[why.kind] || 'bad', title: sentence(why.label), text, kind: why.kind };
+  }
+  if (!holds) return said;
+  // held, queued or at work: what holds it, never «En cola» or «En marcha» alone
+  const title = t.state === 'MERGING' ? `Integrando: ${holds.text.replace(/^./, (c) => c.toLowerCase())}` : holds.text;
+  return { tone: holds.kind === 'quota' ? 'quota' : 'idle', title: sentence(title), text: since, kind: holds.kind };
 }
 
 /** The line under that title: what adds to it, never the title again. */
@@ -330,6 +351,9 @@ function waitText(t, why, fallback) {
   if (why.kind === 'no_agreement') {
     const counts = note.match(/(\d+(?: → \d+)+)/);
     return counts ? `Los hallazgos que bloquean no bajan entre rondas (${counts[1]}). El Maestro puede acotarlo, partirlo o integrarlo como está.` : fallback;
+  }
+  if (why.kind === 'unverified') {
+    return 'Hay hallazgos graves sin una cita que orq pudiera comprobar: no volvieron al autor y tampoco cuenta como aprobado. Míralos en Revisión antes de decidir.';
   }
   if (why.kind === 'permission') return note.replace(/^el autor pide permiso:\s*/i, 'Pide: ');
   if (why.kind === 'quota_reassign') {

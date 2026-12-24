@@ -68,14 +68,23 @@ def test_two_at_once_go_one_after_the_other_in_the_order_of_the_queue(repo, tmp_
     agent = {"ORQ_MODE": "author", "ORQ_ROLE": "autor", "ORQ_TICKET": "T-001", "ORQ_AGENT": "a", "ORQ_LOCK_PROJECT": "juego",
              "ORQ_RUN_RULES": MAY_PYTHON}
     assert locks.reserve("unity", "ci")[0]
-    started = []
+    # every wait is for what has to happen; the deadline only keeps a broken run from hanging
+    hang = 300
+    started, queued = [], []
+
+    def all_queued() -> bool:
+        queued[:] = locks.waits()      # what was seen is what is checked: a later read may fail while one of them writes
+        return len(queued) == len(started)
+
     try:
         for n in "abc":                 # one behind the other, while someone else has it
-            started.append(run(repo, code.replace("{0}", n), **agent))
-            until(lambda: len(locks.waits()) == len(started))
-        assert [w.entry.clase for w in locks.waits()] == [locks.AGENT] * 3 and not log.exists()
-        locks.release("unity", "ci")
-        assert [p.wait(60) for p in started] == [0, 0, 0]
+            proc = run(repo, code.replace("{0}", n), **agent)
+            started.append(proc)
+            until(lambda: all_queued() or proc.poll() is not None, hang)
+            assert proc.poll() is None, proc.stderr.read()
+        assert [w.entry.clase for w in queued] == [locks.AGENT] * 3 and not log.exists()
+        until(lambda: locks.release_all(["unity"], "ci") == [], hang)
+        assert [p.wait(hang) for p in started] == [0, 0, 0]
     finally:
         for proc in started:
             proc.kill()

@@ -85,7 +85,11 @@ def stage(hub: Hub) -> None:
                       target="docs/adr/0016-pagos.md", reviewed_model="fable", created_by="maestro",
                       reviews=[ReviewReq(engine="agy", model="gemini-4-argon-high", role="revisor")],
                       delivery="C:/x/deliveries/T-047-revisor-r0.md",
-                      verdicts=[{"reviewer": "agy:gemini-4-argon@high", "verdict": "REQUEST_CHANGES", "findings": 9, "verified": 7}],
+                      verdicts=[{"reviewer": "agy:gemini-4-argon@high", "verdict": "REQUEST_CHANGES", "findings": 9, "verified": 7,
+                                 "items": [{"n": 1, "severity": "major", "file": "docs/adr/0016-pagos.md", "line": 42,
+                                            "problem": "no dice qué pasa si el segundo paso caduca", "citation": "ok"},
+                                           {"n": 2, "severity": "minor", "file": "docs/adr/0016-pagos.md", "line": 60,
+                                            "problem": "falta el enlace a ADR-0015", "citation": "ok"}]}],
                       runs=[RunRecord(agent_id="y", role="revisor", engine="agy", model="gemini-4-argon-high", ok=True, turns=14,
                                       tokens_in=388_000, tokens_out=6_100)]))
     box.create(Ticket(id="T-046", kind="research", title="Tiempo de carga del calendario en un teléfono de gama media", state=M.PAUSED_QUOTA,
@@ -207,6 +211,18 @@ async def main() -> None:
         await pilot.press("f3")
         await pilot.pause(0.6)
         app.save_screenshot(str(out_dir / "orq-te-esperan.svg"))
+        await pilot.press("escape")
+        app.open_ticket("T-047")
+        await pilot.pause(0.6)
+        app.save_screenshot(str(out_dir / "orq-ficha.svg"))
+        await pilot.press("escape")
+        await pilot.press("escape")
+        await pilot.press("slash")
+        await pilot.pause(0.6)
+        app.save_screenshot(str(out_dir / "orq-mensaje-ordenes.svg"))
+        app.query_one("#prompt").value = "Dos cosas sobre los pagos:\n1. que el segundo paso caduque a los diez minutos\n2. mira antes T-0"
+        await pilot.pause(0.6)
+        app.save_screenshot(str(out_dir / "orq-mensaje.svg"))
     print("capturas en", out_dir)
 
 

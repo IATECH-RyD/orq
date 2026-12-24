@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import paths
 from .core import labs as lab_table
@@ -159,6 +159,33 @@ class Limits(BaseModel):
     #: of its turn, up to these in all; past them the turn ends and its ticket goes back to the queue. 0 = the
     #: fixed top (core/runner.py ``LOCK_WAIT_FIXED_MIN``): no turn is without end
     lock_wait_max_min: float = Field(default=240, ge=0)
+    #: an agent that makes the same call this many times in a row is marked everywhere and the Maestro is told once;
+    #: at ``loop_cut_at`` orq ends its turn and resumes its session with a message that says so, and the second time
+    #: in the same ticket it stops for the person (core/scheduler.py). 0 turns each one off
+    loop_warn_at: int = 5
+    loop_cut_at: int = 12
+    #: after a gate fails, the ones left are run too, so that the author gets every failure at once, when they take no
+    #: locks, have no ``needs`` and their ``timeout_min`` is not above these minutes; 0 = stop at the first failure
+    gate_after_fail_max_min: float = Field(default=10, ge=0)
+
+    #: the minutes a turn of an agent may take, for the agents of a new ticket (``--timeout-min`` wins); a ticket
+    #: already created is changed with ``orq ticket tiempo``
+    turn_timeout_min: float = Field(default=120, gt=0, allow_inf_nan=False)
+
+    @field_validator("loop_warn_at", "loop_cut_at")
+    @classmethod
+    def _repeats_or_off(cls, value: int, info) -> int:
+        if value < 0 or value == 1:
+            raise ValueError(f"{info.field_name}: {value} no vale; son llamadas idénticas seguidas (2 o más), o 0 para "
+                             "apagarlo")
+        return value
+
+    @model_validator(mode="after")
+    def _warn_before_cut(self) -> "Limits":
+        if self.loop_cut_at and self.loop_warn_at >= self.loop_cut_at:
+            raise ValueError(f"loop_cut_at ({self.loop_cut_at}) tiene que ser mayor que loop_warn_at "
+                             f"({self.loop_warn_at}): primero se avisa y luego se corta; 0 apaga cualquiera de los dos")
+        return self
 
     @field_validator("fresh_correction_at")
     @classmethod
@@ -503,12 +530,14 @@ class Profile(BaseModel):
     maestro: MaestroSpec | None = None
     maestro_must_read: list[str] = Field(default_factory=list)
     #: ``[maestro] compact_at``: share of its window past which the Maestro is compacted (by its CLI, or into a clean
-    #: session with a summary), in a pause with nothing running (a long session re-reads its whole context on every call);
-    #: 0: only when its CLI or orq's limit requires it
+    #: session with a summary), while it is free, tickets running or not (a long session re-reads its whole context on
+    #: every call); 0: only when its CLI or orq's limit requires it
     maestro_compact_at: float = 0.0
-    #: ``[maestro] compact_tokens``: the same, by size: once its last call read more than this many tokens. Either of
-    #: the two is enough; 0: off
+    #: ``[maestro] compact_tokens``: the same, by size: once its last call read more than this many tokens; 0: off
     maestro_compact_tokens: int = Field(default=0, ge=0, strict=True)
+    #: ``[maestro] compact_reread_tokens``: the same, by what it has spent: once it has read more than this many tokens
+    #: over all its calls (cache included) since it was last compacted. Any of the three is enough; 0: off
+    maestro_compact_reread_tokens: int = Field(default=0, ge=0, strict=True)
     #: ``[maestro] answer_permissions``: the Maestro may answer the agents' permission requests (core/maestro_permits.py)
     maestro_answers_permissions: bool = False
     #: extra tool permissions for agents that write (Claude ``--allowedTools`` syntax)
@@ -827,6 +856,7 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
         "maestro_answers_permissions": bool(maestro.get("answer_permissions", False)),
         "maestro_compact_at": float(maestro.get("compact_at", 0.0) or 0.0),
         "maestro_compact_tokens": maestro.get("compact_tokens", 0),
+        "maestro_compact_reread_tokens": maestro.get("compact_reread_tokens", 0),
         "author_allowed_tools": agents.get("author_allowed_tools", []),
         "extra_tools": agents.get("extra_tools", []),
         "all_tools": bool(agents.get("all_tools", False)),
@@ -949,11 +979,14 @@ name = "{name}"
 [maestro]
 # default   = "claude:opus@high"     # motor:modelo@esfuerzo para la primera vez; despues orq recuerda el ultimo que usaste
 # must_read = ["CONTRIBUTING.md"]    # lo que el Maestro lee antes de empezar
-# compact_at = 0.3                   # pasado este trozo de su ventana, y sin nada en marcha, se compacta: Claude Code
+# compact_at = 0.3                   # pasado este trozo de su ventana, y con el Maestro libre, se compacta: Claude Code
 #                                    # su propia sesión; los demás siguen en una limpia con un resumen
 # compact_tokens = 250000            # lo mismo por tamaño: cuando su última llamada leyó más que estos tokens (mejor que
-#                                    # compact_at con ventanas enormes); basta una de las dos; 0 = apagado. Ponlo en al
+#                                    # compact_at con ventanas enormes); basta una de las tres; 0 = apagado. Ponlo en al
 #                                    # menos el doble de lo que lee al empezar una sesión
+# compact_reread_tokens = 10000000   # lo mismo por gasto: cuando lo releído en todas sus llamadas (con caché) desde la
+#                                    # última compactación pasa de estos tokens; 0 = apagado. Al compactar pierde
+#                                    # detalle: ponlo en lo que lee en unos 60 turnos (orq rsi lo propone con tus cifras)
 # answer_permissions = true          # el Maestro puede contestar los permisos que piden los agentes (nunca la red,
 #                                    # instalar, push, fuera de la carpeta del ticket, ajustes ni claves)
 
@@ -1011,6 +1044,14 @@ stall_minutes = 10
 #                                    # maximo fijo. Solo por cerrojos declarados (del perfil, del ticket o sus compuertas)
 #                                    # ([locks] aging_min, cuanto se espera antes de subir de clase, va en el config.toml
 #                                    # de orq: la cola es la misma para todos los proyectos)
+# loop_warn_at = 5                   # llamadas identicas seguidas de un agente para marcarlo y avisar al Maestro; 0: nunca
+# loop_cut_at = 12                   # ... y para cortar su turno y retomar su sesion diciendoselo; si reincide en el mismo
+#                                    # ticket, se para para ti. No cuentan las esperas (orq lock, un proceso). 0: nunca
+# gate_after_fail_max_min = 10       # tras fallar una compuerta corren tambien las que quedan con timeout_min hasta estos
+#                                    # minutos, sin locks ni needs: el autor recibe todos los fallos juntos. 0: para en la
+#                                    # primera. Ojo: sin timeout_min una compuerta tiene 60, y no correria
+# turn_timeout_min = 120             # minutos que puede durar un turno de cada agente (autor y revisores) de un ticket
+#                                    # nuevo; --timeout-min al crearlo manda, y orq ticket tiempo cambia uno ya creado
 # ticket_budget_usd = 15             # lo que puede gastar un ticket antes de que decidas si sigue (--budget)
 # ticket_budget_tokens = 50000000    # lo mismo en tokens, para los motores que no dan coste (agy). La suma de todas las
 #                                    # llamadas incluye la caché (en Claude; agy no la cuenta): crece muy deprisa

@@ -233,6 +233,7 @@ def test_creating_asset_tickets_from_the_command_line(repo, capsys, monkeypatch)
 
 
 def test_the_maestro_is_told_never_to_touch_the_card_itself(repo):
+    (repo / "orq.toml").write_text("[comfy]\nport = 8188\n", encoding="utf-8")
     text = build_instructions(load_profile(repo))
     assert "--asset-type texture" in text and "La tarjeta gráfica es de Unity primero" in text
     assert "Nunca arranques ComfyUI ni Ollama" in text and "`orq gpu`" in text

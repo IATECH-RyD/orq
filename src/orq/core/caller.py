@@ -93,6 +93,36 @@ def who(state_dir: Path | None = None, work_folders: list[str] | None = None) ->
     return PERSON
 
 
+def launched_by_agent() -> str:
+    """The role of the ticket's agent (or gate) this process descends from, "" when there is none. An agent can clear
+    ``ORQ_MODE`` or claim to be the Maestro in its own shell, and leave its folder, but not change the environment orq
+    gave to the processes above it. It looks at every ancestor: only for what is worth that (``orq self-update``)."""
+    try:
+        import psutil
+
+        parents = psutil.Process().parents()
+    except Exception:
+        return ""                           # not known: ``who`` has had its say
+    for parent in parents:
+        try:
+            env = parent.environ()
+        except (psutil.Error, OSError):
+            continue                        # another user's, or gone
+        mode = env.get("ORQ_MODE") or ""
+        if mode and mode != MODE_MAESTRO:
+            return env.get("ORQ_ROLE") or "agente"
+    return ""
+
+
+def self_update_refusal(who: str) -> str | None:
+    """Why this caller may not reinstall orq (``orq self-update``, ``orq update``), or None if it may: the person and
+    the Maestro may. An agent of a ticket would run code of its own outside its folder and close every open session."""
+    if who in (PERSON, MAESTRO) and not launched_by_agent():
+        return None
+    return ("un agente de un ticket no actualiza orq: reinstalarlo ejecuta código fuera de tu carpeta y cierra las sesiones "
+            "abiertas. Si tu cambio lo necesita, dilo en tu entrega.")
+
+
 def _base(command: str) -> str:
     """The ``PERSON_ONLY`` entry a command falls under: ``rc pair`` under ``rc``, ``piloto pleno off`` under ``piloto``."""
     head = command.split(" ", 1)[0]

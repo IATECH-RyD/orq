@@ -8,6 +8,7 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.security.spec.ECGenParameterSpec;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -73,6 +74,8 @@ public final class CoreTest {
         names();
         section("esperas");
         backoff();
+        section("pantalla completa del reproductor");
+        fullScreen();
         System.out.println();
         System.out.println(passed + " comprobaciones correctas, " + failed + " fallidas");
         if (failed > 0) System.exit(1);
@@ -698,5 +701,42 @@ public final class CoreTest {
         same("Retry-After que no es un número", 2000L, new Backoff().retryAfter("mañana", 0.5));
         same("sin Retry-After", 2000L, new Backoff().retryAfter(null, 0.5));
         check("una respuesta vacía al instante no es una espera", Backoff.tooFast(40, 0) && !Backoff.tooFast(40, 1) && !Backoff.tooFast(49000, 0));
+    }
+
+    private static void fullScreen() {
+        List<String> did = new ArrayList<>();
+        // as the web view does: told that it is over, it may ask to hide before the telling returns
+        FullScreen[] cycle = new FullScreen[1];
+        cycle[0] = new FullScreen(new FullScreen.Screen() {
+            @Override
+            public void show(Object view) {
+                did.add("show " + view);
+            }
+
+            @Override
+            public void hide(Object view) {
+                did.add("hide " + view);
+            }
+        });
+        FullScreen full = cycle[0];
+        Runnable over = () -> {
+            did.add("over");
+            check("un «ocultar» repetido desde dentro no hace nada", !cycle[0].leave());
+        };
+
+        check("sin vídeo, el atrás no es suyo", !full.on() && !full.leave());
+        same("y no toca nada", Arrays.asList(), did);
+        full.enter("video", over);
+        check("entrar", full.on());
+        check("salir", full.leave() && !full.on());
+        same("se enseña, se quita y se avisa, una vez y en ese orden", Arrays.asList("show video", "hide video", "over"), did);
+        check("salir otra vez no hace nada", !full.leave() && did.size() == 3);
+
+        did.clear();
+        full.enter("uno", over);
+        full.enter("dos", () -> did.add("rechazado"));
+        same("con uno puesto, al segundo se le dice que no", Arrays.asList("show uno", "rechazado"), did);
+        full.leave();
+        same("y el primero sigue y sale como siempre", Arrays.asList("show uno", "rechazado", "hide uno", "over"), did);
     }
 }

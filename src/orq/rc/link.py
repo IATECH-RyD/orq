@@ -14,7 +14,7 @@ import queue
 import ssl
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -116,12 +116,19 @@ class Link:
         status, _ = self.call("GET", f"/pc/file?sid={quote(sid)}&key={key}")
         return status == 200
 
-    def put_file(self, sid: str, key: str, path: Path, house) -> None:
+    def put_file(self, sid: str, key: str, path: Path, house, still: Callable[[], bool] = lambda: True) -> None:
         """Upload a delivered file, sealed piece by piece as it is read: neither the file nor its sealed
-        form is ever whole in memory, and the relay learns neither its name nor its kind."""
+        form is ever whole in memory, and the relay learns neither its name nor its kind. ``still`` is asked
+        before each piece whether ``house`` is still the key to close it with; if not, the upload is cut."""
         size = path.stat().st_size
-        self._put(f"/pc/file?sid={quote(sid)}&key={key}", path, house.sealed_size(size),
-                  lambda fh: house.seal_file(fh, size), "el archivo")
+
+        def pieces(fh) -> Iterator[bytes]:
+            for piece in house.seal_file(fh, size):
+                if not still():
+                    raise LinkError("la clave de la casa cambió mientras se subía el archivo: pídelo otra vez")
+                yield piece
+
+        self._put(f"/pc/file?sid={quote(sid)}&key={key}", path, house.sealed_size(size), pieces, "el archivo")
 
     def put_app(self, path: Path, meta: dict) -> None:
         """Publish the Android app the relay hands out."""
@@ -171,11 +178,16 @@ class Channel:
 
     def __init__(self, link: Link, sid: str, *, announce: Callable[[], tuple[dict, dict]],
                  on_line: Callable[[dict], None], on_state: Callable[[bool, str], None],
-                 loop: asyncio.AbstractEventLoop) -> None:
+                 loop: asyncio.AbstractEventLoop, sift: Callable[[list[dict]], list[dict]] = lambda batch: batch) -> None:
         self.link = link
         self.sid = sid
         #: returns the bodies of ``/pc/devices`` and ``/pc/open``, as they are now
         self._announce = announce
+        #: which of these messages may still go out: what was closed with a key that has been retired may not.
+        #: Asked before every try, because a message waits in the queue and a batch is tried for seconds
+        self._sift = sift
+        #: a declaration is read from disk and told in one go: of two at once, the older would be told last
+        self._declaring = threading.Lock()
         self._on_line = on_line
         self._on_state = on_state
         self._loop = loop
@@ -219,10 +231,11 @@ class Channel:
 
     def redeclare(self) -> dict:
         """Tell the relay the device list again (it changed). Blocking: call it off the event loop."""
-        devices, opening = self._announce()
-        answer = self.link.ask("POST", "/pc/devices", devices)
-        # after a change of the house key the session's card is closed with the new one: open it again
-        self.link.ask("POST", "/pc/open", opening)
+        with self._declaring:
+            devices, opening = self._announce()
+            answer = self.link.ask("POST", "/pc/devices", devices)
+            # after a change of the house key the session's card is closed with the new one: open it again
+            self.link.ask("POST", "/pc/open", opening)
         return answer
 
     # -- threads ---------------------------------------------------------------
@@ -245,11 +258,12 @@ class Channel:
         while not self._stop.is_set():
             started = time.monotonic()
             try:
-                devices, opening = self._announce()
-                answer = self.link.ask("POST", "/pc/devices", devices)
-                if answer.get("paired"):
-                    self._tell(self._on_line, {"t": "paired_list", "paired": answer["paired"]})
-                opened = self.link.ask("POST", "/pc/open", opening)
+                with self._declaring:
+                    devices, opening = self._announce()
+                    answer = self.link.ask("POST", "/pc/devices", devices)
+                    if answer.get("paired"):
+                        self._tell(self._on_line, {"t": "paired_list", "paired": answer["paired"]})
+                    opened = self.link.ask("POST", "/pc/open", opening)
                 conn = self.link.connect(SILENCE_S)
                 self._stream = conn
                 conn.request("GET", self.link.base + f"/pc/stream?sid={quote(self.sid)}", headers=self.link.headers())
@@ -333,8 +347,13 @@ class Channel:
                     break
                 try:
                     conn = conn or self.link.connect(30.0)
+                    if conn.sock is None:
+                        conn.connect()      # it may take long: before looking at the key, not after
+                    batch = self._sift(batch)
+                    if not batch:
+                        break
                     status, _ = self.link.call("POST", f"/pc/send?sid={quote(self.sid)}", {"v": VERSION, "msgs": batch}, conn=conn)
-                except LinkError:
+                except (LinkError, OSError, http.client.HTTPException):
                     status = 0
                     try:
                         conn.close()

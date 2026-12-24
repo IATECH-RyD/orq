@@ -30,6 +30,7 @@ STATE_STYLE = {
     F.RETRY: "yellow",
     F.QUOTA: "bold yellow",
     F.SILENT: "bold red",
+    F.LOOPING: "bold red",
     F.IDLE: "green",
     F.DELIVERED: "green",
     F.FAILED: "bold red",
@@ -49,6 +50,12 @@ TICKET_STYLE = {
 
 #: ticket states that need the user
 NEEDS_HUMAN = (M.AWAITING_HUMAN, M.ESCALATED, M.INTERRUPTED, M.FAILED)
+
+
+def needs_person(ticket: Ticket) -> bool:
+    """Whether a ticket waits for the person, as the phone counts it (rc/bridge.py ``ticket_summary``): one whose
+    integration was already asked for waits for orq."""
+    return ticket.state in NEEDS_HUMAN and not ticket.merge_requested
 
 
 def ago(ts: float, now: float | None = None) -> str:
@@ -224,7 +231,7 @@ def fleet_row(view: AgentView, now: float, stall_s: float, activity_width: int =
     ctx = f"{view.context_pct:.0%}" if view.context_pct is not None else ("" if not view.context_tokens else fmt_tokens(view.context_tokens))
     activity = view.shown_activity
     if view.looping():
-        activity = "(repite la misma llamada) " + activity
+        activity = f"(repite la misma llamada, {view.same_calls} seguidas) " + activity
     if view.denials and not done:
         activity = f"[{view.denials} denegados] " + activity
     dim = "grey50" if done else ""
@@ -407,12 +414,17 @@ def who_text(ticket: Ticket) -> Text:
 
 
 def ticket_row(ticket: Ticket, lock_wait: str = "") -> list[Text]:
-    """Two lines per ticket: what it is, then who does it, or the lock it waits for (``locks.Wait.text``)."""
+    """Two lines per ticket: what it is, then who does it, or why it does not move on and since when
+    (``Ticket.wait_line``). ``lock_wait``: its place in the queue of a lock (``locks.Wait.text``)."""
     style = TICKET_STYLE.get(ticket.state, "white")
     what = Text(shorten(ticket.title, 80))
     what.append(chr(10))
-    if lock_wait:
-        what.append(lock_wait, style="yellow")
+    # what it waits for the person for is said only when «TE ESPERA» would hide it: a reviewer that asked for changes
+    held = "" if ticket.waits_on else ticket.wait_line(lock_wait)
+    if not held and (standing := ticket.waiting_for() or {}).get("kind") == "unverified":
+        held = standing["label"]
+    if held:
+        what.append(held, style="yellow")
     else:
         what.append_text(who_text(ticket))
     state = Text(ticket.state_label() + (f" r{ticket.round}" if ticket.round else ""), style=style)
@@ -433,8 +445,9 @@ def ticket_card(ticket: Ticket) -> list[RenderableType]:
     head.append(f"  {ticket.kind}  ronda {ticket.round}/{ticket.max_rounds}", style="grey62")
     out.append(head)
     out.append(Text(ticket.title, style="bold"))
-    if ticket.waits_on:
-        out.append(Text(despues.line(ticket.waits_on), style="#ffd75f"))
+    standing = ticket.standing_line()
+    if standing:
+        out.append(Text(standing, style="#ffd75f"))
     if ticket.author:
         t = Text("autor:    ")
         t.append_text(lab_badge(ticket.author.lab))
@@ -529,8 +542,10 @@ def decision_line(decision: Decision) -> str:
     return f"Decisión {decision.id}: {shorten(decision.question, 90)}"
 
 
-def ticket_inbox_line(ticket: Ticket) -> str:
-    return f"Ticket {ticket.id} {ticket.state_label()}: {shorten(ticket.title, 70)}"
+def ticket_inbox_line(ticket: Ticket, label: str = "") -> str:
+    """``label``: why it is there, when the ticket itself does not say it (another laboratory has quota)."""
+    label = label or ticket.standing_line()
+    return f"Ticket {ticket.id} {ticket.state_label()}: {shorten(ticket.title, 70)}" + (f" · {label}" if label else "")
 
 
 def pool_hint(board: QuotaBoard, engine: str, model: str) -> str:

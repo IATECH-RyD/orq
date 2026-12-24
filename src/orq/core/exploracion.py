@@ -148,8 +148,11 @@ def excluded(path: str, profile) -> str | None:
 def forbidden_by(ticket: M.Ticket, profile) -> str | None:
     """Why the ticket may not be explored for where it works: the first path that touches ``nunca``, ``reserved``
     or ``risky``; None when none does."""
+    from .context import split_part
+
     text = "\n".join([ticket.title, ticket.brief or "", *ticket.acceptance_criteria])
-    for path in [*ticket.context_files, *ticket.scope.allowed_write_globs, *cited_paths(text)]:
+    context = [split_part(profile.root, name, ticket.base)[0] for name in ticket.context_files]
+    for path in [*context, *ticket.scope.allowed_write_globs, *cited_paths(text)]:
         hit = excluded(path, profile)
         if hit:
             return f"{path} cae en {hit}"
@@ -305,6 +308,7 @@ def rescue(box, ticket_id: str, why: str, state_dir: Path, by: str = "orq") -> M
     ticket.diff = None
     ticket.evidence, ticket.evidence_skipped = [], []
     ticket.merge_requested = False
+    ticket.fresh_pending = None             # what the explored attempt had to correct is of the branch it leaves
     box.save(ticket)
     note = (f"rescate ({why}): {explored['to']} no lo sacó adelante y vuelve a la cola con {explored['from']}, "
             f"lo que pidió el Maestro" + (f"; su intento queda en la rama {old_branch}" if explored["rescued"]["branch"] else ""))

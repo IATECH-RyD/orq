@@ -15,12 +15,12 @@ from .. import paths
 from ..adapters import RunSpec
 from ..adapters.base import MODE_AUTHOR
 from ..config import Profile
-from . import events as E, gpu
+from . import events as E, gpu, models as M, salud
 from .conversations import ConversationStore
 from .events import Ev, EventLog
 from .fleet import Fleet, fmt_tokens
 from .mailbox import DecisionStore, Mailbox
-from .quota import QuotaBoard, fetch_agy_quota
+from .quota import AGY_FRESH_S, AGY_SLACK_S, QuotaBoard, fetch_agy_quota
 from .runner import AgentRun, Outcome
 from .usage import UsageDB
 
@@ -28,6 +28,13 @@ Listener = Callable[[Ev], None]
 
 #: share of its window at which orq warns that an agent is about to run out of context
 OVERFLOW_AT = 0.90
+
+#: states of a ticket with an agent running or still to run
+PENDING_STATES = frozenset({M.QUEUED, M.PAUSED_QUOTA, M.WAITING_LOCK, *M.ACTIVE_STATES})
+
+
+#: why an agy agent does not start while its quota is being read
+READING_QUOTA = "se está leyendo la cuota de agy"
 
 
 class LaunchRefused(Exception):
@@ -68,6 +75,11 @@ class Hub:
         #: local runs of this orq that hold the graphics card
         self._gpu_runs: set[str] = set()
         self._gpu_told = ""
+        #: (the ticket files as last seen, the tickets among them with an agent running or to run)
+        self._pending: tuple[dict[str, float] | None, list] = (None, [])
+        #: when an interface last asked for agy's quota, and the reading a launch is waiting for
+        self._quota_asked = float("-inf")
+        self._quota_reading: asyncio.Task | None = None
         #: tests replace the real CLIs with scripted ones through this hook
         self.argv_factory: Callable[[RunSpec], list[str]] | None = None
 
@@ -123,6 +135,8 @@ class Hub:
         return f"{ticket_id or 'x'}-{safe_role}-{stamp}-{self._seq}"
 
     def can_launch(self, engine: str, model: str) -> tuple[bool, str]:
+        if not self.quota_ready(engine):
+            return False, READING_QUOTA
         ok, why = self.quota.can_dispatch(engine, model, self.profile.stop_for(engine))
         if not ok:
             return False, why
@@ -169,7 +183,9 @@ class Hub:
                 self.note("Tarjeta liberada: " + ", ".join(freed) + " descargado de la memoria.")
 
     def gpu_watch(self) -> None:
-        """Called every few seconds: say so when something else takes the card while ours works."""
+        """Called every few seconds: say so when something else takes the card while ours works, and tell
+        ``gpu.state`` whether anything here wants the card (with nothing, it is read far less often)."""
+        gpu.set_idle(not self._gpu_runs and not self.engines_wanted() & set(gpu.GPU_ENGINES))
         if not self._gpu_runs or not self.profile.gpu.respect:
             self._gpu_told = ""
             return
@@ -182,6 +198,24 @@ class Hub:
             self.note(f"Ojo: {text} empezó a usar la tarjeta mientras trabaja un modelo local. "
                       f"Irán lentos los dos; Ctrl+K detiene el agente local.")
         self._gpu_told = text
+
+    def engines_wanted(self) -> set[str]:
+        """The engines with an agent working or waiting here: runs, the Maestro and the tickets still to do."""
+        engines = {run.spec.engine for run in list(self.runs.values())}
+        maestro = getattr(self.maestro_session, "spec", None)
+        if maestro is not None:
+            engines.add(maestro.engine)
+        stamp, pending = self._pending
+        now = self.mailbox.mtimes()
+        if now != stamp:        # the ticket files are only parsed again when one changed
+            pending = [t for t in self.mailbox.list() if t.state in PENDING_STATES or t.merge_requested
+                       and t.state == M.AWAITING_HUMAN]
+            self._pending = (now, pending)
+        for ticket in pending:
+            engines.update(agent.engine for agent in (ticket.author, *ticket.reviews) if agent is not None)
+            if ticket.kind == "asset":
+                engines.add("comfy")
+        return engines
 
     def load(self, engine: str, model: str) -> tuple[int, int, str]:
         """(agents running, how many may run, what they share) for the group a new run would join.
@@ -257,6 +291,11 @@ class Hub:
             spec.cost_before = self.session_total(spec.resume)
         if spec.engine == "agy" and spec.resume:
             spec.tokens_before = self.session_token_totals(spec.resume)
+        if spec.engine == "agy":
+            try:
+                await self.refresh_agy_quota(before_launch=True)
+            except Exception:
+                pass        # a quota that cannot be read never stops a launch
         if spec.engine in gpu.GPU_ENGINES and spec.agent_id not in self._gpu_runs:
             free, why = self.gpu_free(spec.engine)
             if not free:
@@ -275,6 +314,9 @@ class Hub:
             view.error = ""
             view.quota_hit = False
         raw_log = self.state_dir / "logs" / "runs" / f"{spec.agent_id}.ndjson"
+        previous = self.runs.get(spec.agent_id)
+        if spec.agent_id == "maestro" and not (previous and previous.running):
+            salud.rotate_log(raw_log)       # its log is of no ticket: it is kept small by size, between processes
         override = self.argv_factory(spec) if self.argv_factory else None
         run = AgentRun(spec, self.emit, raw_log=raw_log, argv_override=override,
                        permissions=lambda s, request: self.permissions.ask(s, request, note=self.note))
@@ -329,9 +371,36 @@ class Hub:
 
     # -- quota -----------------------------------------------------------
 
-    async def refresh_agy_quota(self) -> bool:
-        data = await fetch_agy_quota()
-        if data is None:
+    async def refresh_agy_quota(self, before_launch: bool = False) -> bool:
+        """The interfaces call this every ``AGY_FRESH_S``; whether agy is asked at all is decided here and in
+        ``QuotaBoard.refresh_agy``. A call that comes sooner than that is a person asking for the figures."""
+        now_wanted = before_launch
+        if not before_launch:
+            now = time.monotonic()
+            now_wanted = now - self._quota_asked < AGY_FRESH_S - AGY_SLACK_S
+            self._quota_asked = now
+        return await self.quota.refresh_agy(fetch_agy_quota, now_wanted=now_wanted,
+                                            busy="agy" in self.engines_wanted())
+
+    def quota_ready(self, engine: str) -> bool:
+        """Whether what is known of an engine's quota is recent enough to start an agent on it; if not, it is being
+        read."""
+        return engine != "agy" or self._agy_quota_ready()
+
+    def _agy_quota_ready(self) -> bool:
+        """False while an old reading of agy is being renewed for an agent about to start, by this orq or by another.
+        One try per ``AGY_FRESH_S``: if agy does not answer, the launch goes on with what is known."""
+        if self._quota_reading is not None and not self._quota_reading.done():
             return False
-        self.quota.update_agy(data)
-        return True
+        if not self.quota.agy_outdated():
+            return True
+        if self.quota.agy_being_read():
+            return False
+        if self.quota.agy_just_failed():
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return True
+        self._quota_reading = loop.create_task(self.refresh_agy_quota(before_launch=True))
+        return False

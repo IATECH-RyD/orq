@@ -181,6 +181,18 @@ class ClaudeAdapter:
             argv += ["--add-dir", os.fspath(extra)]
         return argv
 
+    def partial_line(self, line: str) -> bool:
+        """Whether a line of the stream is a piece of a message still being written
+        (``--include-partial-messages``): orq shows it live and does not keep it in the raw log, where the whole
+        message comes after it."""
+        if '"stream_event"' not in line:
+            return False
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return False
+        return isinstance(obj, dict) and obj.get("type") == "stream_event"
+
     def user_message(self, text: str) -> str:
         return json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False)
 
@@ -432,6 +444,8 @@ class ClaudeParser:
             "cost_usd": run_cost(total, self.cost_before),
             "cost_total_usd": total,
             "origin": origin,
+            #: why the CLI did not even start the turn («resume_target_not_found»), "" when it did
+            "startup_failure": str(obj.get("startup_failure_reason") or ""),
             "input_tokens": sum(int(usage.get(k) or 0) for k in (
                 "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
             "output_tokens": int(usage.get("output_tokens") or 0),

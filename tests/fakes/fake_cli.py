@@ -10,6 +10,7 @@ real CLI's format. Scenarios:
   author    creates a file in the working folder, commits it, then answers
   dirty     creates a file and leaves it uncommitted
   quota     reports a tripped usage limit and fails
+  loop      makes the same call FAKE_LOOP_TIMES times and stays there; resumed, it does its work
   slow      waits FAKE_SLEEP seconds before answering
   linger    answers, then stays alive after its input ends (a command it left running in the background)
   switch    each turn takes the scenario written in FAKE_SCENARIO (ok, fail, quota or busy-quota: a tool, then cut)
@@ -24,6 +25,11 @@ Environment, all optional:
   FAKE_INPUT_TOKENS  context size to report on each reply
   FAKE_DIE_FILE      if this file exists, delete it and exit with an error before reading anything
                      (a session that cannot be resumed)
+  FAKE_START_SLEEP   seconds it takes to start: nothing is read before (a CLI still loading)
+  FAKE_ON_RESUME     what Claude Code says by itself on --resume, before reading anything: "notice", the empty
+                     result of a background command left unfinished; "unknown", the error result of a session it
+                     does not have, and it exits; "startup", an error result of a start that failed for something
+                     else, and it exits. A process started without --resume says none of it
 """
 
 from __future__ import annotations
@@ -203,6 +209,29 @@ def _messages():
             yield line
 
 
+def on_resume(said: str, resumed: str) -> None:
+    """As measured on Claude Code 2.1.355 with nothing written to it (sondas/2026-12-23); the fields of the error
+    that the probe left out, on the same version: the id is the one asked for, ``errors`` and
+    ``startup_failure_reason``."""
+    empty = {"type": "result", "num_turns": 0, "duration_api_ms": 0, "result": "", "session_id": session,
+             "usage": {"input_tokens": 0, "output_tokens": 0}, "permission_denials": []}
+    if said in ("unknown", "startup"):
+        failed = {**empty, "subtype": "error_during_execution", "is_error": True, "session_id": resumed}
+        if said == "unknown":
+            error = f"No conversation found with session ID: {resumed}"
+            sys.stderr.write(error + "\n")
+            failed.update(errors=[error], startup_failure_reason="resume_target_not_found")
+        out(failed)
+        sys.exit(1)
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake", "cwd": os.getcwd(),
+         "permissionMode": "acceptEdits", "tools": ["Read"], "apiKeySource": "none"})
+    out({**empty, "subtype": "success", "is_error": False, "origin": {"kind": "task-notification"}})
+
+
+time.sleep(float(os.environ.get("FAKE_START_SLEEP") or 0))
+if os.environ.get("FAKE_ON_RESUME") and "--resume" in sys.argv:
+    on_resume(os.environ["FAKE_ON_RESUME"], sys.argv[sys.argv.index("--resume") + 1])
+
 for line in _messages():
     turn += 1
     said = line if engine == "codex" else received(line)
@@ -298,6 +327,27 @@ for line in _messages():
         out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour",
                                                              "resetsAt": time.time() + 3600, "overageStatus": "rejected"}})
         emit("", ok=False)
+    elif scenario == "loop":
+        # makes the same call FAKE_LOOP_TIMES times and stays there; resumed, it works (or loops again: FAKE_LOOP_ALWAYS)
+        if "--resume" in sys.argv and not os.environ.get("FAKE_LOOP_ALWAYS"):
+            with open("nuevo_1.txt", "w", encoding="utf-8") as fh:
+                fh.write("hecho\n")
+            git("add", "-A")
+            git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tras el corte")
+            emit("hecho tras cambiar de enfoque")
+        else:
+            out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake", "cwd": os.getcwd(),
+                 "permissionMode": "acceptEdits", "tools": ["Bash"], "apiKeySource": "none"})
+            for i in range(int(os.environ.get("FAKE_LOOP_TIMES") or 12)):
+                out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+                    {"type": "tool_use", "id": f"toolu_{i}", "name": "Bash",
+                     "input": {"command": os.environ.get("FAKE_LOOP_CMD") or "npm test"}}]}})
+                out({"type": "user", "parent_tool_use_id": None, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": f"toolu_{i}", "content": "falla igual"}]}})
+            if os.environ.get("FAKE_LOOP_ENDS"):
+                emit("hecho")
+            else:
+                time.sleep(60)
     elif scenario == "slow":
         time.sleep(float(os.environ.get("FAKE_SLEEP", "30")))
         emit("tarde")

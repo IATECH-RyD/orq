@@ -257,8 +257,37 @@ def describe(plan: Plan) -> str:
     return "\n".join(lines)
 
 
+class Refused(RuntimeError):
+    """Whoever asks may not update orq."""
+
+
+def _ticket_folders() -> list[str]:
+    """Where the projects orq knows have their tickets' folders: ``[worktrees] dir`` may be anywhere."""
+    from ..config import known_projects, load_profile
+    from .worktrees import bases
+
+    out: list[str] = []
+    for _, root, _ in known_projects():
+        try:
+            out += [str(base) for base in bases(load_profile(root))]
+        except Exception:
+            continue                        # one unreadable profile does not open the rest
+    return out
+
+
+def refuse_agents() -> None:
+    """``Refused`` unless the person or the Maestro runs this (core/caller.py)."""
+    from . import caller
+
+    why = caller.self_update_refusal(caller.who(work_folders=_ticket_folders()))
+    if why:
+        raise Refused(why)
+
+
 def start_worker(plan: Plan) -> Path:
-    """Write the plan and start the worker on its own; returns the plan's file."""
+    """Write the plan and start the worker on its own; returns the plan's file. ``Refused`` for an agent of a ticket,
+    whoever called this."""
+    refuse_agents()
     folder = paths.ensure(paths.data_dir() / "self-update")
     plan_path = folder / f"plan-{plan.stamp}.json"
     plan_path.write_text(json.dumps(asdict(plan), ensure_ascii=False, indent=2), encoding="utf-8")

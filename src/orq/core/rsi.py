@@ -42,6 +42,18 @@ UNSTABLE_REPEATS = 2
 MAX_UNSTABLE = 6
 #: this many heavy turns of the Maestro (``conversations.Stretch.heavy_threshold``) propose compacting it
 HEAVY_TURNS = 20
+#: a Maestro below that size is proposed ``compact_reread_tokens`` after this many turns with no compaction, at what
+#: it reads in as many: each compaction loses detail, so not more often than that
+REREAD_TURNS = 60
+#: only when a compacted session would read at least this much less per call: what it read on starting, plus the
+#: summary and what it has to read again (a guess, on the high side)
+REREAD_SAVING = 0.25
+AFTER_COMPACT_EXTRA = 20_000
+REREAD_KEY = "maestro.compact_reread_tokens"
+#: Claude's tariff relative to a token read without cache: read from cache, written to it, answered; and what the
+#: summary of a compaction takes to write
+CACHE_READ, CACHE_WRITE, ANSWERED = 0.1, 1.25, 5.0
+SUMMARY_TOKENS = 5_000
 
 
 @dataclass
@@ -202,12 +214,62 @@ def budget_proposals(profile: Profile, cards: list[dict]) -> list[Proposal]:
 # -- 3. a Maestro that reads too much on every call ----------------------------------------------------------
 
 def compact_proposals(profile: Profile) -> list[Proposal]:
+    """Compacting the Maestro by the size of its calls when that is large, else by what it has reread."""
+    return _compact_by_size(profile) or _compact_by_reread(profile)
+
+
+def _compact_by_reread(profile: Profile) -> list[Proposal]:
+    """``[maestro] compact_reread_tokens``, when the current session has gone ``REREAD_TURNS`` turns uncompacted and
+    compacting it would have saved more than it costs. Without what it read on starting (codex, a session measured by
+    an earlier version) the saving is not known, and nothing is proposed."""
+    from .conversations import ConversationStore, _count, _usd
+
+    if profile.maestro_compact_reread_tokens:
+        return []
+    if any(p.kind == "compactar" and (p.state == "abierta" or p.change.get("key") == REREAD_KEY) for p in known(profile)):
+        return []               # asked once, and not while the one by size waits for an answer
+    folder = profile.state_dir / "conversations"
+    conversation = ConversationStore(folder).current() if folder.is_dir() else None
+    stretch = conversation.current if conversation is not None else None
+    if stretch is None or not stretch.first_reads or not conversation.context_tokens:
+        return []
+    turns, reread, now = stretch.turns_since_compact(), stretch.reread(), conversation.context_tokens
+    after = min(stretch.first_reads) + AFTER_COMPACT_EXTRA
+    share = 1 - after / now
+    if turns < REREAD_TURNS or share < REREAD_SAVING:
+        return []
+    # both sessions grow alike from here on, so the distance between them is what each call saves
+    saved = int(reread * share)
+    net = saved * CACHE_READ - (now * CACHE_READ + SUMMARY_TOKENS * ANSWERED + after * CACHE_WRITE)
+    if net <= 0:
+        return []
+    per_turn = reread / turns
+    value = max(round(per_turn * REREAD_TURNS / 1_000_000), 1) * 1_000_000
+    # what a token costs this Maestro, from its own bill: only Claude Code gives one
+    fresh = stretch.read_tokens - stretch.cache_tokens
+    written = sum(s.output_tokens for s in stretch.spent.values())
+    weighed = fresh * CACHE_WRITE + stretch.cache_tokens * CACHE_READ + written * ANSWERED
+    money = net * stretch.cost_usd / weighed if weighed else 0.0
+    cost = (f", unos {_usd(money)} descontado lo que cuesta compactar" if money >= 0.005
+            else " (su motor no da el coste en dinero)" if not stretch.cost_usd else "")
+    change = {"op": "set", "key": REREAD_KEY, "value": value}
+    why = (f"en {conversation.id}, el Maestro lleva {turns} turnos desde la última compactación (o desde que empezó su "
+           f"sesión) y ha releído {_count(reread)} tokens, {_count(round(per_turn))} por turno; su última llamada leyó "
+           f"{_count(now)} y al empezar leía {_count(min(stretch.first_reads))}. Compactado, en otros tantos turnos "
+           f"releería unos {_count(saved)} menos{cost} (estimación). El valor es lo que lee en unos {REREAD_TURNS} "
+           f"turnos: al compactar pierde detalle, y más a menudo no compensa. Se hace con el Maestro libre, aunque haya "
+           f"tickets en marcha")
+    return [Proposal(_pid("compactar:releido"), "compactar",
+                     f"Compactar al Maestro cada {_count(value)} tokens releídos", why, change)]
+
+
+def _compact_by_size(profile: Profile) -> list[Proposal]:
     """``[maestro] compact_tokens``, when the current conversation has enough heavy turns and nothing compacts it."""
     from .conversations import HEAVY_FLOOR, ConversationStore
 
-    if profile.maestro_compact_at or profile.maestro_compact_tokens:
+    if profile.maestro_compact_at or profile.maestro_compact_tokens or profile.maestro_compact_reread_tokens:
         return []
-    if any(p.kind == "compactar" for p in known(profile)):
+    if any(p.kind == "compactar" and (p.state == "abierta" or p.change.get("key") != REREAD_KEY) for p in known(profile)):
         return []               # proposed once: the number changes with the conversation, the question does not
     folder = profile.state_dir / "conversations"
     conversation = ConversationStore(folder).current() if folder.is_dir() else None
@@ -227,7 +289,7 @@ def compact_proposals(profile: Profile) -> list[Proposal]:
     why = (f"en {conversation.id}, {heavy} turnos del Maestro leyeron más de {threshold // 1000}k tokens por llamada, el "
            f"doble de lo que leía al empezar su tramo y no menos de {HEAVY_FLOOR // 1000}k (el "
            f"que más, {peak // 1000}k); lleva {turns} turnos, {notices} por avisos, {read / 1_000_000:.1f}M tokens "
-           f"leídos{spent}. Con compact_tokens se compacta en una pausa sin nada en marcha (Claude Code, su propia sesión; los "
+           f"leídos{spent}. Con compact_tokens se compacta en una pausa del Maestro (Claude Code, su propia sesión; los "
            f"demás, en una limpia con un resumen)")
     return [Proposal(_pid(f"compactar:{threshold}"), "compactar",
                      f"Compactar al Maestro al pasar de {threshold} tokens por llamada", why, change)]

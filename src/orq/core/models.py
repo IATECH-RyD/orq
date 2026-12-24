@@ -231,6 +231,39 @@ class HistoryItem(BaseModel):
     aside: bool = False
 
 
+#: why a ticket does not move on (``Wait.kind``) and how it is said: a seat for one more agent, the graphics card,
+#: quota, room on the disk, a named lock, its turn in a batch of integrations, another ticket (``--despues-de``)
+WAIT_WORDS = {"seat": "espera plaza", "card": "espera la tarjeta gráfica", "quota": "espera cuota",
+              "disk": "espera sitio en disco", "lock": "espera un cerrojo", "batch": "espera su turno en el lote",
+              "after": "espera a"}
+
+
+def clock(ts: float) -> str:
+    """``14:05`` today, ``03/12 14:05`` any other day."""
+    then = time.localtime(ts)
+    return time.strftime("%H:%M" if then[:3] == time.localtime()[:3] else "%d/%m %H:%M", then)
+
+
+class Wait(BaseModel):
+    """The one reason a ticket does not move on by itself now, and since when. Written by the scheduler
+    (``Scheduler._hold``), which takes it away as soon as the ticket starts or goes on."""
+
+    #: a key of ``WAIT_WORDS``
+    kind: str
+    #: the detail, in words: who has it, how many there are... For ``after``, the tickets
+    why: str = ""
+    since: float = Field(default_factory=time.time)
+    #: a ticket at work that waits to launch one of its agents: the role of that agent (its reviewer...)
+    role: str = ""
+
+    def text(self) -> str:
+        """``espera plaza desde 14:05: ya hay 2 agentes…``"""
+        words, since = WAIT_WORDS.get(self.kind, "espera"), f" desde {clock(self.since)}"
+        if self.kind == "after":
+            return f"{words} {self.why}{since}"
+        return words + (f" para lanzar {self.role}" if self.role else "") + since + (f": {self.why}" if self.why else "")
+
+
 class Ticket(BaseModel):
     id: str
     kind: Kind = "research"
@@ -317,6 +350,9 @@ class Ticket(BaseModel):
     after_told: list[str] = Field(default_factory=list)
     #: of ``after``, what it still waits for, as whoever shows it found it (core/despues.annotate); never saved
     waits_on: list[str] = Field(default_factory=list, exclude=True)
+    #: why it does not move on by itself now, whatever its state, and since when; None when nothing holds it. It goes
+    #: away with any change of state (``__setattr__``)
+    wait: Wait | None = None
     runs: list[RunRecord] = Field(default_factory=list)
     #: what an asset ticket generates
     asset: AssetSpec | None = None
@@ -335,9 +371,11 @@ class Ticket(BaseModel):
     #: its next pass runs only its gates, on its branch as it is, without a turn of its author nor a round
     #: (``orq ticket compuertas``, core/compuertas.py); the scheduler clears it when it takes the ticket
     gates_again: bool = False
-    #: an author's correction in a clean session that was launched and whose run is not on record yet
-    #: (``[limits] fresh_correction_at``): ``{"why", "read", "at"}``. Saved before launching and cleared once its run
-    #: is recorded with its session; if orq closes in between, the next author turn still gets ``why``
+    #: what its author has to be told (a failed gate, findings, notes) and has not reached it yet: ``{"why", "read",
+    #: "at"}``, with ``read`` > 0 for a correction in a clean session (``[limits] fresh_correction_at``) and ``resume``
+    #: for what goes on its conversation whatever that reads (notes after a cut). Saved before the notes are taken for
+    #: good and before any wait; cleared once the message got to a session (``Scheduler._run_agent``). If orq closes, or
+    #: the launch fails, in between, the next author turn still gets ``why``
     fresh_pending: dict | None = None
     #: the commit it became, once integrated
     merged_commit: str | None = None
@@ -352,6 +390,12 @@ class Ticket(BaseModel):
     created_by: str = "humano"
     created: float = Field(default_factory=time.time)
     updated: float = Field(default_factory=time.time)
+
+    def __setattr__(self, name: str, value) -> None:
+        # a reason to wait is of the state it was seen in: whoever moves the ticket, it does not outlive the move
+        if name == "state" and value != self.state:
+            super().__setattr__("wait", None)
+        super().__setattr__(name, value)
 
     @model_validator(mode="after")
     def _same_lab_only_on_audits(self) -> "Ticket":
@@ -372,21 +416,72 @@ class Ticket(BaseModel):
         events = self.events
         return (events[-1].note or "") if events else ""
 
+    def wait_line(self, lock_wait: str = "") -> str:
+        """What holds the ticket and since when, in one line («espera plaza desde 14:05: …»); "" when nothing does.
+        ``lock_wait``: its place in the queue of a lock as that queue says it now (``locks.Wait.text``), also when it
+        is one of its agents that waits."""
+        if self.waits_on:               # looked at now, by whoever shows it
+            since = f" desde {clock(self.wait.since)}" if self.wait is not None and self.wait.kind == "after" else ""
+            return f"espera a {', '.join(self.waits_on)}{since}"
+        if self.wait is None:
+            return lock_wait
+        if lock_wait and self.wait.kind == "lock":
+            return f"{lock_wait} desde {clock(self.wait.since)}" + (f": {self.wait.why}" if self.wait.why else "")
+        return self.wait.text()
+
+    def standing_line(self, lock_wait: str = "") -> str:
+        """``wait_line`` or, when it is the person it waits for, what for («Listo para integrar»): what goes next to
+        its state in a list."""
+        return self.wait_line(lock_wait) or (str((self.waiting_for() or {}).get("label") or "")
+                                             if self.state in (AWAITING_HUMAN, ESCALATED) and not self.merge_requested
+                                             else "")
+
+    def _unverified_changes(self) -> bool:
+        """Whether a reviewer's last word on this round asks for changes with a blocker or a major still open and none
+        of them with a citation orq could verify: it did not go back to its author, and nobody approved it."""
+        from .review import blocking, round_verdicts
+
+        final = {str(v.get("reviewer")): v for v in round_verdicts(self.verdicts, self.round)}
+        for verdict in final.values():
+            grave = blocking(verdict) if verdict.get("verdict") == "REQUEST_CHANGES" else []
+            if grave and not any(i.get("citation") == "ok" for i in grave):
+                return True
+        return False
+
     def waiting_for(self, lock_wait: str = "", position: int = 0) -> dict | None:
         """Why the ticket waits, in plain words («Te espera» alone meant too many things), and the one action
-        that moves it on: ``{"kind", "label", "action"}``; None when nothing waits.
-        ``lock_wait`` is what the scheduler says it waits for (a lock), if anything."""
-        last = self.last_note
+        that moves it on: ``{"kind", "label", "action"}``; None when nothing waits. When it is held by something
+        (``wait``), also ``reason`` (a key of ``WAIT_WORDS``), ``why`` and ``since``. Not for one paused by quota: its
+        state says so, and whoever shows it may have another laboratory to offer (core/reassign.py); its ``wait`` has it.
+        ``lock_wait`` is what the scheduler says it waits for, for a ticket that does not say it itself."""
+        said = self._waiting_for(lock_wait, position)
+        if said is not None and self.wait is not None and said["kind"] in ("integrating", "queued", self.wait.kind):
+            said |= {"reason": self.wait.kind, "why": self.wait.why, "since": self.wait.since}
+        return said
+
+    def _waiting_for(self, lock_wait: str, position: int) -> dict | None:
+        last, wait = self.last_note, self.wait
+        # what the ticket itself says goes first: it knows whether it is a lock, a seat...
+        held = (f"esperando {wait.why}" if wait.kind == "lock" else
+                f"{WAIT_WORDS.get(wait.kind, 'espera')}: {wait.why}") if wait is not None else \
+            f"esperando {lock_wait}" if lock_wait else ""
         if self.waits_on:
             return {"kind": "after", "label": "Espera a " + ", ".join(self.waits_on), "action": ""}
         if self.state == MERGING:
-            return {"kind": "integrating", "label": "Integrando" + (f" (esperando {lock_wait})" if lock_wait else ""),
-                    "action": ""}
+            return {"kind": "integrating", "label": "Integrando" + (f" ({held})" if held else ""), "action": ""}
+        if wait is not None and (self.state in (QUEUED, WAITING_LOCK) or self.state in ACTIVE_STATES):
+            words = WAIT_WORDS.get(wait.kind, "espera")
+            words = words[0].upper() + words[1:]
+            label = f"{words} {wait.why}" if wait.kind == "after" else \
+                words + (f" para lanzar {wait.role}" if wait.role else "") + (f": {wait.why}" if wait.why else "")
+            return {"kind": wait.kind, "label": label, "action": ""}
         if self.state == AWAITING_HUMAN:
             if self.merge_requested:
                 where = f" ({position}.º)" if position > 1 else ""
-                return {"kind": "queued", "label": "En cola para integrar" + where + (f", esperando {lock_wait}" if lock_wait else ""),
+                return {"kind": "queued", "label": "En cola para integrar" + where + (f", {held}" if held else ""),
                         "action": "", "position": position}
+            if self.kind in ("implement", "spike", "validator") and self._unverified_changes():
+                return {"kind": "unverified", "label": "El revisor pide cambios: cita sin verificar", "action": "decide"}
             if self.kind in ("implement", "spike") and self.delivered_commit:
                 return {"kind": "ready", "label": "Listo para integrar", "action": "integrate"}
             return {"kind": "review", "label": "Listo para que lo revises", "action": "approve"}

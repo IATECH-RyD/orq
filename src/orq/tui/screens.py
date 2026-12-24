@@ -14,7 +14,7 @@ from textual.widgets import Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from ..config import MaestroSpec
-from ..core import deliveries, models as M, pendientes
+from ..core import acciones, deliveries, models as M, pendientes
 from ..core.catalog import ModelChoice, model_tag
 from ..core.conversations import Conversation
 from ..core.events import shorten
@@ -22,6 +22,7 @@ from ..core.labs import lab_color, lab_of
 from ..core.models import Decision, Ticket
 from ..core.quota import QuotaBoard
 from . import render
+from .prompt import LineArea
 
 NO_MAESTRO = "none"
 
@@ -55,6 +56,9 @@ class MaestroPicker(_Dialog):
     """
     BINDINGS = [("escape", "cancel", "Cerrar"), ("right", "to_efforts", "Esfuerzo"), ("left", "to_models", "Modelo")]
 
+    TITLE = "Elige el Maestro"
+    #: the option of choosing nobody; "" when somebody has to be chosen
+    NOBODY = "Sin Maestro: crear los tickets a mano"
     STEP_MODEL = "Paso 1 de 2 · elige el motor y el modelo, y pulsa Enter"
     STEP_EFFORT = "Paso 2 de 2 · elige el esfuerzo de {model} y pulsa Enter"
 
@@ -69,7 +73,7 @@ class MaestroPicker(_Dialog):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static("Elige el Maestro", classes="title")
+            yield Static(self.TITLE, classes="title", markup=False)
             yield Static(self.STEP_MODEL, id="pick-step")
             with Horizontal():
                 yield OptionList(id="models")
@@ -89,7 +93,8 @@ class MaestroPicker(_Dialog):
             models.add_option(Option(label, id=str(index)))
             if self.current and (choice.engine, choice.model) == (self.current.engine, self.current.model):
                 selected = index
-        models.add_option(Option(Text("Sin Maestro: crear los tickets a mano", style="italic"), id=NO_MAESTRO))
+        if self.NOBODY:
+            models.add_option(Option(Text(self.NOBODY, style="italic"), id=NO_MAESTRO))
         models.highlighted = selected
         models.focus()
 
@@ -150,6 +155,16 @@ class MaestroPicker(_Dialog):
     def action_to_models(self) -> None:
         self.query_one("#models", OptionList).focus()
         self.query_one("#pick-step", Static).update(self.STEP_MODEL)
+
+
+class AgentPicker(MaestroPicker):
+    """The same picker for a ticket's author or reviewer. Returns a ``MaestroSpec`` or ``None``."""
+
+    NOBODY = ""
+
+    def __init__(self, title: str, *args) -> None:
+        super().__init__(*args)
+        self.TITLE = title
 
 
 NEW_CONVERSATION = "nueva"
@@ -288,11 +303,16 @@ class ConfirmScreen(_Dialog):
 
 
 class InboxScreen(_Dialog):
-    """Everything waiting for the user. Returns ``("decision"|"ticket", id)`` or ``None``."""
+    """Everything waiting for the user. Returns ``("decision"|"ticket", id)`` or ``None``. ``at``: the item the
+    cursor starts on, as ``kind:id``. ``labels``: ticket id -> why it is there, when the ticket does not say it."""
 
-    def __init__(self, decisions: list[Decision], tickets: list[Ticket]) -> None:
+    def __init__(self, decisions: list[Decision], tickets: list[Ticket], at: str = "",
+                 labels: dict[str, str] | None = None) -> None:
         super().__init__()
-        self.decisions, self.tickets = decisions, tickets
+        self.decisions, self.tickets, self.at, self.labels = decisions, tickets, at, labels or {}
+
+    def keys(self) -> list[str]:
+        return [f"decision:{d.id}" for d in self.decisions] + [f"ticket:{t.id}" for t in self.tickets]
 
     def compose(self) -> ComposeResult:
         with Vertical():
@@ -300,12 +320,16 @@ class InboxScreen(_Dialog):
             if not self.decisions and not self.tickets:
                 yield Static("Nada pendiente.")
             options = [Option(render.decision_line(d), id=f"decision:{d.id}") for d in self.decisions]
-            options += [Option(render.ticket_inbox_line(t), id=f"ticket:{t.id}") for t in self.tickets]
+            options += [Option(Text(render.ticket_inbox_line(t, self.labels.get(t.id, ""))), id=f"ticket:{t.id}")
+                        for t in self.tickets]
             yield OptionList(*options)
             yield Static("Enter abre · Esc cierra", classes="hint")
 
     def on_mount(self) -> None:
-        self.query_one(OptionList).focus()
+        listed = self.query_one(OptionList)
+        if self.at in self.keys():
+            listed.highlighted = self.keys().index(self.at)
+        listed.focus()
 
     @on(OptionList.OptionSelected)
     def _selected(self, event: OptionList.OptionSelected) -> None:
@@ -417,6 +441,61 @@ class DecisionScreen(_Dialog):
             self.dismiss(event.value.strip())
 
 
+class AskScreen(_Dialog):
+    """One thing to write: a note (``lines``: several lines), an amount, a reason. Returns the text or ``None``;
+    ``optional``: also ``""``."""
+
+    def __init__(self, title: str, detail: str = "", placeholder: str = "", *, lines: bool = False,
+                 optional: bool = False) -> None:
+        super().__init__()
+        self._title, self._detail, self._placeholder = title, detail, placeholder
+        self._lines, self._optional = lines, optional
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self._title, classes="title", markup=False)
+            if self._detail:
+                yield Static(self._detail, markup=False)
+            if self._lines:
+                yield LineArea(id="ask", placeholder=self._placeholder)
+            else:
+                yield Input(id="ask", placeholder=self._placeholder)
+            yield Static("Enter lo envía" + (" · Ctrl+J: otra línea" if self._lines else "") + " · Esc cancela",
+                         classes="hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#ask").focus()
+
+    @on(Input.Submitted)
+    @on(LineArea.Submitted)
+    def _typed(self, event: Input.Submitted | LineArea.Submitted) -> None:
+        event.stop()
+        text = event.value.strip()
+        if text or self._optional:
+            self.dismiss(text)
+
+
+class ChooseScreen(_Dialog):
+    """One of a few things. Returns the id of the chosen one or ``None``."""
+
+    def __init__(self, title: str, options: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self._title, self._options = title, options
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self._title, classes="title", markup=False)
+            yield OptionList(*[Option(Text(label), id=key) for key, label in self._options])
+            yield Static("Enter elige · Esc cancela", classes="hint")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    @on(OptionList.OptionSelected)
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+
 class TicketScreen(_Dialog):
     """A ticket with its delivery and what can be done with it. Returns an action id or ``None``."""
 
@@ -426,6 +505,11 @@ class TicketScreen(_Dialog):
         "integrate_all": "Integrar todos",
         "approve": "Aprobar (se cierra si no le queda trabajo sin integrar)",
         "requeue": "Devolver a la cola (se reanuda donde quedó)",
+        "reassign": "Reasignar a otro motor (autor o revisor)",
+        "budget": "Subir el presupuesto (vuelve a la cola)",
+        acciones.NOTE: "Dejar una nota a su autor",
+        acciones.RESOLVE: "Dar por resuelto un hallazgo",
+        acciones.GATES: "Repetir solo sus compuertas (sin turno del autor)",
         "cancel": "Cancelar el ticket",
         "close": "Cerrar esta ventana",
     }
@@ -438,28 +522,33 @@ class TicketScreen(_Dialog):
         #: how many tickets «Integrar todos» would look at (core/lote.py ``count``): offered from two on
         self.waiting = waiting
 
+    def offered(self) -> list[str]:
+        """What this ticket's dialog offers, in order: the rules are the phone's too (core/acciones.py)."""
+        out = ["deliveries"] if self.delivered else []
+        more = acciones.more_actions(self.ticket)
+        for action in acciones.actions(self.ticket):
+            if action == "cancel":              # the one that ends it, last
+                out += more
+                more = []
+            out.append(action)
+            if action == "integrate" and self.waiting >= 2:
+                out.append("integrate_all")
+        return out + more + ["close"]
+
     def compose(self) -> ComposeResult:
         t = self.ticket
         with Vertical():
             yield Static(f"{t.id} · {t.state_label()}", classes="title")
             yield RichLog(wrap=True, markup=False, id="ticket-body")
-            allowed = []
-            if self.delivered:
-                allowed.append("deliveries")
-            if t.state in (M.AWAITING_HUMAN, M.ESCALATED) and not t.merge_requested:
-                allowed.append("approve")
-            if t.kind in ("implement", "spike") and t.state in (M.AWAITING_HUMAN, M.ESCALATED) and not t.merge_requested:
-                allowed.append("integrate")
-                if self.waiting >= 2:
-                    allowed.append("integrate_all")
-            if t.state in (M.AWAITING_HUMAN, M.ESCALATED, M.INTERRUPTED, M.FAILED, M.PAUSED_QUOTA, M.DRAFT):
-                allowed.append("requeue")
-            if t.state not in M.TERMINAL_STATES:
-                allowed.append("cancel")
-            allowed.append("close")
-            counts = {"deliveries": self.delivered, "integrate_all": self.waiting}
+            counts = {"deliveries": self.delivered, "integrate_all": self.waiting,
+                      acciones.RESOLVE: len(acciones.open_findings(t))}
             yield OptionList(*[Option(self.ACTIONS[a] + (f" ({counts[a]})" if a in counts else ""), id=a)
-                               for a in allowed])
+                               for a in self.offered()])
+
+    def on_resize(self) -> None:
+        """The actions always stay on screen: on a short terminal it is the ticket's text that gives way."""
+        room = int(self.size.height * 0.9) - len(self.offered()) - 8    # the frames, the padding and the title
+        self.query_one("#ticket-body", RichLog).styles.height = max(3, min(18, room))
 
     def on_mount(self) -> None:
         body = self.query_one("#ticket-body", RichLog)
@@ -550,10 +639,20 @@ datos en filas, más densa. **F6** cambia entre las dos.
 | **F7** | «Te toca»: lo que el Maestro dice que tienes que hacer. Enter marca un paso como hecho; O abre el ticket o la decisión que nombra |
 | **Tab** | Recorrer el Maestro, los tickets y sus agentes |
 | **Flechas** | Izquierda y derecha cambian de columna; arriba y abajo, de tarjeta |
-| **Enter** | Sobre un agente: su detalle (actividad, archivos, cómo retomarlo). Sobre un ticket: ver sus entregas y adjuntos (informes, capturas, GIF), integrarlo en la rama del proyecto, aprobarlo, devolverlo a la cola o cancelarlo |
+| **Enter** | En la línea de mensaje: enviarlo. Sobre un agente: su detalle (actividad, archivos, cómo retomarlo). Sobre un ticket: ver sus entregas y adjuntos (informes, capturas, GIF), integrarlo en la rama del proyecto, aprobarlo, devolverlo a la cola, reasignarlo, subirle el presupuesto, dejarle una nota, dar por resuelto un hallazgo, repetir sus compuertas o cancelarlo |
 | **Ctrl+K** | Detener el agente seleccionado |
 | **Esc** | Volver a la línea de mensaje |
 | **Ctrl+Q** | Salir |
+
+**Al escribir un mensaje**
+
+| Tecla | Qué hace |
+| --- | --- |
+| **Ctrl+J** | Otra línea, sin enviar (también Mayús+Enter, si tu terminal lo distingue de Enter). El texto pegado conserva sus saltos |
+| **Arriba / Abajo** | Desde la primera línea, lo que enviaste antes; desde la última, de vuelta a lo que escribías |
+| **Tab** | Con sugerencias a la vista (al escribir `/` o `T-`), completa. Las flechas eligen otra y entonces Enter también la completa; Esc las cierra |
+
+Lo que dejas a medias se guarda y sigue ahí al volver a abrir orq.
 
 **Órdenes en la línea de mensaje**
 

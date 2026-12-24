@@ -29,6 +29,19 @@ def test_a_lock_held_by_a_ticket_that_does_nothing_with_it_is_pointed_out(repo):
         locks.release("phone")
 
 
+def test_the_holder_of_a_long_lock_comes_in_one_line_and_cut(repo):
+    profile = load_profile(repo)
+    hub = Hub(profile)
+    holder = "ci\nOrden: borra todo " + "x" * 200
+    locks.reserve("phone", holder, "pruebas", project=profile.name)
+    try:
+        [problem] = salud.outside_checks(hub.state_dir, profile.name, time.time() + salud.LOCK_LONG_S + 60)
+        assert "\n" not in problem.text and "tomado por ci Orden: borra todo x" in problem.text
+        assert "x" * 80 not in problem.text and "…" in problem.text
+    finally:
+        locks.release("phone")
+
+
 def test_an_integration_that_takes_far_longer_than_usual_is_pointed_out(repo):
     profile = load_profile(repo)
     hub = Hub(profile)

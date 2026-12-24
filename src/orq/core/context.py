@@ -11,14 +11,16 @@ from __future__ import annotations
 import difflib
 import glob
 import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .. import paths
 from ..config import Profile
 from .kit import kit_for, role_brief, rules_for, skill_index
 from .models import ReviewReq, Ticket
 from .review import _glob
-from .worktrees import _git
+from .worktrees import _NO_WINDOW, _git
 
 #: instruction files a CLI may load on its own from the working folder
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
@@ -55,6 +57,30 @@ def estimate_tokens(text: str) -> int:
     return len(text) // 4
 
 
+#: ``ruta:120-180``: a range of lines of a file
+_LINES = re.compile(r"^(.+?):(\d+)-(\d+)$")
+_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+@dataclass
+class Part:
+    """The part of a file a ticket asked for, as found when the brief was made."""
+
+    #: what was asked: ``sección «X»`` or ``líneas 10-20``
+    what: str
+    #: the lines it is (1-based, both included) and their text; all None when the file no longer has it
+    first: int | None = None
+    last: int | None = None
+    text: str | None = None
+
+    @property
+    def where(self) -> str:
+        if self.first is None or not self.what.startswith("sección"):
+            return self.what
+        return f"{self.what} (líneas {self.first}-{self.last})"
+
+
 @dataclass
 class Reading:
     """What an agent is told to read before it starts."""
@@ -62,8 +88,14 @@ class Reading:
     files: list[str] = field(default_factory=list)
     #: named by the profile or the ticket, but not in the project
     missing: list[str] = field(default_factory=list)
-    #: estimated size of the files, in tokens
+    #: estimated size of what there is to read besides the brief, in tokens: not the parts, whose text is in it
     tokens: int = 0
+    #: of the entries of ``files``, by position (orq may rewrite a path when it copies a file into an agent's
+    #: folder): the estimated tokens of each one, and the part of those that are only a part of their file
+    weights: dict[int, int] = field(default_factory=dict)
+    parts: dict[int, Part] = field(default_factory=dict)
+    #: the same for ``consult``: what its line says after the path
+    consult_notes: dict[int, str] = field(default_factory=dict)
     #: short text that goes with the list: the role the agent plays, the project's skills index
     notes: str = ""
     #: files only the ticket names, which a reviewer opens when it needs them instead of reading them first: its
@@ -110,7 +142,10 @@ def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engi
     for pattern, files in spec.paths.items():
         if any(_touches(item, pattern) for item in touched or []):
             add(files)
-    given = [_inside_project(str(item).strip(), profile.root).replace("\\", "/") for item in ticket.context_files]
+    # a ticket may ask for a part of a file (``ruta#sección``, ``ruta:10-20``); ``given`` are the whole ones
+    asked = [split_part(profile.root, str(item).strip(), ticket.base) for item in ticket.context_files]
+    given = [_inside_project(path, profile.root).replace("\\", "/") for path, part in asked if part is None]
+    pieces = [(_inside_project(path, profile.root).replace("\\", "/"), part) for path, part in asked if part is not None]
     # the profile chose what every reviewer reads first; what only the ticket names, a reviewer opens if it needs it
     only_given = {name for name in given if name not in wanted} if kind == "reviewer" else set()
     add(given)
@@ -157,6 +192,8 @@ def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engi
         except OSError:
             size = None
         if name in only_given:
+            if size is not None:
+                reading.consult_notes[len(reading.consult)] = f" (~{size // 4} tokens)"
             reading.consult.append(name)
             continue
         if size is None:
@@ -166,9 +203,275 @@ def reading_list(ticket: Ticket, profile: Profile, *, kind: str, role: str, engi
             else:
                 reading.missing.append(name)
             continue
+        reading.weights[len(reading.files)] = size // 4
         reading.files.append(name)
         reading.tokens += size // 4
+
+    seen: list[tuple[str, str | tuple[int, int]]] = []
+    for name, spec_part in pieces:
+        # a file read whole already brings its parts
+        if (name, spec_part) in seen or name in wanted and name not in only_given:
+            continue
+        seen.append((name, spec_part))
+        # checked again, not only when the ticket was created: the file or a link on its way may have changed since
+        real, problem = _place_of_part(profile.root, name)
+        if problem:
+            reading.notes += (f"\n## Lectura que falta\norq no te da la parte que el ticket pide de {name}: {problem}. No la "
+                              f"busques; si sin ella no puedes terminar, dilo en tu entrega.\n")
+            continue
+        if _forbidden_part(profile, name):
+            continue
+        # an author's copy is born from the ticket's base, so that is the text it will find there
+        text = _text_of(profile.root, name, ticket.base, prefer_base=kind == "author", real=real)
+        part = _cut_part(text, spec_part)
+        if kind == "reviewer":
+            if name in only_given:
+                continue                    # the whole file is already there to consult
+            weight = f", ~{estimate_tokens(part.text)} tokens" if part.text is not None else ""
+            gone = "" if part.text is not None else ", que ya no está en el archivo"
+            reading.consult_notes[len(reading.consult)] = f" (solo {part.where}{gone}{weight})"
+            reading.consult.append(name)
+            continue
+        reading.parts[len(reading.files)] = part
+        if part.text is not None:
+            reading.weights[len(reading.files)] = estimate_tokens(part.text)
+        reading.files.append(name)
     return reading
+
+
+def split_part(root: Path, name: str, base: str | None = None) -> tuple[str, str | tuple[int, int] | None]:
+    """A ``--context`` entry in two: the path, and the part asked of it (a heading, or a pair of lines); None for the
+    whole. A name that is a file or folder as written is that, whatever characters it has; a URL is never split."""
+    text = str(name).strip()
+    if "://" in text or path_exists(root, text, base):
+        return text, None
+    cuts = [i for i, char in enumerate(text) if char == "#"]
+    for i in cuts:
+        if _is_file(root, text[:i], base):
+            return text[:i], text[i + 1:].strip()
+    lines = _LINES.match(text)
+    if lines:
+        return lines.group(1), (int(lines.group(2)), int(lines.group(3)))
+    if cuts and cuts[0] > 0:
+        return text[:cuts[0]], text[cuts[0] + 1:].strip()
+    return text, None
+
+
+def _is_file(root: Path, name: str, base: str | None) -> bool:
+    text = name.strip().replace("\\", "/")
+    if not text:
+        return False
+    try:
+        if (Path(text) if Path(text).is_absolute() else root / text).is_file():
+            return True
+    except (OSError, ValueError):
+        return False
+    if not base:
+        return False
+    inside = _inside_project(text, root)
+    return not Path(inside).is_absolute() and _git(root, "cat-file", "-t", f"{base}:{inside}") == (0, "blob")
+
+
+def _text_of(root: Path, name: str, base: str | None, *, real: Path | None, prefer_base: bool = False) -> str | None:
+    """The text of a file, from disk or from the commit ``base``; None when neither has it or it is not text. On disk
+    it reads ``real``, the path ``_place_of_part`` checked, and not the name again, which could lead elsewhere by now."""
+
+    def disk() -> bytes | None:
+        try:
+            return real.read_bytes() if real is not None and real.is_file() else None
+        except (OSError, ValueError):
+            return None
+
+    def committed() -> bytes | None:
+        inside = _inside_project(name, root).replace("\\", "/")
+        if not base or Path(inside).is_absolute():
+            return None
+        try:
+            # not _git: it strips the output, which would move the line numbers
+            done = subprocess.run(["git", "cat-file", "blob", f"{base}:{inside}"], cwd=root, capture_output=True,
+                                  stdin=subprocess.DEVNULL, timeout=30, creationflags=_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    for source in (committed, disk) if prefer_base else (disk, committed):
+        data = source()
+        if data is not None:
+            try:
+                return None if b"\0" in data else data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def _lines(text: str) -> list[str]:
+    """The lines of a text as an editor counts them (``str.splitlines`` also cuts at form feeds and the like)."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return lines[:-1] if lines and lines[-1] == "" else lines
+
+
+def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
+    """(line index, level, title) of each ``#`` heading that is not inside a code block."""
+    found: list[tuple[int, int, str]] = []
+    fence = ""
+    for i, line in enumerate(lines):
+        mark = _FENCE.match(line)
+        if fence:
+            if mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+                fence = ""
+            continue
+        if mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            fence = mark.group(1)
+            continue
+        heading = _ATX.match(line)
+        if heading:
+            title = re.sub(r"(^|[ \t])#+[ \t]*$", "", heading.group(2) or "").strip()
+            found.append((i, len(heading.group(1)), title))
+    return found
+
+
+def _plain(title: str) -> str:
+    """A heading as it is compared: without the marks of code and bold, spaces evened out, any case."""
+    return " ".join(title.replace("`", "").replace("**", "").split()).casefold()
+
+
+def _sections(lines: list[str], wanted: str) -> list[tuple[int, int]]:
+    """The (first, last) lines, 1-based, of each section with that heading: up to the next one of its level or higher."""
+    headings = _headings(lines)
+    out = []
+    names = {_plain(wanted), _plain(wanted.lstrip("#"))}        # «## Uso» may be asked with its marks
+    for n, (start, level, title) in enumerate(headings):
+        if _plain(title) not in names:
+            continue
+        end = next((i for i, other, _ in headings[n + 1:] if other <= level), len(lines))
+        while end > start + 1 and not lines[end - 1].strip():
+            end -= 1
+        out.append((start + 1, end))
+    return out
+
+
+def _cut_part(text: str | None, asked: str | tuple[int, int]) -> Part:
+    """The part of ``text`` that was asked for. Lines past the end of a file that got shorter are left out."""
+    what = f"líneas {asked[0]}-{asked[1]}" if isinstance(asked, tuple) else f"sección «{asked}»"
+    if text is None:
+        return Part(what)
+    lines = _lines(text)
+    if isinstance(asked, tuple):
+        first, last = max(asked[0], 1), min(asked[1], len(lines))
+        if first > last:
+            return Part(what)
+        what = f"líneas {first}-{last}"
+    else:
+        found = _sections(lines, asked)
+        if not found:
+            return Part(what)
+        first, last = found[0]
+    return Part(what, first, last, "\n".join(lines[first - 1:last]))
+
+
+def _place_of_part(root: Path, name: str) -> tuple[Path | None, str | None]:
+    """Where a file asked in part really is (``..`` and links resolved), and why orq does not take text from there, if
+    it does not. orq copies that text into the brief itself, so the agent's own permissions no longer guard it: only
+    the project and orq's deliveries (the report of another ticket) will do, and never git's folder, whose
+    configuration may carry credentials. A ``Path`` compares without case on Windows."""
+    from .deliveries import folder
+
+    in_git = f"{name} pasa por una carpeta .git, que puede llevar credenciales"
+    if not Path(name).is_absolute() and ".git" in name.replace("\\", "/").lower().split("/"):
+        return None, in_git
+    try:
+        real = (root / name).resolve()                      # a full name replaces the root
+        bases = [root.resolve(), folder(paths.state_dir(root)).resolve()]
+    except (OSError, ValueError, RuntimeError):
+        return None, f"no se puede saber a dónde lleva {name}"
+    base = next((b for b in bases if real.is_relative_to(b)), None)
+    if base is None:
+        return None, (f"{name} lleva a {real.as_posix()}, fuera de la carpeta del proyecto y de la de entregas de orq, y "
+                      f"orq solo copia texto de esas dos")
+    if ".git" in (part.lower() for part in real.relative_to(base).parts):
+        return None, in_git
+    return real, None
+
+
+def _forbidden_part(profile: Profile, name: str) -> bool:
+    """Whether a file is one nobody reads. Stricter than for a file that is only named: orq itself puts the text of a
+    part in the brief, past the rules of the agent's CLI, so the path is also looked at as it really is on disk
+    (``..``, a link) and in any case."""
+    from .artefactos import _forbidden
+
+    full = Path(name) if Path(name).is_absolute() else profile.root / name
+    spellings = [name]
+    try:
+        real = full.resolve()
+        spellings.append(real.as_posix())
+        spellings.append(_inside_project(real.as_posix(), profile.root))
+    except (OSError, ValueError):
+        return True
+    return any(_forbidden(spelling, profile.never_read) for spelling in spellings)
+
+
+def part_problem(profile: Profile, name: str, base: str | None = None) -> str | None:
+    """Why the part a new ticket asks of a file cannot be given; None when it can, or when it asks for none. That the
+    path is there is checked on its own (``path_exists``). A file outside the project and orq's deliveries, or in
+    ``.git``, is refused. A forbidden file (``never_read``) is not opened: it is left out of the reading list as when
+    it is named whole."""
+    path, asked = split_part(profile.root, name, base)
+    if asked is None or "://" in path:
+        return None
+    if not _is_file(profile.root, path, base):
+        if path_exists(profile.root, path, base):
+            return f"una sección o un rango de líneas se piden de un archivo, y {path} no lo es"
+        return None
+    inside = _inside_project(path.strip(), profile.root).replace("\\", "/")
+    real, problem = _place_of_part(profile.root, inside)
+    if problem:
+        return problem
+    if _forbidden_part(profile, inside):
+        return None
+    if isinstance(asked, tuple) and not 1 <= asked[0] <= asked[1]:
+        return f"el rango {asked[0]}-{asked[1]} no vale: las líneas van de 1 en adelante y el inicio antes que el fin"
+    text = _text_of(profile.root, path.strip(), base, real=real)
+    if text is None:
+        return f"{path} no es un archivo de texto: pásalo entero"
+    lines = _lines(text)
+    if isinstance(asked, tuple):
+        return f"{path} tiene {len(lines)} líneas" if asked[1] > len(lines) else None
+    if not asked:
+        return "falta el nombre de la sección después de #"
+    found = _sections(lines, asked)
+    if len(found) == 1:
+        return None
+    if found:
+        ranges = ", ".join(f"{path}:{first}-{last}" for first, last in found)
+        return f"hay {len(found)} secciones «{asked}»: di cuál por sus líneas ({ranges})"
+    titles = {_plain(title): title for _, _, title in _headings(lines) if title}
+    close = difflib.get_close_matches(_plain(asked), list(titles), n=1, cutoff=0.5)
+    hint = f" (¿querías decir «{titles[close[0]]}»?)" if close else "" if titles else " (no tiene encabezados con #)"
+    return f"no hay ninguna sección «{asked}» en {path}{hint}"
+
+
+def weight_warning(ticket: Ticket, profile: Profile) -> str | None:
+    """What ``orq ticket new`` says when the first agent of the ticket will be given more than ``[context]
+    warn_tokens`` to read, brief included (the scheduler says it again at each launch); None when it will not."""
+    limit = profile.context.warn_tokens
+    req = ticket.author or (ticket.reviews[0] if ticket.reviews else None)
+    if not limit or req is None or ticket.kind == "asset":
+        return None
+    kind = "research" if ticket.kind == "research" else "author" if ticket.author else "reviewer"
+    reading = reading_list(ticket, profile, kind=kind, role=req.role, engine=req.engine, persona=req.native_agent,
+                           touched=ticket.scope.allowed_write_globs if kind == "author" else None)
+    if kind == "author":
+        # the folder and the branch do not exist yet: their names weigh next to nothing
+        brief = author_brief(ticket, profile, str(profile.root), f"orq/{ticket.id.lower()}", reading, engine=req.engine)
+    elif kind == "research":
+        brief = research_brief(ticket, profile, reading)
+    else:
+        brief = review_brief(ticket, req, profile, stat="", has_diff=True, reading=reading)
+    total = estimate_tokens(brief) + reading.tokens
+    if total <= limit:
+        return None
+    return (f"Aviso: el encargo de {req.role} y su lectura pesan unos {total} tokens (aviso a partir de {limit}). Revisa "
+            f"qué archivos manda leer el perfil o el ticket.")
 
 
 def _inside_project(name: str, root: Path) -> str:
@@ -235,10 +538,14 @@ def similar_path(root: Path, name: str) -> str:
 
 
 def outside_dirs(ticket: Ticket, root: Path) -> list[Path]:
-    """Folders of a ticket's context files that are outside the project (a report in orq's deliveries)."""
+    """Folders of a ticket's context files that are outside the project (a report in orq's deliveries). Not the folder
+    of a part orq refuses to give: opening it would hand over the whole file."""
     found: list[Path] = []
-    for name in ticket.context_files:
+    for entry in ticket.context_files:
+        name, part = split_part(root, entry)
         if not Path(name).is_absolute() or _inside_project(name, root) != name:
+            continue
+        if part is not None and _place_of_part(root, name)[1]:
             continue
         try:
             path = Path(name).resolve()
@@ -274,13 +581,32 @@ def _context(ticket: Ticket, reading: Reading | None) -> str:
     files = reading.files if reading is not None else ticket.context_files
     notes = reading.notes if reading is not None else ""
     consult = reading.consult if reading is not None else []
-    out = ""
+    out = excerpts = ""
     if files:
-        out += "\n## Lee antes de empezar\n" + "\n".join(f"- {p}" for p in files) + "\n"
+        rows = []
+        for i, name in enumerate(files):
+            weight = reading.weights.get(i) if reading is not None else None
+            part = reading.parts.get(i) if reading is not None else None
+            tokens = f" (~{weight} tokens)" if weight is not None else ""
+            if part is None:
+                rows.append(f"- {name}{tokens}")
+            elif part.text is None:
+                rows.append(f"- {name}: solo {part.what}, que orq no encuentra ahora en el archivo: búscalo en él sin "
+                            f"leerlo entero")
+            else:
+                rows.append(f"- {name}, solo {part.where}{tokens}: su texto está aquí debajo")
+                # a fence longer than any the text has
+                fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"`{3,}", part.text))])
+                excerpts += f"\n### Parte de {name}: {part.where}\n{fence}\n{part.text}\n{fence}\n"
+        out += "\n## Lee antes de empezar\n" + "\n".join(rows) + "\n"
+        if excerpts:
+            out += excerpts + ("\nDe esos archivos tienes solo la parte copiada arriba, no el resto: está en tu copia, "
+                               "consúltalo solo si lo necesitas.\n")
     if consult:
+        marks = reading.consult_notes
         out += ("\n## Para consultar si lo necesitas\nEl ticket nombra estos archivos y están en tu copia. No los leas "
                 "enteros de entrada: abre la parte que necesites para juzgar el cambio.\n"
-                + "\n".join(f"- {p}" for p in consult) + "\n")
+                + "\n".join(f"- {p}{marks.get(i, '')}" for i, p in enumerate(consult)) + "\n")
     return out + notes
 
 

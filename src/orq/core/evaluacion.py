@@ -409,15 +409,18 @@ def measured_band(facts: dict, risky: list[str] | None = None) -> tuple[str | No
     return band, points
 
 
-def prior_band(ticket: M.Ticket, risky: list[str] | None = None) -> dict:
+def prior_band(ticket: M.Ticket, risky: list[str] | None = None, *, root: Path) -> dict:
     """Difficulty orq estimates when a ticket is created, without any diff (phase 3.3): ``{"band", "points",
-    "paths", "modules", "risky"}``. It goes next to the declared one and the measured one, never in their place."""
+    "paths", "modules", "risky"}``. It goes next to the declared one and the measured one, never in their place.
+    ``root``: the project, to tell a path of ``--context`` from the part asked of it."""
+    from .context import split_part
     from .exploracion import _touches, cited_paths
 
     p = PARAMS
     text = "\n".join([ticket.title, ticket.brief or "", *ticket.acceptance_criteria])
+    context = [split_part(root, name, ticket.base)[0] for name in ticket.context_files]
     named: list[str] = []
-    for path in [*ticket.context_files, *ticket.scope.allowed_write_globs, *cited_paths(text)]:
+    for path in [*context, *ticket.scope.allowed_write_globs, *cited_paths(text)]:
         path = path.replace("\\", "/").removeprefix("./")
         if path and path not in named and not _is_doc(path):
             named.append(path)

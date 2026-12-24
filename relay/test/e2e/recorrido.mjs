@@ -5,6 +5,7 @@
 //   ORQ_CAPTURAS=<carpeta> guarda además una captura en los pasos que la piden: para una propuesta visual
 //   ORQ_RECORRIDO_SEGUIR=1 sigue tras un paso que falla y los dice todos al final (para ver, antes de un arreglo,
 //   cada paso que lo prueba fallar por su cuenta)
+//   ORQ_RECORRIDO_SOLO=<expresión> corre solo los pasos cuyo nombre encaja (los del visor se valen por sí mismos)
 //
 // Sin dependencias: Node 24 trae WebSocket y fetch, y Chrome habla el protocolo de DevTools. Falla si una
 // pantalla no se pinta, si la consola enseña un error, si algo se sale del ancho o un botón corta su texto,
@@ -209,7 +210,9 @@ async function main() {
     const { data } = await b.send('Page.captureScreenshot', { format: 'png' });
     writeFileSync(join(shots, name + '.png'), Buffer.from(data, 'base64'));
   };
+  const only = process.env.ORQ_RECORRIDO_SOLO ? new RegExp(process.env.ORQ_RECORRIDO_SOLO, 'i') : null;
   const step = async (name, fn) => {
+    if (only && !only.test(name)) return;
     const before = errors.length;
     try {
       await fn();
@@ -346,6 +349,22 @@ async function main() {
       if (!mains.some((m) => /T-016:.*Pasar al Maestro/.test(m))) throw new Error('T-016 no ofrece «Pasar al Maestro» primero: ' + mains);
       if (!mains.some((m) => /T-017:.*Subir presupuesto/.test(m))) throw new Error('T-017 no ofrece «Subir presupuesto» primero: ' + mains);
       await tidy('Te esperan');
+      // T-107: the permissions first and with their deadline, the count in the tab's name, links a finger can hit
+      const seen = await run(`const tab = [...document.querySelectorAll('.nav .tab')].find((t) => /Te esperan/.test(t.textContent));
+        return { first: (document.querySelector('.waiting').firstElementChild || { dataset: {} }).dataset.section,
+          left: [...document.querySelectorAll('.perm-age')].map((e) => e.textContent), tab: tab.getAttribute('aria-label'),
+          short: [...document.querySelectorAll('.decision-top .chip, .todo-links .chip')].filter((a) => a.getBoundingClientRect().height < 44).map((a) => a.textContent) };`);
+      if (seen.first !== 'permisos') throw new Error('arriba no van los permisos sino ' + seen.first);
+      if (!seen.left.length || seen.left.some((t) => !/^caduca en \d+ min$/.test(t))) throw new Error('plazo de los permisos: ' + seen.left);
+      if (!/^Te esperan, \d+ cosas$/.test(seen.tab)) throw new Error('la pestaña se anuncia como «' + seen.tab + '»');
+      if (seen.short.length) throw new Error('enlaces de menos de 44 px: ' + seen.short);
+      // held tickets say why and since when, on their page and in the list
+      await go('#view=ticket/T-021');
+      await until('por qué espera', `const b = document.querySelector('.vb'); return !!b && /Espera plaza para lanzar revisor/.test(b.textContent) && /Desde .*\\d{2}:\\d{2}/.test(b.textContent) && !/En marcha/.test(b.textContent);`);
+      await go('#view=esquema');
+      await until('el motivo en la lista', `return [...document.querySelectorAll('.tk-held')].some((p) => /Espera a T-013 · desde /.test(p.textContent));`);
+      await go('#view=esperan');
+      await until('Te esperan otra vez', `return !!document.querySelector('[data-section="listos"]');`);
     });
     await step('un ticket listo dice por qué espera y se abre por pestañas', async () => {
       await go('#view=ticket/T-012');
@@ -438,10 +457,11 @@ async function main() {
       const green = await run(`return [...document.querySelectorAll('article')].filter((a) => /T-018/.test(a.textContent) && a.querySelector('.wt-strip.tone-ok')).length;`);
       if (green) throw new Error('T-018 lleva la franja verde de aprobado');
     });
-    await step('C · Te toca va fijada arriba; marcar y desmarcar llegan a orq con su revisión', async () => {
+    await step('C · Te toca va arriba, solo tras los permisos; marcar y desmarcar llegan a orq con su revisión', async () => {
       await go('#view=esperan');
       await until('la lista arriba', `const s = document.querySelector('[data-section="tetoca"]'); if (!s) return false;
-        const others = [...document.querySelectorAll('.card, [data-section]')].filter((e) => e !== s && !s.contains(e) && e.offsetParent !== null);
+        const others = [...document.querySelectorAll('.card, [data-section]')].filter((e) => e !== s && !s.contains(e) && e.offsetParent !== null
+          && !e.closest('[data-section="permisos"]'));    // T-107: they run out, so they go first
         return others.every((e) => s.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING);`);
       const sizes = await run(`return [...document.querySelectorAll('.todo-row')].map((r) => Math.round(r.getBoundingClientRect().height));`);
       if (sizes.length !== 3 || sizes.some((h) => h < 44)) throw new Error('filas de Te toca: ' + sizes.join(', ') + ' px');
@@ -766,6 +786,25 @@ async function main() {
       const top = await run(`return ${view}.scrollTop;`);
       if (top > 40) throw new Error('una imagen tardía devolvió la página al salto (scrollTop ' + top + ')');
     });
+    await step('una imagen que llega a mitad del salto no lo lleva a otra sección', async () => {
+      await go(fileHash('A-001', 'maestro/A-001/plan-implementacion.md'));
+      await viewerOf('el plan', 'A-001');
+      await until('el índice', `return document.querySelectorAll('.doc-j').length > 3;`);
+      // its own image painted first: arriving by itself in the middle, its `load` would hide what is looked at
+      await run(`document.querySelector('.doc-body .md-fig').scrollIntoView({ block: 'center' }); return true;`);
+      await until('su imagen', `const i = document.querySelector('.doc-body .md-fig:not(.loading) img'); return !!i && i.complete && i.naturalWidth > 0;`);
+      await sleep(300);
+      const off = await run(`const v = ${view}; v.scrollTop = 0; const fig = document.querySelector('.doc-body .md-fig'); const h = [...document.querySelectorAll('.md-h')].find((x) => /^Riesgos/.test(x.textContent));
+        await new Promise((r) => setTimeout(r, 200));
+        [...document.querySelectorAll('.doc-j')].find((j) => /Riesgos/.test(j.textContent)).click();
+        const end = Date.now() + 2000;
+        while (v.scrollTop < 1000 && Date.now() < end) await new Promise((r) => requestAnimationFrame(r));
+        fig.style.paddingBottom = '600px';      // what the image does when it is painted: the text under it goes down
+        await new Promise((r) => setTimeout(r, 1800));
+        const top = h.getBoundingClientRect().top - v.getBoundingClientRect().top; fig.style.paddingBottom = '';
+        return Math.round(top);`);
+      if (off < 0 || off > 120) throw new Error('la sección quedó a ' + off + ' px del borde de arriba');
+    });
     await step('un enlace a una sección del mismo documento salta a ella', async () => {
       await run(`${view}.scrollTop = 0; return true;`);
       await until('el enlace a Riesgos', `return [...document.querySelectorAll('.md-jump')].some((j) => j.textContent === 'Riesgos');`);
@@ -907,8 +946,10 @@ async function main() {
       const ms = Date.now() - t0;
       const early = await run(`const st = await import('/state.js'); return !st.S.index;`);
       if (!early) throw new Error('la lista llegó antes de lo previsto: la prueba no prueba nada');
-      await until('la cabecera con la lista', `const t = document.querySelector('.viewer-t'); const n = document.querySelector('.viewer-note');
-        return !!t && /Plan de implementación/.test(t.textContent) && !!n && /confirmes/.test(n.textContent);`, 8000);
+      await until('la cabecera con la lista', `return /Plan de implementación v01/.test((document.querySelector('.stage-m') || {}).textContent || '');`, 8000);
+      await run(`document.querySelector('.stage-i').click(); return true;`);
+      await until('la nota, en los detalles', `return /confirmes/.test((document.querySelector('dialog[open] .viewer-note') || {}).textContent || '');`);
+      await run(`document.querySelector('dialog[open] [aria-label="Cerrar"]').click(); return true;`);
       await run(`const { demoLog } = await import('/demo.js'); demoLog.indexWaitMs = 0; return true;`);
       console.log(`      (la imagen, en ${ms} ms con la lista retrasada 4 s)`);
     });
@@ -1031,6 +1072,175 @@ async function main() {
         await sleep(300);
         await tidy('tema claro, ' + view);
       }
+    });
+    // -- T-099: an artefact is one step of the history; the viewer on the whole screen; the width of a desk --------
+    const LYING = { width: 915, height: 412, deviceScaleFactor: 2, mobile: true };
+    const WIDE = { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false };
+    const size = async (metrics) => {
+      await b.send('Emulation.setDeviceMetricsOverride', metrics);
+      await b.send('Emulation.setTouchEmulationEnabled', { enabled: metrics.mobile });
+      await sleep(150);
+    };
+    const touch = (type, points) => b.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    const swipe = async (x0, x1, y) => {
+      await touch('touchStart', [[x0, y]]);
+      for (let k = 1; k <= 5; k++) await touch('touchMove', [[x0 + ((x1 - x0) * k) / 5, y]]);
+      await touch('touchEnd', []);
+    };
+    const press = async (key) => {
+      const code = { ArrowLeft: 37, ArrowRight: 39, Escape: 27 }[key];
+      await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: code });
+      await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: code });
+    };
+    const CARD = 'captura-calendario.png';
+    const isUp = (file) => `return decodeURIComponent(location.hash).endsWith(${JSON.stringify(file)}) && !!document.querySelector('.viewer .viewer-b') && !document.querySelector('.viewer .loading');`;
+    const imageUp = `const i = document.querySelector('.is-stage .zoom-img'); return !!i && i.complete && i.naturalWidth > 0 && i.offsetWidth > 0;`;
+    /** The list moved down and the image's card touched: where the list was, and how long the history. */
+    const openCard = async () => {
+      await go('#view=artefactos');
+      await until('las tarjetas', `return ${art()}.length >= 8;`);
+      return run(`const v = document.querySelector('.view'); const c = ${art()}.find((x) => x.textContent.includes(${JSON.stringify(CARD)}));
+        v.scrollTop = 160; const at = v.scrollTop; if (at < 40) throw new Error('la lista no da para bajar'); c.click(); await new Promise((r) => setTimeout(r, 60)); return { at, len: history.length };`);
+    };
+    const backAt = async (was, how) => {
+      await until('la lista, tras ' + how, `return location.hash === '#view=artefactos' && !document.querySelector('.viewer') && ${art()}.length >= 8;`);
+      const at = await run(`return document.querySelector('.view').scrollTop;`);
+      if (Math.abs(at - was) > 2) throw new Error(`tras ${how} la lista quedó en ${at} y estaba en ${was}`);
+    };
+    const covers = () => run(`const v = document.querySelector('.viewer.is-stage').getBoundingClientRect(); const s = document.querySelector('.is-stage > .viewer-b').getBoundingClientRect();
+      const m = document.querySelector('.is-stage :is(.zoom-img, .media)').getBoundingClientRect(); const over = document.elementFromPoint(innerWidth / 2, innerHeight - 4);
+      return { whole: v.left === 0 && v.top === 0 && v.width === innerWidth && v.height === innerHeight, top: !!over && !!over.closest('.viewer'),
+        stage: [Math.round(s.width), Math.round(s.height)], media: [Math.round(m.width), Math.round(m.height)] };`);
+    await step('visor: una imagen ocupa el teléfono entero, y Volver o el atrás del sistema dejan la lista donde estaba', async () => {
+      await size({ ...PHONE, height: 915 });
+      for (const [how, leave] of [['Volver', `document.querySelector('.stage-x').click();`], ['atrás', 'history.back();']]) {
+        const was = await openCard();
+        await until('la imagen', imageUp);
+        const seen = await covers();
+        if (!seen.whole || !seen.top || seen.stage[0] !== 412 || seen.media[0] !== 412 || seen.stage[1] < 850) throw new Error('no ocupa la pantalla: ' + JSON.stringify(seen));
+        await run(leave + ' return true;');
+        await backAt(was.at, how);
+      }
+      await tidy('de vuelta en la lista');
+    });
+    await step('visor: deslizar pasa al siguiente y al anterior, y un solo atrás cierra', async () => {
+      await size({ ...PHONE, height: 915 });
+      const was = await openCard();
+      await until('la imagen', imageUp);
+      await swipe(340, 90, 450);
+      await until('el vídeo, el siguiente', isUp('recorrido-reserva.webm'));
+      await swipe(90, 340, 450);
+      await until('la imagen otra vez', isUp(CARD));
+      await until('pintada', imageUp);
+      await swipe(90, 340, 450);
+      await until('el anterior a la imagen', `return location.hash.startsWith('#view=archivo/') && !decodeURIComponent(location.hash).endsWith(${JSON.stringify(CARD)}) && !document.querySelector('.viewer .loading');`);
+      await run(`document.querySelector('.view').scrollTop = 0; return true;`);
+      const len = await run('return history.length;');
+      if (len !== was.len) throw new Error(`pasar de uno a otro dejó ${len - was.len} entradas en el historial`);
+      await run('history.back(); return true;');
+      await backAt(was.at, 'tres pasos y un atrás');
+    });
+    await step('visor: pellizco y doble toque acercan, arrastrar mueve sin cambiar de imagen, y un toque deja solo la imagen', async () => {
+      await size({ ...PHONE, height: 915 });
+      await openCard();
+      await until('la imagen', imageUp);
+      const wide = () => run(`return Math.round(document.querySelector('.zoom-img').getBoundingClientRect().width);`);
+      await touch('touchStart', [[180, 480], [230, 480]]);
+      for (let k = 1; k <= 5; k++) await touch('touchMove', [[180 - k * 12, 480], [230 + k * 12, 480]]);
+      await touch('touchEnd', []);
+      const pinched = await wide();
+      if (pinched < 412 * 2) throw new Error('tras el pellizco mide ' + pinched);
+      await swipe(300, 120, 480);
+      if (!(await run(isUp(CARD)))) throw new Error('arrastrar la imagen ampliada cambió de artefacto');
+      const tap = async () => { await touch('touchStart', [[206, 480]]); await touch('touchEnd', []); };
+      await sleep(350);
+      await tap();
+      await tap();
+      await sleep(300);
+      if ((await wide()) !== 412) throw new Error('el doble toque no la dejó a su tamaño: ' + (await wide()));
+      await tap();
+      await until('sin barra', `return document.querySelector('.viewer').classList.contains('bare') && document.querySelector('.is-stage > .viewer-b').clientHeight === innerHeight;`);
+      await sleep(350);
+      await tap();
+      await until('con barra', `return !document.querySelector('.viewer').classList.contains('bare');`);
+    });
+    await step('visor: en horizontal, la imagen y el vídeo usan todo el alto, y el vídeo lleva sus controles', async () => {
+      await size(LYING);
+      for (const file of [CARD, 'recorrido-reserva.webm']) {
+        await go(fileHash('T-012', 'T-012-adjuntos/' + file));
+        await until(file, isUp(file));
+        await until('medido', file === CARD ? imageUp : `return !!document.querySelector('.media');`);
+        const seen = await covers();
+        if (!seen.whole || seen.stage[1] !== 412 || seen.stage[0] < 850 || seen.media[1] < 405) throw new Error(file + ': ' + JSON.stringify(seen));
+        await tidy(file);
+      }
+      if (!(await run(`return document.querySelector('.media').controls;`))) throw new Error('el vídeo no lleva controles');
+    });
+    await step('visor en el escritorio: flechas del teclado y de la pantalla, Escape cierra, y la ventana entera', async () => {
+      await size({ ...WIDE, height: 700 });
+      const was = await openCard();
+      await until('la imagen', imageUp);
+      const seen = await covers();
+      if (!seen.whole || seen.stage[0] !== 1920 - 128) throw new Error(JSON.stringify(seen));
+      await press('ArrowRight');
+      await until('el siguiente', isUp('recorrido-reserva.webm'));
+      await run(`document.querySelector('.stage-p').click(); return true;`);
+      await until('el anterior', isUp(CARD));
+      await press('ArrowLeft');
+      await until('un documento', `return !!document.querySelector('.viewer:not(.is-stage) .viewer-b') && !document.querySelector('.viewer .loading');`);
+      await press('ArrowRight');
+      await until('la imagen de nuevo', isUp(CARD));
+      await press('Escape');
+      await backAt(was.at, 'Escape');
+    });
+    await step('a 1920x1080 la conversación usa el ancho, con una línea que se lee, y ninguna pestaña se rompe', async () => {
+      await size(WIDE);
+      await go('#view=conversacion');
+      await until('la conversación', `return !!document.querySelector('.conv-log') && !!(await import('/demo.js')).demoLog.ev;`, 15000);
+      // its own messages, enough to scroll: an earlier step leaves the conversation empty (/clear)
+      await arrives('user', { text: '¿Y si dos personas piden la misma hora?' });
+      for (let k = 0; k < 8; k++) await arrives('text', { text: 'La restricción única es la que manda: aunque dos peticiones lleguen a la vez, la base de datos solo deja pasar una. '.repeat(4) });
+      await until('el chat', `return !!document.querySelector('.conv-log .me-b') && document.querySelectorAll('.conv-log .say p').length >= 8;`);
+      const got = await run(`const c = document.querySelector('.conv').getBoundingClientRect(); const p = [...document.querySelectorAll('.say .md > p')].map((x) => x.getBoundingClientRect().width);
+        const mine = [...document.querySelectorAll('.me-b')].map((x) => x.getBoundingClientRect().right);
+        return { conv: Math.round(c.width), text: Math.round(Math.max(...p)), apart: Math.round(c.right - Math.max(...mine)) };`);
+      // one block: the text fills it and what the person says ends at its edge
+      if (got.conv > 1300 || got.text < 1100 || got.apart !== 0) throw new Error(JSON.stringify(got));
+      for (const metrics of [WIDE, LYING, { ...PHONE, height: 915 }]) {
+        await size(metrics);
+        const gap = await run(`const v = document.querySelector('.view'); v.scrollTop = 200; await new Promise((r) => setTimeout(r, 80));
+          if (v.scrollTop < 40) throw new Error('la conversación no da para bajar');
+          return document.querySelector('.conv-head').getBoundingClientRect().top - v.getBoundingClientRect().top;`);
+        if (gap > 0.5) throw new Error(`a ${metrics.width}, por encima de la cabecera asoma el texto (${gap} px)`);
+      }
+      for (const view of ['esquema', 'conversacion', 'esperan', 'artefactos', 'cuotas', 'sesiones', 'actividad', 'ticket/T-012']) {
+        for (const metrics of [WIDE, LYING]) {
+          await size(metrics);
+          await go('#view=' + view);
+          await tidy(view + ' a ' + metrics.width);
+        }
+      }
+      await size(PHONE);
+    });
+    await step('abierta directamente en un artefacto (un aviso), el atrás deja la lista', async () => {
+      const cold = async () => {
+        await run(`location.href = ${JSON.stringify(`${origin}/index.html?demo&frio=`)} + Date.now() + ${JSON.stringify(fileHash('T-012', 'T-012-adjuntos/' + CARD))}; return true;`);
+        await sleep(400);
+        await until('la imagen', imageUp, 15000);
+      };
+      for (const [how, leave] of [['Volver', `document.querySelector('.stage-x').click();`], ['atrás', 'history.back();']]) {
+        await cold();
+        await run(leave + ' return true;');
+        await until('la lista, tras ' + how, `return location.hash === '#view=artefactos' && ${art()}.length >= 8;`);
+      }
+      // loaded again on an artefact opened from the list, the step back is still there
+      await openCard().catch(() => run(`${art()}.find((x) => x.textContent.includes(${JSON.stringify(CARD)})).click(); return true;`));
+      await until('la imagen', imageUp);
+      await run(`location.reload(); return true;`);
+      await sleep(600);
+      await until('la imagen, recargada', imageUp, 15000);
+      await run(`document.querySelector('.stage-x').click(); return true;`);
+      await until('la lista', `return location.hash === '#view=artefactos' && ${art()}.length >= 8;`);
     });
     // the last one: it loads the page again, with a demo that starts over
     await step('con un orq anterior, Te esperan no enseña poder pleno, Integrar todos ni Te toca, y no falla', async () => {
