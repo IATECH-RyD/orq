@@ -84,16 +84,29 @@ def cmd_ask(args: argparse.Namespace) -> int:
             mode=MODE_AUTHOR if args.write else MODE_READONLY,
             max_turns=args.max_turns, max_budget_usd=args.max_budget, timeout_s=args.timeout, json_schema=schema,
         )
+        hook, hook_name = None, ""
+        if spec.engine == "agy":            # what keeps it reading, or its writes inside: without it, it does not run
+            from ..core import agy_hook
+
+            hook, hook_name, why = agy_hook.install_ask(spec.cwd, hub.state_dir, spec)
+            if hook is None:
+                print(f"No arrancó: no se pudo poner el hook de orq que limita a agy; {why}", file=sys.stderr)
+                return 1
+            spec.read_hook = spec.mode == MODE_READONLY
         try:
-            run = await hub.spawn(spec, prompt)
-        except LaunchRefused as exc:
-            print(f"No arrancó: {exc}", file=sys.stderr)
-            return 1
-        try:
-            outcome = await run.wait()
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            await run.stop("detenido")
-            return 130
+            try:
+                run = await hub.spawn(spec, prompt)
+            except LaunchRefused as exc:
+                print(f"No arrancó: {exc}", file=sys.stderr)
+                return 1
+            try:
+                outcome = await run.wait()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                await run.stop("detenido")
+                return 130
+        finally:
+            if hook is not None:
+                agy_hook.drop_ask(hook, hook_name)
         await asyncio.sleep(0)   # let the accounting task finish
         if outcome.structured is not None:
             print(json.dumps(outcome.structured, indent=2, ensure_ascii=False))

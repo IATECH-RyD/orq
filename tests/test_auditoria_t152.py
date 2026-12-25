@@ -316,8 +316,11 @@ def passes(tmp_path: Path, adapter, mode: str, command: str, *rules: str, ask_ho
 
 
 def catches(rules: list[str], command: str) -> bool:
-    """As Claude Code compares a rule: the text, with each «*» for anything."""
-    return any(re.fullmatch(".*".join(map(re.escape, rule[5:-1].split("*"))), command, re.DOTALL) for rule in rules if rule.startswith("Bash("))
+    """As Claude Code compares a rule: the text, with each «*» for anything and a tab, in either, for a space; in a command
+    also a line broken after a space (measured on 2.1.358 with the real one, T-155)."""
+    command = re.sub(r"[ \t]+", " ", re.sub(r"(?<=[ \t])\\\n", "", command))
+    return any(re.fullmatch(".*".join(map(re.escape, rule[5:-1].replace("\t", " ").split("*"))), command, re.DOTALL)
+               for rule in rules if rule.startswith("Bash("))
 
 
 ENGINES = [(ClaudeAdapter(), MODE_AUTHOR, True), (ClaudeAdapter(), MODE_MAESTRO, True), (ClaudeAdapter(), MODE_MAESTRO, False),

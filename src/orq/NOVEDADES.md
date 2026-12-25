@@ -4,6 +4,26 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.17.0 (2026-12-25)
+- **Al actualizar.** Reinicia las sesiones de orq abiertas. La app y el relé no cambian.
+- **El autor puede devolver un encargo.** Si es imposible sin cambiar lo pedido o las rutas permitidas, lo dice con
+  `NECESITA OTRO PLAN:` y evidencia comprobable (un archivo que existe en su carpeta o una salida citada): el
+  ticket escala sin gastar compuertas ni revisión y te llega el motivo con la evidencia. Sin evidencia vuelve a
+  su autor y cuenta como ronda. Comprueba la evidencia y no lo relances igual: cambia el alcance
+  (`orq ticket alcance`), los criterios o el plan.
+- **agy no arranca sin su gancho.** Si orq no puede ponerlo, el autor no se lanza y el ticket escala con el
+  archivo que falló; tampoco arrancan el Maestro de agy ni `orq ask`. Arregla `.agents/hooks.json` y vuelve a
+  encolar.
+- **Leer con git.** `git difftool`, `git blame --contents`, `git grep -f`, `git diff -O` y `git ls-files -X` ya no
+  cuentan como lectura, y `orq lock run` lo comprueba igual. `git grep -n TODO` y `git branch --merged main` pasan
+  donde nadie contesta.
+- **Si git no contesta.** Con el ordenador muy cargado, orq vuelve a preguntar y, si sigue sin poder leer, se para
+  y lo dice: al integrar ya no avisa de que la rama «cambió mientras tanto», al entregar no se salta el alcance ni
+  las compuertas ni gasta una ronda del autor (repite con `orq ticket compuertas`), y no publica una rama sin
+  saber en qué commit está.
+- **Menos procesos.** Integrar, aprobar y «Integrar todos» lanzan bastantes menos procesos de git, algo que en
+  Windows se nota.
+
 ## 0.16.0 (2026-12-25)
 - **Al actualizar.** Reinicia las sesiones de orq abiertas. Lo de la app llega con el APK 0.10.0 y el relé
   desplegado.

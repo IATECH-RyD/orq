@@ -371,3 +371,15 @@ def test_the_git_of_the_tests_is_not_its_launcher_and_still_runs_hooks(repo):
     hook.write_text("#!/bin/sh\necho no >&2\nexit 1\n", encoding="utf-8", newline="\n")
     done = subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "x"], cwd=repo, capture_output=True, text=True)
     assert done.returncode == 1 and "no" in done.stderr
+
+
+@pytest.mark.parametrize("option", ["--abbrev-ref", "--abbrev-ref=loose"])
+def test_a_commit_and_the_name_of_the_branch_asked_together_are_both_looked_at(repo, asked, option):
+    question = ("rev-parse", "HEAD^{commit}", option, "HEAD")
+    first = ask(repo, *question)
+    assert ask(repo, *question) == first and len(asked) == 1
+    git(repo, "commit", "-q", "--allow-empty", "-m", "otro")            # the same name, another commit
+    second = ask(repo, *question)
+    assert second == (0, git(repo, "rev-parse", "HEAD") + "\nmain") != first
+    git(repo, "checkout", "-q", "-b", "otra")                           # the same commit, another name
+    assert ask(repo, *question) == (0, second[1].replace("main", "otra"))

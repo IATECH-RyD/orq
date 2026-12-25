@@ -22,6 +22,6 @@ CHROMES = [Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),
                     reason="el recorrido necesita Node y Chrome")
 def test_the_app_walks_end_to_end_in_a_headless_chrome():
     done = subprocess.run(["node", str(SCRIPT)], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=300)
+                          timeout=900)     # only for safety: some 2 min alone, past 3 on a busy computer
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-2000:]
     assert "pasos bien" in done.stdout

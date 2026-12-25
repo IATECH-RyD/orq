@@ -118,7 +118,9 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
   `pleno.jsonl`, y `orq piloto pleno resumen` lo enseña separando lo que sigue vigente después: las reglas
   «Permitir siempre», las claves sensibles cambiadas o revertidas y la memoria aplicada.
 - **El autor.** Hace el trabajo en su carpeta, dentro del encargo. Si le falta un permiso, no busca un rodeo:
-  lo dice con una marca («BLOQUEADO POR PERMISO») y orq decide quién contesta.
+  lo dice con una marca («BLOQUEADO POR PERMISO») y orq decide quién contesta. Si el encargo es imposible como
+  está escrito, lo devuelve con la marca «NECESITA OTRO PLAN» y evidencia que orq comprueba sin modelo (que
+  nombre un archivo de su carpeta o cite la salida de una orden, no que tenga razón); decide el Maestro.
 - **El revisor.** Es de otro laboratorio y trabaja en solo lectura y a ciegas. Devuelve un veredicto con
   hallazgos citados por gravedad, más lo que no pudo comprobar. Hay tres modos:
   - `blind_audit`: auditoría ciega de lo entregado;
@@ -142,8 +144,9 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 
    orq estima la dificultad previa por lo que nombra el encargo.
 2. **Se prepara:** toma sus cerrojos (los de `[locks] per_launch` no: los toma cada orden que los usa) y crea su carpeta desde la rama del proyecto.
-3. **Trabaja el autor.** Al terminar, orq comprueba si escribió alguna marca: si pide un permiso o si no pudo
-   corregir.
+3. **Trabaja el autor.** Al terminar, orq comprueba si escribió alguna marca. El ticket escala si pide un
+   permiso, si no pudo corregir o si pide otro plan (sin evidencia comprobable vuelve a él, como una ronda; sin
+   rondas, la marca se ignora).
 4. **Compuertas.** Si la rama del proyecto avanzó, primero pone el trabajo al día encima de ella, para que se
    revise lo que de verdad se integrará: con un rebase si la rama es lineal, y fusionando la rama del proyecto
    en ella si ya tiene commits de fusión (un choque resuelto, que un rebase perdería) o si el rebase choca. De

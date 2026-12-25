@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Awaitable, Callable, NamedTuple, TypeVar
 
 from ..adapters.base import MODE_AUTHOR
 from ..config import MaestroSpec, Profile
@@ -46,6 +46,10 @@ if TYPE_CHECKING:
     from .scheduler import Scheduler
 
 _TRAILER = re.compile(r"^Co-Authored-By:\s*.+$", re.I | re.M)
+
+
+T = TypeVar("T")
+READ_AGAIN_S = (0.5, 2.0)       # pauses before asking git again for something it could not say
 
 
 class Stop(Exception):
@@ -84,23 +88,29 @@ def left_out(profile: Profile, ticket: M.Ticket) -> bool | None:
     return check_left_out(profile, ticket)[0]
 
 
-def check_left_out(profile: Profile, ticket: M.Ticket) -> tuple[bool | None, str]:
-    """``left_out``, with why it is not known (git's error, cut short; empty when it is)."""
+def check_left_out(profile: Profile, ticket: M.Ticket, seen: tuple[str, str, str] | None = None) -> tuple[bool | None, str]:
+    """``left_out``, with why it is not known (git's error, cut short; empty when it is). ``seen``: ``(tip of its branch,
+    commit of the target, its tree)``, from whoever has just resolved them."""
     root = profile.root
     branch = branch_of(ticket)
-    exists, why = worktrees.check_branch(root, branch)
-    if not exists:
-        return exists, why
-    code, tip, why = worktrees._asked(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
-    if code != 0 or not tip:
-        return None, why or f"git no dijo en qué commit está {branch}"
-    target = profile.integrate.branch or worktrees.current_branch(root) or "HEAD"
+    at = profile.integrate.branch or "HEAD"
+    seen = seen or worktrees.resolved(root, f"refs/heads/{branch}^{{commit}}", f"{at}^{{commit}}", f"{at}^{{tree}}")
+    if seen:
+        tip, target, tree = seen
+    else:                           # something is missing: one by one, to say what
+        exists, why = worktrees.check_branch(root, branch)
+        if not exists:
+            return exists, why
+        code, tip, why = worktrees._asked(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+        if code != 0 or not tip:
+            return None, why or f"git no dijo en qué commit está {branch}"
+        target, tree = profile.integrate.branch or worktrees.current_branch(root) or "HEAD", ""
     went_in: bool | None = False
     if ticket.merged_commit and tip == ticket.delivered_commit:
         went_in, why = worktrees.check_ancestor(root, ticket.merged_commit, target)
         if went_in:
             return False, ""    # it went in and has not grown, whatever the target changed since
-    merged, merge_why = worktrees.check_merged(root, branch, target)
+    merged, merge_why = worktrees.check_merged(root, branch, target, tree)
     if merged:
         return False, ""
     if went_in is None:         # what it holds may differ only because the target changed after it went in
@@ -223,24 +233,51 @@ def _commit_msg_hook(root: Path, message: str) -> str:
     return text[-800:] or f"(sin salida; acabó con código {done.returncode})"
 
 
+class Seen(NamedTuple):
+    """Where the project's branch and a ticket's branch are, all of the same instant (``_look``)."""
+
+    tip: str                #: the ticket's branch, by its short name
+    wanted: str             #: the same by its whole name (they differ only if a tag is called like it)
+    before: str             #: the project's branch
+    tree: str               #: its content
+    target: str             #: its name
+
+
+def _look(profile: Profile, branch: str) -> Seen | None:
+    """All of it in one process; None when anything is missing, for whoever asks to go one by one."""
+    given = profile.integrate.branch
+    at = f"refs/heads/{given}" if given else "HEAD"
+    names = [f"{branch}^{{commit}}", f"refs/heads/{branch}^{{commit}}", f"{at}^{{commit}}", f"{at}^{{tree}}"]
+    said = worktrees.resolved(profile.root, *names, *([] if given else ["--abbrev-ref=loose", "HEAD"]))
+    if not said or not given and said[-1] == "HEAD":        # on no branch
+        return None
+    return Seen(*said[:4], given or said[-1])
+
+
 def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool = True,
-             tickets: list[M.Ticket] | None = None, clashed: dict | None = None) -> str:
+             tickets: list[M.Ticket] | None = None, clashed: dict | None = None, seen: Seen | None = None) -> str:
     """The cheap failures of an integration, told when it is asked for and not when its turn comes: the message the
     commit will have (``[integrate] subject_max`` and the project's commit-msg hook) and, with ``rehearse``, the merge
     itself, in git objects only. Returns why it would fail, or "". Only an early look: ``integrate`` checks again, and
     whatever cannot be tried here is no refusal. Nothing is written in the project. ``clashed``: filled in with the
-    ``ours``, ``theirs`` and ``files`` of a merge that clashes."""
+    ``ours``, ``theirs`` and ``files`` of a merge that clashes. ``seen``: what ``_look`` has just said."""
     from . import lote
 
     root, spec = profile.root, profile.integrate
     branch = branch_of(ticket)
-    target = lote.target_of(profile)
+    seen = seen or _look(profile, branch)
+    rehearsed: dict = {}
     # the same commit `request` will ask for: what was delivered, or the new tip when that is accepted
-    wanted = lote._commit(root, f"refs/heads/{branch}") or ticket.delivered_commit or ""
-    before = lote._commit(root, f"refs/heads/{target}") if target else ""
-    if not wanted or not before:
-        return ""                       # nothing to try
-    merged, why = worktrees.check_merged(root, wanted, target)
+    if seen:
+        target, wanted, before = seen.target, seen.wanted, seen.before
+        merged, why = worktrees.check_merged(root, wanted, before, seen.tree, rehearsed)
+    else:
+        target = lote.target_of(profile)
+        wanted = lote._commit(root, f"refs/heads/{branch}") or ticket.delivered_commit or ""
+        before = lote._commit(root, f"refs/heads/{target}") if target else ""
+        if not wanted or not before:
+            return ""                   # nothing to try
+        merged, why = worktrees.check_merged(root, wanted, target)
     if merged is None:                  # the integration would stop on it too: said now, to whoever asks
         return (f"no se pudo comprobar si lo que trae {branch} ya está en {target} ({why}). No se ha pedido nada: "
                 f"repite la orden")
@@ -261,11 +298,15 @@ def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool
                     f"No se ha pedido; usa otro mensaje: {again}")
     if not rehearse or not lote.has_merge_tree(root):
         return ""
-    try:
-        code, _, clash = lote._merged_tree(root, before, wanted)
-    except Stop:
-        return ""                       # git could not rehearse it: the integration itself will say
-    if code != 1:
+    if rehearsed:                       # ``check_merged`` has just made that very merge
+        clashes, clash = rehearsed["clashes"], rehearsed["files"]
+    else:
+        try:
+            code, _, clash = lote._merged_tree(root, before, wanted)
+        except Stop:
+            return ""                   # git could not rehearse it: the integration itself will say
+        clashes = code == 1
+    if not clashes:
         return ""
     if clashed is not None:
         clashed.update(ours=wanted, theirs=before, files=clash)
@@ -351,14 +392,16 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
         _own_decision(profile, ticket, accept_changes)
     if ticket.state in (M.ESCALATED, M.AWAITING_HUMAN):
         # a branch that moved and is not accepted is refused below, with its own words
-        code, tip = worktrees._git(profile.root, "rev-parse", "--verify", "--quiet", f"{branch_of(ticket)}^{{commit}}")
+        seen = _look(profile, branch_of(ticket))
+        code, tip = (0, seen.tip) if seen else worktrees._git(profile.root, "rev-parse", "--verify", "--quiet",
+                                                              f"{branch_of(ticket)}^{{commit}}")
         moved = code == 0 and tip and ticket.delivered_commit and tip != ticket.delivered_commit
         if accept_changes or not moved:
             # a closed one that clashes is not refused here: the way out is its queue, which a closed ticket does not
             # take. Its integration says so, moves nothing and leaves it waiting, where it does
             clashed: dict = {}
             problem = precheck(profile, ticket, message or ticket.merge_message or "", rehearse=batch is None and not closed,
-                               tickets=box.list(), clashed=clashed)
+                               tickets=box.list(), clashed=clashed, seen=seen)
             if clashed:
                 failed = retro.clash(box, ticket.id, profile.root, where="integración", **clashed)
                 problem += f" (No se pudo anotar el choque en su ficha: {failed})" if failed else ""
@@ -438,11 +481,12 @@ def built_on(root: Path, tickets: list[M.Ticket], ticket: M.Ticket, target: str,
     still counts theirs as this ticket's): what they delivered, or the earlier commit of it this one started from."""
     from .lote import _git, _is_ancestor
 
+    tickets = [t for t in tickets if t.id != ticket.id and t.merged_commit and t.delivered_commit]
+    if not tickets:
+        return []
     mine = set(_git(root, "rev-list", commit, f"^{target}")[1].split())
     found = []
     for other in tickets:
-        if other.id == ticket.id or not other.merged_commit or not other.delivered_commit:
-            continue
         if other.delivered_commit in mine:
             shared = other.delivered_commit
         elif ticket.base in mine and _is_ancestor(root, ticket.base or "", other.delivered_commit):
@@ -501,9 +545,12 @@ def drop(root: Path, state_dir: Path, folder: Path, branch: str) -> str:
                 worktrees.remove(root, where, state_dir)
         except OSError as exc:
             problem = f"no se pudo borrar {where}: {exc}"
-    worktrees._git(root, "worktree", "prune")       # a folder that is gone may still be registered
-    worktrees._git(root, "branch", "-D", branch)
-    exists = worktrees.branch_exists(root, branch)
+    worktrees.prune_records(root)                   # a folder that is gone may still be registered
+    # one that was checked out is there; of any other it is asked, and one that is not there needs no deleting
+    exists = True if held is not None else worktrees.branch_exists(root, branch)
+    if exists is not False:
+        deleted = worktrees._git(root, "branch", "-D", branch)[0] == 0
+        exists = False if deleted and exists else worktrees.branch_exists(root, branch)
     if exists is not False:
         problem = problem or (f"no se pudo borrar la rama {branch}" if exists
                               else f"no se pudo comprobar si la rama {branch} se borró")
@@ -660,10 +707,14 @@ def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: 
     ticket = box.get(ticket_id)
     own = (Path(ticket.worktree) if ticket.worktree
            else worktrees.folder_of_branch(root, branch) or state_dir / "worktrees" / ticket.id)
-    exists = worktrees.branch_exists(root, branch)
+    seen = worktrees.resolved(root, f"refs/heads/{branch}^{{commit}}", f"{target}^{{commit}}", f"{target}^{{tree}}")
+    exists = True if seen else worktrees.branch_exists(root, branch)
     if exists is None:
         return f"no se pudo comprobar la rama {branch}: se queda, con su carpeta"
-    merged, why = worktrees.check_merged(root, branch, target) if exists else (True, "")
+    if seen:
+        merged, why = worktrees.check_merged(root, branch, seen[1], seen[2])
+    else:
+        merged, why = worktrees.check_merged(root, branch, target) if exists else (True, "")
     if merged is None:
         return f"no se pudo comprobar si la rama {branch} ya está en {target} ({why}): se queda, con su carpeta"
     if not merged:
@@ -675,7 +726,7 @@ def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: 
             worktrees.remove(root, own, state_dir)
     except OSError as exc:
         return f"no se pudo borrar la carpeta de trabajo ({exc}): bórrala luego con orq worktree prune"
-    worktrees._git(root, "worktree", "prune")
+    worktrees.prune_records(root)
     worktrees._git(root, "branch", "-D", branch)
     ticket = box.get(ticket_id)
     ticket.worktree = None
@@ -723,6 +774,27 @@ def _pleno_over(hub, ticket: M.Ticket, publish: bool, when: str) -> None:
     hub.note(f"{ticket.id}: {note}")
 
 
+async def _insist(read: Callable[[], Awaitable[T | None]]) -> T | None:
+    """What ``read`` gives, asked again after a short pause while it is None: on a loaded computer git may fail or run
+    out of time once. None when it never answered, which is not the same as an answer: the caller stops."""
+    got = await read()
+    for pause in READ_AGAIN_S:
+        if got is not None:
+            break
+        await asyncio.sleep(pause)
+        got = await read()
+    return got
+
+
+async def _where_is(root: Path, target: str) -> tuple[str, str] | None:
+    """The branch the project folder is on and the commit of ``target``; None when either could not be read."""
+    seen = await gitops.checked_out(root, target)
+    if seen:
+        return seen[:2]
+    branch, tip = await gitops.current_branch(root), await gitops.rev_parse(root, target)
+    return (branch, tip) if branch and tip else None
+
+
 async def integrate(sched: "Scheduler", ticket_id: str) -> None:
     hub = sched.hub
     profile, spec, root = hub.profile, hub.profile.integrate, hub.profile.root
@@ -755,7 +827,8 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
     steps.plan([("check", "Comprobar la rama del proyecto")])
     steps.run("check")
     try:
-        current = await gitops.current_branch(root)
+        seen = await gitops.checked_out(root, spec.branch)
+        current = seen[0] if seen else await gitops.current_branch(root)
         target = spec.branch or current
         plan = [("check", "Comprobar la rama del proyecto"), ("squash", "Fusionar en una carpeta aparte")]
         plan += [(f"gate:{n}", f"Compuerta «{n}»") for n in spec.gates]
@@ -774,9 +847,11 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
             raise Stop("la carpeta del proyecto no está en ninguna rama; di cuál recibe el trabajo en [integrate] branch")
         if current != target:
             raise Stop(f"la carpeta del proyecto está en la rama {current}, no en {target}")
-        before = await gitops.rev_parse(root, target)
+        before = seen[1] if seen else await gitops.rev_parse(root, target)
         if before is None:
             raise Stop(f"no existe la rama {target}")
+        # what ``check_merged`` compares with: that very commit and its content, or the branch by its name
+        onto = (before, seen[2]) if seen else (target, "")
         tip = await gitops.rev_parse(root, branch)
         shown = ticket.delivered_commit
         files: list[str] = []
@@ -793,7 +868,7 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 raise Stop(f"no se pudo comprobar la rama {branch} ({why or 'git no dijo en qué commit está'}). No se ha "
                            f"tocado nada: repite la integración")
         if already and tip is not None:
-            whole, why = await asyncio.to_thread(worktrees.check_merged, root, tip, target)
+            whole, why = await asyncio.to_thread(worktrees.check_merged, root, tip, *onto)
             if whole is None:
                 raise Stop(f"integrado en {target} como {(merged or '')[:7]}, pero no se pudo comprobar si {branch} trae "
                            f"algo nuevo desde entonces ({why}). No se ha tocado nada: repite la integración")
@@ -802,10 +877,16 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
             merged = None
             remember(None)
         if already:
+            # which closing steps run, and which agent closes, depends on them
+            read = await _insist(lambda: gitops.changed_files(root, f"{merged}~1", merged or "HEAD"))
+            if read is None:
+                raise Stop(f"integrado en {target} como {(merged or '')[:7]}, pero no se pudo leer qué archivos cambió "
+                           f"(git falló o tardó demasiado): no se hizo ningún paso de cierre. Repite la integración: "
+                           f"solo se repiten esos pasos")
+            files = read
             for key in skipped:
                 steps.mark(key, "skip", f"ya estaba integrado como {(merged or '')[:7]}")
             hub.note(f"{ticket_id}: ya estaba integrado como {(merged or '')[:7]}; se repiten solo los pasos de cierre")
-            files = await gitops.changed_files(root, f"{merged}~1", merged or "HEAD")
         else:
             if tip is None:
                 raise Stop(f"no existe la rama {branch}")
@@ -821,7 +902,7 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                                                     wanted)
             if lost_to:
                 raise Stop(lote.loss_text(ticket_id, lost_to, lost, target))
-            there, why = await asyncio.to_thread(worktrees.check_merged, root, wanted, target)
+            there, why = await asyncio.to_thread(worktrees.check_merged, root, wanted, *onto)
             if there is None:
                 raise Stop(f"no se pudo comprobar si lo que trae {branch} ya está en {target} ({why}). No se ha fusionado "
                            f"nada: repite la integración")
@@ -839,7 +920,7 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 if stale:
                     raise Stop(f"queda sin limpiar una integración anterior ({stale}): cierra lo que la tenga abierta y repite")
                 steps.run("squash")
-                await gitops.add_worktree(root, folder, temp_branch, before)
+                await gitops.add_worktree(root, folder, temp_branch, before, new=True)     # ``drop`` saw it gone
                 await asyncio.to_thread(worktrees.prepare, root, folder, hub.state_dir, profile.worktrees)
                 code, out, err = await gitops.git(folder, "merge", "--squash", wanted, timeout=300)
                 if code != 0:
@@ -867,7 +948,11 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                 if code != 0:
                     raise Stop(f"git no aceptó el commit de integración (¿un hook del proyecto?):\n{(err or out).strip()[-800:]}\n"
                                f"Repite con otro mensaje: orq ticket integrate {ticket_id} --message \"tipo(ámbito): asunto\"")
-                files = await gitops.changed_files(folder, before)
+                read = await _insist(lambda: gitops.changed_files(folder, before))
+                if read is None:        # its gates are chosen by them: none would run
+                    raise Stop("no se pudo leer qué archivos cambia (git falló o tardó demasiado), y de eso depende qué "
+                               "compuertas corren: no se movió nada. Repite la integración")
+                files = read
                 steps.mark("squash", "ok")
                 try:
                     await _run_gates(sched, ticket_id, spec.gates, folder, before, files, "la compuerta de integración", steps)
@@ -875,20 +960,27 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                     await _note_joined(sched, ticket_id, folder, wanted, before, exc)
                     raise
                 steps.run("advance")
-                commit = await gitops.rev_parse(folder, "HEAD")
+                commit = await _insist(lambda: gitops.rev_parse(folder, "HEAD"))
+                if commit is None:
+                    raise Stop("no se pudo leer el commit preparado (git falló o tardó demasiado): no se movió nada. "
+                               "Repite la integración")
                 # The gates may have taken long: the project folder must still be on the same branch, at the
                 # same commit, or the fast-forward would move something else.
-                now_branch, now_tip = await gitops.current_branch(root), await gitops.rev_parse(root, target)
+                now = await _insist(lambda: _where_is(root, target))
+                if now is None:
+                    raise Stop("no se pudo leer el estado de la carpeta del proyecto (git falló o tardó demasiado): no se "
+                               "movió nada. Repite la integración")
+                now_branch, now_tip = now
                 if now_branch != target or now_tip != before:
                     raise Stop(f"mientras corrían las compuertas la carpeta del proyecto cambió (ahora en la rama {now_branch}, "
-                               f"{target} en {(now_tip or '?')[:7]}): no se movió nada. Repite la integración")
+                               f"{target} en {now_tip[:7]}): no se movió nada. Repite la integración")
                 if ticket.merge_pleno:
                     from . import pleno as P
 
                     if not P.still_on(hub.state_dir, ticket.merge_pleno):
                         # the full power it was asked with ended while the gates ran: the branch does not move
                         raise PlenoOver("se acabó mientras corrían las compuertas de integración: la rama no se movió")
-                code, out, err = await gitops.git(root, "merge", "--ff-only", commit or "", timeout=300)
+                code, out, err = await gitops.git(root, "merge", "--ff-only", commit, timeout=300)
                 if code != 0:
                     raise Stop(f"{target} no pudo avanzar (¿cambió mientras tanto?): {(err or out).strip()[:400]}")
                 merged = commit
@@ -921,9 +1013,9 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
         if push:
             steps.run("publish")
         # where the branch is once its closing steps passed (its closing agent may have added a commit)
-        done = await gitops.rev_parse(root, f"refs/heads/{target}") if push else None
+        done = await _insist(lambda: gitops.rev_parse(root, f"refs/heads/{target}")) if push else None
         published = await _publish(root, spec, target, hub, push=push, pleno_id=ticket.merge_pleno, ticket_id=ticket_id,
-                                   commit=done or "")
+                                   commit=done)
         steps.finish()
         sched._move(ticket_id, M.DONE, f"integrado en {target} como {short}{closing}. {published}"
                                        + (f". Aviso: {kept}" if kept else ""))
@@ -964,12 +1056,13 @@ def _filled(brief: str, ticket_id: str, commit: str) -> str:
 
 
 async def _publish(root: Path, spec, target: str, hub, push: bool | None = None, pleno_id: str | None = None,
-                   ticket_id: str = "", commit: str = "") -> str:
+                   ticket_id: str = "", commit: str | None = "") -> str:
     """Push the target branch if the project asks for it (or the integration was asked with ``--publicar``).
     Returns what to tell the person. Never forces, and never fails the integration: the work is already in the
     branch. A push asked for with full power is written in its trail first; if it cannot be, there is no push.
     ``commit``: the one that was checked, and the only one that goes out: the branch may move on meanwhile. Whoever
-    checks something first gives it (an integration, core/publicar.py); without it, the branch as it is."""
+    checks something first gives it (an integration, core/publicar.py); without it, the branch as it is. None: git could
+    not say which one it is, so nothing goes out."""
     if not (spec.push if push is None else push):
         return "orq no hace push: publícalo con `git push` cuando quieras"
     remote = spec.remote or "origin"
@@ -982,6 +1075,11 @@ async def _publish(root: Path, spec, target: str, hub, push: bool | None = None,
             hub.note(f"no se publicó {target}: el poder pleno con el que se pidió ya no está activo")
             return (f"NO se publicó: el push lo pidió el Maestro con el poder pleno {pleno_id}, que ya no está activo. "
                     f"Si lo quieres: `git push {remote} {target}`")
+    if commit is None:          # before the trail: with full power, it would say a push that is not made
+        hub.note(f"no se publicó {target}: git no dijo en qué commit está")
+        return (f"NO se publicó: no se pudo leer en qué commit quedó {target} (git falló o tardó demasiado) y la rama no "
+                f"se publica sin saberlo. Hazlo con `git push {remote} {target}`")
+    if pleno_id:
         try:
             P.write(hub.state_dir, "accion", id=pleno_id, by=P.BY, action="push", what=f"{target} a {remote}",
                     ticket=ticket_id)

@@ -40,6 +40,7 @@ import time
 from ..config import NOTICE_MAX_WAIT_MIN
 from . import models as M, pleno, resultado, review
 from .events import shorten
+from .permissions import REPLAN_NOTE
 
 PREFIX = "[aviso de orq]"
 #: how a message from another session starts (core/eventos.py): it keeps its own tag
@@ -59,6 +60,8 @@ MAX_WAIT_S = NOTICE_MAX_WAIT_MIN * 60
 RETRY_S = 15 * 60
 #: what the note of an integration (core/integrate.py) says when something of it is still to be done by someone
 LEFT_TO_DO = ("NO se publicó", "NO se pudo publicar", "el agente de cierre no", ". Aviso: ")
+#: how much of an author's evidence for replanning goes in the notice: lines, and characters of each
+EVIDENCE_LINES, EVIDENCE_WIDTH = 8, 160
 FILE = "avisos.json"
 #: what of a notice is written to disk
 KEPT = ("ts", "text", "urgent", "gathers", "at_once", "unless_person", "decision", "problem", "held", "resume", "owed")
@@ -123,6 +126,32 @@ def _approved_clean(ticket: M.Ticket) -> bool:
     return bool(final) and all(
         (v := final.get(r) or {}).get("verdict") == "APPROVE" and v.get("round") == ticket.round
         and v.get("commit") == ticket.delivered_commit and not review.open_items(v) for r in wanted)
+
+
+def _replan_lines(ticket: M.Ticket, state_dir) -> list[str]:
+    """What the notice of a ticket adds when its author asked to replan it: what it is, how many times it has asked and
+    its evidence, from its last report. Empty for any other."""
+    if ticket.state != M.ESCALATED or not ticket.last_note.startswith(REPLAN_NOTE):
+        return []
+    from . import context, deliveries
+
+    times = sum(h.state == M.ESCALATED and (h.note or "").startswith(REPLAN_NOTE) for h in ticket.events)
+    out = ["Es para replantear el encargo, no un permiso: relanzado igual, acabaría igual."
+           + (f" Es la {times}.ª vez que su autor lo pide." if times > 1 else "")]
+    reports = [p for p in deliveries.folder(state_dir).glob(f"{ticket.id}-autor*.md") if p.is_file()]
+    text = context.delivered_report(str(max(reports, key=lambda p: p.stat().st_mtime))) if reports else ""
+    asked = context.replan_asked(text)
+    if asked is None:
+        return out
+    why, evidence = asked
+    if shorten(why, 200) not in ticket.last_note:       # the history does not always repeat it (scheduler.replan_note)
+        out += ["Motivo:", resultado.quoted(why, 280)]
+    if evidence:
+        out += ["Evidencia del autor (orq no juzga si tiene razón):",
+                *(resultado.quoted(line, EVIDENCE_WIDTH) for line in evidence[:EVIDENCE_LINES])]
+    if len(evidence) > EVIDENCE_LINES:
+        out.append(f"  … y {len(evidence) - EVIDENCE_LINES} línea(s) más en su informe")
+    return out
 
 
 class Avisos:
@@ -196,6 +225,10 @@ class Avisos:
         else:
             try:
                 text = resultado.notice(ticket, self.hub.profile.limits, self.hub.state_dir, taken=len(PREFIX) + 1)
+                replan = _replan_lines(ticket, self.hub.state_dir)
+                if replan:          # after its head and its note, on top of ``resultado.LIMIT``: it is what it acts on
+                    lines = text.split("\n")
+                    text = "\n".join(lines[:2] + replan + lines[2:])
             except Exception:       # a ticket written by hand, a file gone: told in short, never lost
                 note = [resultado.quoted(ticket.last_note, 280), resultado.CITED] if ticket.last_note else []
                 text = "\n".join([head, *note, f"Consulta el detalle con `orq ticket show {ticket.id}`."])

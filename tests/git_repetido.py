@@ -29,8 +29,10 @@ _WALK = re.compile(r"--(format|pretty)=.*|--(reverse|count|first-parent|no-merge
 #: in a format: dates that hang on the clock, names on the mailmap, and what hangs on other refs or commits
 _LOOSE_FORMAT = re.compile(r"%([ac][rhNEL]|[dDSGghpt]|\(|C)")
 #: options of ``rev-parse`` that may be kept; those of the second answer with a path
-_PARSE = {"--verify", "--quiet", "-q", "--abbrev-ref", "--symbolic-full-name", "--is-inside-work-tree",
-          "--is-bare-repository"}
+_PARSE = {"--verify", "--quiet", "-q", "--abbrev-ref", "--abbrev-ref=loose", "--symbolic-full-name",
+          "--is-inside-work-tree", "--is-bare-repository"}
+#: those that make it say the name of what comes after them, and not its commit
+_PARSE_NAME = {"--abbrev-ref", "--abbrev-ref=loose", "--symbolic-full-name"}
 _PARSE_PATH = {"--show-toplevel", "--git-common-dir", "--git-dir", "--absolute-git-dir"}
 #: settings that change nothing of what git says of commits already made: by section, or by key in [core]
 _NOT_OF_COMMITS = {"user", "commit", "maintenance", "gc", "extensions", "remote", "branch"}
@@ -208,7 +210,10 @@ def state(folder: Path, args: list[str], env) -> str | None:
         history = [_read(common / name) for name in ("shallow", "info/grafts")]
         refs: dict = {}
         paths = args.index("--") if "--" in args else len(args)
-        by_name = args[0] == "symbolic-ref" or bool({"--abbrev-ref", "--symbolic-full-name"} & set(args))
+        by_name = args[0] == "symbolic-ref" or bool(_PARSE_NAME & set(args))
+        # what comes before such an option is still told by its commit: both count, the name and where it is
+        only_names = by_name and (args[0] == "symbolic-ref" or not any(
+            not a.startswith("-") for a in args[1:min(args.index(o) for o in _PARSE_NAME & set(args))]))
         asked = args[:1]
         for arg in args[1:paths]:
             parts = [arg] if arg.startswith("-") else re.split(r"(\.\.\.?)", arg)
@@ -237,7 +242,7 @@ def state(folder: Path, args: list[str], env) -> str | None:
                     says.append((folder / name).exists())
         if args[0] in ("log", "rev-list") and not any(a for a in asked[1:] if not a.startswith("-")):
             _ref("HEAD", own, common, refs)                                 # what they walk when nothing is named
-        if by_name:
+        if only_names:
             # which commit a branch is at does not change its name, only that it is at one
             refs = {name: [b"en un commit" if c and _COMMIT.fullmatch(c.decode("utf-8", "replace").strip()) else c
                            for c in found] for name, found in refs.items()}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import glob
+import os
 import re
 import subprocess
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from ..adapters.base import PHONE_LOCK, WEB_TOOLS
 from ..config import Profile
 from .kit import kit_for, role_brief, rules_for, skill_index
 from .models import ReviewReq, Ticket
-from .permissions import PERMISSION_MARK
+from .permissions import PERMISSION_MARK, REPLAN_MARK
 from .review import _glob
 from .worktrees import _NO_WINDOW, _git
 
@@ -957,6 +958,109 @@ def blocked_by(text: str, denials: list[dict]) -> str | None:
     return f"{asked}" + (f" (denegado: {seen})" if seen else "")
 
 
+#: the rule every author reads in every ticket: keep it short (tests/test_replantear.py counts its words)
+REPLAN_RULE = (
+    "Si el encargo es imposible sin cambiar lo pedido o las rutas permitidas, haz commit y empieza tu respuesta con "
+    f"`{REPLAN_MARK} <motivo>` y, debajo, `archivo:línea` del conflicto o, en un bloque, la salida literal de la orden "
+    "que lo demuestra; sin eso no cuenta. Nunca por dificultad, pruebas propias que fallan, dudas menores o un permiso.\n")
+#: what an author is told when it asked to replan with nothing orq can check
+REPLAN_UNPROVEN = ("Tu marca de replanteo no trae evidencia comprobable: añade debajo de ella archivo:línea o la salida "
+                   "literal de la orden, o termina el encargo.")
+
+_BLOCK_EDGE = re.compile(r"^\s*(?:```|~~~)")
+_EVIDENCE_TITLE = re.compile(r"^\s*#{1,6}\s*evidencias?\s*:?\s*$", re.IGNORECASE)
+#: what follows a path in a citation: ``:12``, ``:12-20``, ``#L12``, ``::test_name``
+_PLACE_IN_FILE = re.compile(r"(?:::.*|:\d+(?:[-–:,]\d+)*|#L\d+.*)$")
+
+
+def _means_nothing(why: str) -> bool:
+    """«nada», «ninguno, todo hecho», «-»; not «no hay ninguna función X», which is a reason (``says_nothing`` would
+    take it for nothing: there it follows a permission)."""
+    if _only_nothing(why):
+        return True
+    text = why.strip().strip("*_`'\"«»").strip()
+    found = _NOTHING.match(text)
+    return bool(found) and found.group(0)[0].isalpha() and text[found.end():].lstrip()[:1] in tuple(".,;:(!-—–")
+
+
+def _under_mark(lines: list[str]) -> list[tuple[str, bool]]:
+    """The lines that go with a mark, up to the first section of the report, and whether each is inside a block. The
+    rest of the report names files too, and is no evidence of what the mark says."""
+    out: list[tuple[str, bool]] = []
+    fenced = False
+    for line in lines:
+        if _BLOCK_EDGE.match(line):
+            fenced = not fenced
+            continue
+        if not fenced and _HEADING.match(line):
+            if _EVIDENCE_TITLE.match(line):
+                continue
+            break
+        if line.strip():
+            out.append((line, fenced))
+    return out
+
+
+def _replan_header(text: str) -> tuple[str, list[tuple[str, bool]]] | None:
+    """What follows the mark to replan and the lines under it, when the report starts with it (a permission mark that
+    asks for nothing may go before)."""
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        if not line.strip().strip("*_`>#- ") or says_nothing(permission_asked(line)):
+            continue
+        why = _marked(line, REPLAN_MARK)
+        return None if why is None else (why, _under_mark(lines[i + 1:]))
+    return None
+
+
+def replan_asked(text: str) -> tuple[str, list[str]] | None:
+    """Why an author gives its brief back and the lines of its evidence; None when it does not, or gives no reason."""
+    found = _replan_header(text)
+    if found is None or _means_nothing(found[0]):
+        return None
+    return found[0], [line.strip() for line, _ in found[1]]
+
+
+def _names_a_file(line: str, folder: Path) -> bool:
+    """Whether a line names a file that exists inside ``folder``. A path outside is never looked at: the agent
+    chose it, and only asking for a network one already connects to it."""
+    base = os.path.normpath(str(folder))
+    inside = os.path.normcase(base) + os.sep
+    for word in [*re.findall(r"`([^`]+)`", line), *re.split(r"[\s()\[\]\"'«»<>|,;`]+", line)]:
+        name = _PLACE_IN_FILE.sub("", word.strip().lstrip("*").rstrip(".,;:!?*"))
+        if not any(c in name for c in "/\\."):
+            continue                    # a bare word in a sentence, not a citation
+        path = os.path.normpath(os.path.join(base, name))
+        if not os.path.normcase(path).startswith(inside):
+            continue
+        try:
+            if os.path.isfile(path):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def replan_proven(text: str, folder: Path) -> bool:
+    """Whether what an author gives as a reason to replan can be checked, without any model: under the mark it
+    names a file that exists in its work folder, or quotes some output. Not whether it is right: the Maestro judges that."""
+    found = _replan_header(text)
+    return found is not None and any(
+        fenced or line.strip().startswith(">") and line.strip("> \t") or _names_a_file(line, folder)
+        for line, fenced in found[1])
+
+
+def author_blocked_by(text: str, denials: list[dict]) -> str | None:
+    """``blocked_by`` for an author, which may also ask to replan: with both marks the permission one rules, whichever
+    goes first (it is the person's). One quoted inside a block is evidence, not a request."""
+    asked = blocked_by(text, denials)
+    found = None if asked else _replan_header(text)
+    if found is None:
+        return asked
+    return next((why for line, fenced in found[1] if not fenced and not line.strip().startswith(">")
+                 and not says_nothing(permission_asked(line)) and (why := blocked_by(line, denials))), None)
+
+
 #: a heading «Sin verificar» (``## Sin verificar``, ``**Sin verificar**``), where a report says what it could not check
 _UNVERIFIED = re.compile(r"^\s*(#{1,6}\s*|\*\*\s*)«?sin verificar»?\s*:?\s*(?:\*\*)?\s*:?\s*$", re.IGNORECASE)
 _HEADING = re.compile(r"^\s*(#{1,6})\s+\S")
@@ -1389,6 +1493,7 @@ def author_brief(ticket: Ticket, profile: Profile, worktree: str, branch: str, r
         + _general_rules(ticket, profile)
         + "".join(f"- {rule.strip()}\n" for rule in profile.author_rules if rule.strip())
         + _ask_dont_work_around(_author_tools(profile, engine), live=engine in ("claude", "agy"))
+        + REPLAN_RULE
         + "\n## Entrega\n" + AUTHOR_DELIVERY
     )
 

@@ -398,8 +398,9 @@ def reads_again(argv: list[str]) -> bool:
 
 def allowed_by(rules: list[str], argv: list[str]) -> str | None:
     """The rule that allows a program with these arguments, or None. With the same reading as a command an agent asks
-    for (``permissions.matches``); what a shell would read again (``reads_again``), never."""
-    from .permissions import matches
+    for (``permissions.matches``, and for one that reads git, only what reads); what a shell would read again
+    (``reads_again``), never."""
+    from .permissions import rule_covers_words
 
     if reads_again(argv):
         return None
@@ -408,7 +409,7 @@ def allowed_by(rules: list[str], argv: list[str]) -> str | None:
         found = re.fullmatch(r"(\w+)(?:\((.*)\))?", rule.strip(), re.DOTALL)
         if not found or found[1] not in SHELLS:
             continue
-        if found[2] in (None, "*", text) or matches(rule.strip(), found[1], {"command": text}, split=True):
+        if found[2] in (None, "*", text) or rule_covers_words(rule.strip(), found[1], argv, text, [Path.cwd()]):
             return rule
     return None
 

@@ -40,6 +40,9 @@ if TYPE_CHECKING:
 #: how an agent says it cannot go on without a permission it does not have (asked for by core/context.py, read by
 #: core/scheduler.py); here and not there because context.py brings the whole configuration
 PERMISSION_MARK = "BLOQUEADO POR PERMISO:"
+#: how an author gives its brief back because it cannot be done as written, and how the ticket's history says so
+REPLAN_MARK = "NECESITA OTRO PLAN:"
+REPLAN_NOTE = "el autor pide replantear:"
 
 ALLOW = "Permitir"
 ALWAYS = "Permitir siempre en este proyecto"
@@ -217,6 +220,7 @@ _IDENTITY = re.compile(rf"^(?:{_NAMES}\+?=|(?i:\$(?:env:{_NAMES}|\{{env:{_NAMES}
 #: PowerShell takes the typographic quotes as the plain ones
 _QUOTES = {"Bash": {"'": "'", '"': '"'},
            "PowerShell": {**dict.fromkeys("'\u2018\u2019\u201a\u201b", "'"), **dict.fromkeys('"\u201c\u201d\u201e', '"')}}
+_TYPOGRAPHIC = "\u2018\u2019\u201a\u201b\u201c\u201d\u201e"
 _HERE_STRING = re.compile(r"""@(['"\u2018-\u201e])[ \t]*(?:\r\n?|\n)""")
 #: `--%` with something in its line that PowerShell hands over as it is and would be read here as a text or a comment
 _VERBATIM = re.compile(r"""[-\u2013-\u2015]{2}%[^\r\n]*['"#\u2018-\u201e]""")
@@ -456,9 +460,12 @@ def _git_options(args: list[str]) -> list[str]:
     return args if at and at < len(args) and args[at - 1].startswith("-") else args[:at]
 
 
+def _prints_to_file(sub: str, args: list[str]) -> bool:
+    return sub in _GIT_PRINTS and any(arg.startswith("--ou") for arg in _git_options(args))
+
+
 def _git_output(part: str) -> bool:
-    return any(sub in _GIT_PRINTS and any(arg.startswith("--ou") for arg in _git_options(args))
-               for sub, args in _git_calls(part))
+    return any(_prints_to_file(sub, args) for sub, args in _git_calls(part))
 
 
 #: git that only reads. Today an agy reader works on a copy made with `git archive` (no .git: these fail there with
@@ -472,10 +479,26 @@ _READ_GIT = {
 #: that is not a common option's (``--text``, ``--no-indent-heuristic``): what an engine's rule looks for (``git_more``)
 _GIT_RUNS = {"--output": "--ou", "--ext-diff": "--ext", "--textconv": "--textc", "--filters": "--filters", "--no-index": "--no-i",
              "--open-files-in-pager": "--op"}
+#: which of those each subcommand takes (git refuses the others with an error, measured on 2.55): only these need the
+#: rules that look for them with a quote in the middle (``git_quoted``). One that is not here gets them all
+_GIT_TAKES = {**dict.fromkeys(("status", "ls-files", "ls-tree", "merge-base", "describe"), ()),
+              **dict.fromkeys(("log", "show", "blame"), ("--output", "--ext-diff", "--textconv")),
+              "diff": ("--output", "--ext-diff", "--textconv", "--no-index"),
+              "grep": ("--textconv", "--no-index", "--open-files-in-pager")}
 #: git's own, which only count before the subcommand (where no rule for reading fits): refused after it all the same
 _GIT_OWN = ("--config-env", "--exec-path", "--git-dir", "--work-tree")
-#: what only some subcommands take: `cat-file` has no other option with these prefixes, and `grep -O` opens a program
-_GIT_MORE_OF = {"cat-file": ("--t", "--fi"), "grep": ("-*O",)}
+#: what only some subcommands take: `cat-file` has no other option with these prefixes
+_GIT_MORE_OF = {"cat-file": ("--t", "--fi"), "blame": ("--con", "--ignore-revs"), "ls-files": ("--exclude-f", "--exclude-p")}
+#: of those, the ones that read any file of the disk (``git blame --contents <file>``), with the shortest prefix that is
+#: only theirs
+_GIT_READS_FILE = {"blame": ("--con", "--ignore-revs"), "ls-files": ("--exclude-f", "--exclude-p")}
+#: the short option that reads any file of the disk (the order of a diff, the patterns of a grep, the history of a blame,
+#: what a listing leaves out), and for each subcommand: the ones that take what is left of their word (after them the
+#: letter is a value: `-SfOo`) and the ones that may go before it in one word (`-pO<file>`), measured on git 2.55
+_DIFF_ORDER = ("O", "SGLI", "abpqsuwzDRW")
+_GREP_FLAGS = "acfhilnopqrvwzEFGHILPW0123456789"
+_GIT_SHORT_FILE = {**dict.fromkeys(("diff", "log", "show", "diff-tree", "diff-index", "diff-files"), _DIFF_ORDER),
+                   "grep": ("f", "eABCm", _GREP_FLAGS), "blame": ("S", "L", "bceflnpstw"), "ls-files": ("X", "x", "cdfikmostuvz")}
 #: read-only flags for `git branch`; anything else (mutating flags like `-D`/`-m`/`-f`, or a bare name that
 #: creates a branch) is refused
 _BRANCH_FLAGS = {
@@ -525,8 +548,10 @@ def _safe_git_branch(args: list[str]) -> bool:
 def safe_git_read(sub: str, args: list[str]) -> bool:
     """Whether a git subcommand that reads does only that with these words: no option that writes a file, runs a program,
     reads outside or changes a branch."""
-    if sub not in _READ_GIT:
-        return False
+    return sub in _READ_GIT and _only_reading_options(sub, args) and (sub != "branch" or _safe_git_branch(args))
+
+
+def _only_reading_options(sub: str, args: list[str]) -> bool:
     for arg in _git_options(args):
         name = arg.lower().split("=", 1)[0]
         # git accepts any unambiguous prefix of a long option (T-021); `--text` is one of its own where a diff is printed
@@ -534,13 +559,57 @@ def safe_git_read(sub: str, args: list[str]) -> bool:
             return False
         if sub == "grep" and arg.startswith("-") and not arg.startswith("--") and "O" in arg:
             return False                    # -O, -1Osh, -nO: opens what it finds in a program
-    return sub != "branch" or _safe_git_branch(args)
+        if name.startswith(_GIT_READS_FILE.get(sub, ())) or _short_file(sub, arg):
+            return False
+    return True
+
+
+def _short_file(sub: str, arg: str) -> bool:
+    """Whether an argument has the short option that reads a file (``_GIT_SHORT_FILE``), alone or behind others."""
+    letter, valued, _ = _GIT_SHORT_FILE.get(sub, ("", "", ""))
+    return bool(letter) and re.match(rf"-[^-{valued}]*{letter}", arg) is not None
+
+
+def git_clusters(sub: str, refuse: bool = False, shell: str = "Bash") -> list[str]:
+    """``_short_file`` for an engine whose rules compare text, some without case: what follows the subcommand, with a ``*``
+    for anything. The letter counts at the start of a word or right behind one that may go before it. That also catches
+    some words (`-p docs/report.py`): asked for, orq lets them through. ``refuse``: nobody will, so for a capital letter
+    the word has to begin with one of those too, and what follows a long option is not caught (`--stat docs/report.py`); not
+    for the `-X` of a listing, that no usual name has behind a small letter."""
+    letter, _, before = _GIT_SHORT_FILE.get(sub, ("", "", ""))
+    if not letter:
+        return []
+    if sub == "grep":                       # its `-O` opens what it finds in a program: `-nO`, and not `-n TODO`
+        return list(dict.fromkeys([*_clusters(letter, before, False, shell), *_clusters("O", before, False, shell)]))
+    return _clusters(letter, before, refuse and letter.isupper() and sub != "ls-files", shell)
+
+
+def rule_quotes(shell: str) -> str:
+    """What may break a word in two without ending it: in PowerShell a bar is only a letter."""
+    return "\"'" if shell == "PowerShell" else "\"'\\"
+
+
+def _clusters(letter: str, before: str, narrow: bool, shell: str) -> list[str]:
+    # an option in quotes. After a tab, a hard space or a broken line it needs no rule of its own: Claude Code reads them
+    # as a space, also a tab in a rule (`git diff*\t-*` is `git diff* -*`, which refused every option; measured on 2.1.358)
+    quotes = rule_quotes(shell)
+    out = [*(f"*{quote}-" for quote in quotes), f"* -{letter}", *(f"* -*{quote}{letter}" for quote in quotes)]
+    # what only one of them reads: a line broken inside a word, and the typographic quotes, that nobody writes for git
+    out += [f"*{quote}" for quote in _TYPOGRAPHIC] if shell == "PowerShell" else [f"* -*\\\n{letter}"]
+    firsts = before if narrow else ("",)
+    return [*out, *(f"* -{one}{letter}" for one in before if narrow),
+            *(f"* -{first}*{one}{letter}" for first in firsts for one in before)]
 
 
 def git_more(sub: str) -> tuple[str, ...]:
     """How the options ``safe_git_read`` refuses in a subcommand begin, for an engine whose rules compare text
     (adapters/claude.py ``write_rules``); a ``*`` stands for anything. Those of ``git branch`` are its short list."""
     return (*_GIT_RUNS.values(), *_GIT_MORE_OF.get(sub, ()))
+
+
+def git_quoted(sub: str) -> tuple[str, ...]:
+    """Those of ``git_more`` that the subcommand takes: the ones worth looking for with a quote in the middle."""
+    return (*(_GIT_RUNS[option] for option in _GIT_TAKES.get(sub, _GIT_RUNS)), *_GIT_MORE_OF.get(sub, ()))
 
 
 def _leads_out(arg: str, roots: list[Path]) -> bool:
@@ -629,6 +698,27 @@ def reads_git(command: str, shell: str, roots: list[Path]) -> bool:
     calls = [known] if known else _git_calls(command)
     if calls and _shell_makes(command, shell):
         return False
+    return _calls_read(calls, roots)
+
+
+def reads_git_words(argv: list[str], roots: list[Path]) -> bool:
+    """``reads_git`` of words that no shell reads again: the ones an ``orq lock run`` was given."""
+    call = _git_call(argv)
+    return call is not None and _calls_read([call], roots)
+
+
+def rule_covers_words(rule: str, tool: str, argv: list[str], text: str, roots: list[Path]) -> bool:
+    """Whether a rule covers these words (``text``: written as one command), as ``Permissions.allowed`` reads a command:
+    one for reading git, only what reads; and git's ``--output``, only one that names it."""
+    if not matches(rule, tool, {"command": text}, split=True):
+        return False
+    if _reading_git_rule(rule) and not reads_git_words(argv, roots):
+        return False
+    call = _git_call(argv)
+    return "--ou" in rule or call is None or not _prints_to_file(*call)
+
+
+def _calls_read(calls: list[tuple[str, list[str]]], roots: list[Path]) -> bool:
     for sub, args in calls:
         if not safe_git_read(sub, args):
             return False
@@ -670,6 +760,12 @@ def reading_head(rule: str) -> str | None:
 _WRITERS = {"tee", "tee-object", "out-file", "set-content", "sc", "add-content", "ac", "export-csv", "epcsv", "export-clixml"}
 
 
+def _starts_as_reading(sub: str, args: list[str]) -> bool:
+    """Whether the text of a rule for reading git may cover this call: also ``git diff*`` a ``git difftool``, which runs a
+    program, or a ``git diff-tree --ext-diff``, which does more than read (a plain ``git diff-tree HEAD`` does not)."""
+    return sub in _READ_GIT or sub == "difftool" or (sub.startswith("diff-") and not _only_reading_options(sub, args))
+
+
 def reading_that_writes(rules: list[str], command: str, shell: str) -> bool:
     """Whether a command starts as a rule for reading says and yet writes a file, or does more than read with git: an
     engine that compares the rule with the start of the text would let it through."""
@@ -677,7 +773,7 @@ def reading_that_writes(rules: list[str], command: str, shell: str) -> bool:
     if not any(head and command.lower().startswith(head.lower()) for head in map(reading_head, rules)):
         return False
     return writes(command, shell) or any(
-        _bare(part.split()[0]) in _WRITERS or (any(sub in _READ_GIT for sub, _ in _git_calls(part))
+        _bare(part.split()[0]) in _WRITERS or (any(_starts_as_reading(*call) for call in _git_calls(part))
                                                and not reads_git(part, shell, []))
         for part in split_chain(command, shell) or [])
 

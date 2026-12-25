@@ -115,14 +115,28 @@ async def numstat(root: Path, base: str | None, target: str, exclude: list[str] 
     return parse_numstat(out) if code == 0 else None
 
 
-async def changed_files(root: Path, base: str, head: str = "HEAD") -> list[str]:
+async def changed_files(root: Path, base: str, head: str = "HEAD") -> list[str] | None:
+    """The files ``base..head`` changes. None when git cannot tell, which is not «none»: whoever asks must not take it
+    for a change that touches nothing."""
     code, out, _ = await git(root, "diff", "--name-only", f"{base}..{head}", timeout=120)
-    return [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
+    return [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else None
+
+
+def patch_files(patch: str) -> list[str]:
+    """The files a patch names, old and new name of each one."""
+    names = (name for pair in re.findall(r"^diff --git a/(.+) b/(.+)$", patch, re.M) for name in pair)
+    return list(dict.fromkeys(names))
+
+
+async def uncommitted(root: Path) -> list[str] | None:
+    """The lines of ``git status --porcelain``; None when git cannot tell, which is not a clean folder."""
+    code, out, _ = await git(root, "status", "--porcelain", timeout=60)
+    return [line for line in out.splitlines() if line.strip()] if code == 0 else None
 
 
 async def status_porcelain(root: Path) -> list[str]:
-    code, out, _ = await git(root, "status", "--porcelain", timeout=60)
-    return [line for line in out.splitlines() if line.strip()] if code == 0 else []
+    """``uncommitted`` for a text that only shows them: nothing when git cannot tell. Never to decide on it."""
+    return await uncommitted(root) or []
 
 
 async def common_dir(path: Path) -> Path | None:
@@ -134,10 +148,12 @@ async def common_dir(path: Path) -> Path | None:
     return (found if found.is_absolute() else (Path(path) / found)).resolve()
 
 
-async def add_worktree(root: Path, dest: Path, branch: str, base: str) -> None:
+async def add_worktree(root: Path, dest: Path, branch: str, base: str, new: bool = False) -> None:
+    """A worktree on ``branch``, made on ``base`` if it does not exist. ``new``: whoever asks has just seen that it does
+    not, so git is not asked; if it came meanwhile, git refuses instead of taking it."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     add = ["-c", "core.longpaths=true", "worktree", "add"] if sys.platform == "win32" else ["worktree", "add"]
-    if await rev_parse(root, f"refs/heads/{branch}"):
+    if not new and await rev_parse(root, f"refs/heads/{branch}"):
         code, _, err = await git(root, *add, os.fspath(dest), branch, timeout=600)
     else:
         code, _, err = await git(root, *add, os.fspath(dest), "-b", branch, base, timeout=600)
@@ -151,17 +167,49 @@ async def _long_paths(root: Path, worktree: Path) -> None:
     """``core.longpaths=true`` for that worktree alone, so that whoever works in it gets past 260 characters. It takes
     ``extensions.worktreeConfig`` in the repository, which is left alone where git says to move settings first
     (``core.worktree``, ``core.bare``). Best effort: never fails the ticket."""
-    code, out, _ = await git(worktree, "config", "--type=bool", "--get", "core.longpaths", timeout=20)
-    if code == 0 and out.strip() == "true":
+    # the four settings in one question; exit code 1 is that none is there
+    code, out, _ = await git(worktree, "config", "--show-scope", "-z", "--get-regexp",
+                             r"^(core\.(longpaths|worktree|bare)|extensions\.worktreeconfig)$", timeout=20)
+    if code not in (0, 1):
         return
-    moved, _, _ = await git(root, "config", "--local", "--get", "core.worktree", timeout=20)
-    _, bare, _ = await git(root, "config", "--local", "--type=bool", "--get", "core.bare", timeout=20)
-    if moved == 0 or bare.strip() == "true":
+    any_scope, local = _settings(out)
+    if _is_true(any_scope, "core.longpaths") or "core.worktree" in local or _is_true(local, "core.bare"):
         return
-    _, on, _ = await git(root, "config", "--type=bool", "--get", "extensions.worktreeConfig", timeout=20)
-    code = 0 if on.strip() == "true" else (await git(root, "config", "extensions.worktreeConfig", "true", timeout=20))[0]
+    on = _is_true(any_scope, "extensions.worktreeconfig")
+    code = 0 if on else (await git(root, "config", "extensions.worktreeConfig", "true", timeout=20))[0]
     if code == 0:
         await git(worktree, "config", "--worktree", "core.longpaths", "true", timeout=20)
+
+
+def _settings(out: str) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """``git config --show-scope -z --get-regexp`` as ``(what counts, what the repository itself says)``, by key in
+    lower case; the last one wins, as in git. None is a key written without a value."""
+    fields = out.split("\0")
+    any_scope: dict[str, str | None] = {}
+    local: dict[str, str | None] = {}
+    for scope, item in zip(fields[::2], fields[1::2]):
+        key, has_value, value = item.partition("\n")
+        any_scope[key] = value if has_value else None
+        if scope == "local":
+            local[key] = any_scope[key]
+    return any_scope, local
+
+
+def _is_true(settings: dict[str, str | None], key: str) -> bool:
+    """A yes or no setting as git reads it: without a value it is a yes, and so is any number but 0."""
+    if key not in settings:
+        return False
+    value = settings[key]
+    return value is None or value.lower() in ("true", "yes", "on") or bool(re.fullmatch(r"[+-]?0*[1-9]\d*[kmgKMG]?", value))
+
+
+async def checked_out(root: Path, ref: str = "") -> tuple[str, str, str] | None:
+    """``(current_branch, commit, tree)`` in one process, all of the same instant; the last two of ``ref``, or of what is
+    checked out. None when any of them is missing: whoever asks then goes one by one, to say which."""
+    at = ref or "HEAD"
+    code, out, _ = await git(root, "rev-parse", f"{at}^{{commit}}", f"{at}^{{tree}}", "--abbrev-ref", "HEAD", timeout=20)
+    lines = out.split()
+    return (lines[2], lines[0], lines[1]) if code == 0 and len(lines) == 3 else None
 
 
 async def current_branch(root: Path) -> str:
@@ -183,7 +231,7 @@ async def undo(root: Path, what: str, head: str, ref: str) -> bool:
                              "--git-path", "MERGE_HEAD", timeout=20)
     if code != 0 or any((Path(root) / line.strip()).exists() for line in out.splitlines() if line.strip()):
         return False
-    return await rev_parse(root, "HEAD") == head and await branch_ref(root) == ref and not await status_porcelain(root)
+    return await rev_parse(root, "HEAD") == head and await branch_ref(root) == ref and await uncommitted(root) == []
 
 
 async def merged_tree(root: Path, ours: str, theirs: str, went_in: list[str] | None = None) -> tuple[str, list[str]]:

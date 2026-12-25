@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -55,6 +56,8 @@ from .mailbox import Mailbox, MailboxError
 MERGE_TREE_SINCE = worktrees.MERGE_TREE_SINCE
 #: the first git whose ``merge-tree --write-tree`` takes the base of the merge (``--merge-base``)
 MERGE_BASE_SINCE = (2, 40)
+#: how many branches one git is asked about: a command line has its limit (32767 characters in Windows)
+TIPS_AT_ONCE = 100
 #: the longest one git command of the plan may take, in seconds
 GIT_TIMEOUT = 60
 
@@ -75,10 +78,20 @@ def _git(root: Path, *args: str, timeout: float | None = None) -> tuple[int, str
     return done.returncode, (done.stdout or "").strip()
 
 
+#: the version of each git program asked in this process: it does not change while orq runs
+_versions: dict[str, tuple[int, ...]] = {}
+
+
 def git_version(root: Path) -> tuple[int, ...]:
-    code, out = _git(root, "version")
-    found = re.search(r"(\d+)\.(\d+)", out) if code == 0 else None
-    return (int(found[1]), int(found[2])) if found else (0, 0)
+    """The version of git, asked once per process; (0, 0) when it does not say, which is not kept."""
+    program = shutil.which("git") or ""
+    if program not in _versions:
+        code, out = _git(root, "version")
+        found = re.search(r"(\d+)\.(\d+)", out) if code == 0 else None
+        if not found:
+            return 0, 0
+        _versions[program] = (int(found[1]), int(found[2]))
+    return _versions[program]
 
 
 def has_merge_tree(root: Path) -> bool:
@@ -88,6 +101,16 @@ def has_merge_tree(root: Path) -> bool:
 def _commit(root: Path, ref: str) -> str:
     code, out = _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     return out if code == 0 and out else ""
+
+
+def _tips(root: Path, branches: list[str]) -> dict[str, str]:
+    """``_commit`` of several branches: in one process while all of them are there, else one by one."""
+    out: dict[str, str] = {}
+    for at in range(0, len(branches), TIPS_AT_ONCE):
+        some = branches[at:at + TIPS_AT_ONCE]
+        said = worktrees.resolved(root, *(f"refs/heads/{b}^{{commit}}" for b in some)) if len(some) > 1 else None
+        out.update(zip(some, said) if said else ((b, _commit(root, f"refs/heads/{b}")) for b in some))
+    return out
 
 
 def _is_ancestor(root: Path, older: str, newer: str) -> bool:
@@ -389,12 +412,11 @@ def candidates(profile: Profile, tickets: list[M.Ticket], *, caller: str = "huma
     their own, a review still has to be decided on (``_doubted``), or git could not say where their branch is."""
     found: list[M.Ticket] = []
     left: list[Left] = []
-    for ticket in tickets:
-        if ticket.kind != "implement" or ticket.state != M.AWAITING_HUMAN or ticket.merge_requested:
-            continue
-        if not ticket.delivered_commit:
-            continue
-        tip = _commit(profile.root, f"refs/heads/{branch_of(ticket)}")
+    waiting = [t for t in tickets if t.kind == "implement" and t.state == M.AWAITING_HUMAN and not t.merge_requested
+               and t.delivered_commit]
+    tips = _tips(profile.root, [branch_of(t) for t in waiting])
+    for ticket in waiting:
+        tip = tips[branch_of(ticket)]
         if not tip:
             exists, why = worktrees.check_branch(profile.root, branch_of(ticket))
             if exists is not False:
@@ -508,6 +530,19 @@ def target_of(profile: Profile) -> str:
     return profile.integrate.branch or worktrees.current_branch(profile.root) or ""
 
 
+def _target_at(profile: Profile) -> tuple[str, str, str]:
+    """``(target_of, its commit, its tree)`` in one process. Without the tree when something was missing and it was asked
+    one by one; the name or the commit is empty when there is none."""
+    given = profile.integrate.branch
+    at = f"refs/heads/{given}" if given else "HEAD"
+    said = worktrees.resolved(profile.root, f"{at}^{{commit}}", f"{at}^{{tree}}",
+                              *([] if given else ["--abbrev-ref=loose", "HEAD"]))
+    if said and (given or said[-1] != "HEAD"):
+        return given or said[-1], said[0], said[1]
+    target = target_of(profile)
+    return target, _commit(profile.root, f"refs/heads/{target}") if target else "", ""
+
+
 def _work_of(root: Path, ticket: M.Ticket) -> str:
     """The commit a ticket's work is at: what was delivered, or the tip of its branch."""
     return ticket.delivered_commit or _commit(root, f"refs/heads/{branch_of(ticket)}")
@@ -540,30 +575,30 @@ def _wants(ticket: M.Ticket) -> bool:
 
 def plan(profile: Profile, tickets: list[M.Ticket], *, caller: str = "humano", pleno=None) -> Plan:
     """The plan of «Integrar todos» as it is now. Reads git and the tickets; changes nothing but loose objects."""
-    root = profile.root
-    target = target_of(profile)
+    target, base, tree = _target_at(profile)
     out = Plan(target=target or "?")
     if not target:
         out.problem = "la carpeta del proyecto no está en ninguna rama; di cuál recibe el trabajo en [integrate] branch"
         return out
-    base = _commit(root, f"refs/heads/{target}")
     if not base:
         out.problem = f"no existe la rama {target}"
         return out
     try:
-        return _plan(profile, tickets, out, target, base, caller, pleno)
+        return _plan(profile, tickets, out, target, base, tree, caller, pleno)
     except Stop as exc:
         out.places, out.problem = [], str(exc)
         return out
 
 
-def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, base: str, caller: str, pleno) -> Plan:
+def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, base: str, tree: str, caller: str,
+          pleno) -> Plan:
     root = profile.root
     waiting, out.left = candidates(profile, tickets, caller=caller, pleno=pleno)
     found: list[M.Ticket] = []
     inside: set[str] = set()            # what they bring is already in the project's branch: asking only closes them
     for t in waiting:
-        pending, why = check_left_out(profile, t)
+        # its branch is at what it delivered: ``candidates`` leaves out one that moved
+        pending, why = check_left_out(profile, t, (t.delivered_commit or "", base, tree) if tree else None)
         if pending is None:
             out.left.append(_unchecked(t, why))
             continue
@@ -575,7 +610,8 @@ def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, bas
     order = [t.id for t in found]
     by_id = {t.id: t for t in found}
     commits = {t.id: t.delivered_commit or "" for t in found}
-    files = {t.id: _files(root, target, commits[t.id]) for t in found}
+    # only to say which of two goes first because of what both touch
+    files = {t.id: _files(root, target, commits[t.id]) for t in found} if len(found) > 1 else {}
     # already asked for outside the plan (alone, or another batch): it goes first
     ahead = sorted((t for t in tickets if t.id not in by_id and (_wants(t) or t.state == M.MERGING)),
                    key=lambda t: (t.merge_requested_at, t.merge_batch_pos, t.id))
@@ -696,11 +732,12 @@ def warnings_for(profile: Profile, tickets: list[M.Ticket], ticket_id: str) -> l
 
 def _warnings(profile: Profile, tickets: list[M.Ticket], ticket_id: str) -> list[str]:
     root = profile.root
-    target = target_of(profile)
-    if not target or not _commit(root, f"refs/heads/{target}"):
-        return []
     mine = next((t for t in tickets if t.id == ticket_id.upper()), None)
-    if mine is None:
+    if mine is None or not any(t.id != mine.id and t.kind in ("implement", "spike")
+                               and t.state in (M.AWAITING_HUMAN, M.ESCALATED) for t in tickets):
+        return []
+    target, base, _ = _target_at(profile)
+    if not base:
         return []
     own = _work_of(root, mine)
     if not own:
@@ -715,6 +752,8 @@ def _warnings(profile: Profile, tickets: list[M.Ticket], ticket_id: str) -> list
         # one built on this ticket is no reason to wait: this one goes first anyway
         if commit and commit != own and not _is_ancestor(root, commit, target) and not _is_ancestor(root, own, commit):
             others.append((other, commit))
+    if not others:
+        return []
     told: list[str] = []
     inside = [o.id for o, commit in others if _is_ancestor(root, commit, own)]
     for other_id in inside:

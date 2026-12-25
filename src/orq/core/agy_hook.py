@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..adapters.base import MODE_MAESTRO, WEB_TOOLS, RunSpec
+from ..adapters.base import MODE_MAESTRO, MODE_READONLY, WEB_TOOLS, RunSpec
 from . import lanzamiento
 from .permissions import WAIT_S, Permissions, reading_that_writes, reads_git, safe_git_read, writes
 
@@ -300,7 +300,7 @@ def _safe_git_read(sub: str, args: list[str]) -> bool:
     return safe_git_read(sub, args) and not any(arg.lower().startswith("-o") for arg in args)
 
 
-def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
+def install_reader(folder: Path, state_dir: Path, spec: RunSpec, name: str = READER_HOOK) -> Path | None:
     from .write_guard import put_hook
 
     conf = Path(state_dir) / "hooks" / f"{spec.agent_id}.json"
@@ -310,12 +310,23 @@ def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
                                     "web": bool(spec.web_tools())}), encoding="utf-8")
     except OSError:
         return None
-    return put_hook(Path(folder), READER_HOOK, _command([sys.executable, "-m", "orq.core.agy_hook", "reader", str(conf)]), 30)
+    return put_hook(Path(folder), name, _command([sys.executable, "-m", "orq.core.agy_hook", "reader", str(conf)]), 30)
 
 
 def why_no_reader_hook(folder: Path, state_dir: Path, spec: RunSpec) -> str:
     """Which file kept ``install_reader`` from leaving the hook."""
-    if not (Path(state_dir) / "hooks" / f"{spec.agent_id}.json").is_file():
+    return why_no_hook(folder, state_dir, spec, "en la rama que lee")
+
+
+def why_no_author_hook(folder: Path, state_dir: Path, spec: RunSpec) -> str:
+    """Which file kept ``install_author`` from leaving the hook."""
+    return why_no_hook(folder, state_dir, spec, "en la rama del ticket")
+
+
+def why_no_hook(folder: Path, state_dir: Path | None = None, spec: RunSpec | None = None, where: str = "ahí") -> str:
+    """Which file kept a hook from being left in ``folder``. ``state_dir`` and ``spec``, when it has settings of its own;
+    ``where`` the project's file is put right."""
+    if state_dir is not None and spec is not None and not (Path(state_dir) / "hooks" / f"{spec.agent_id}.json").is_file():
         return f"no se pudo escribir hooks/{spec.agent_id}.json en la carpeta de estado de orq"
     target = Path(folder) / RELATIVE
     try:
@@ -326,7 +337,47 @@ def why_no_reader_hook(folder: Path, state_dir: Path, spec: RunSpec) -> str:
         why = "no es JSON válido"
     except OSError as exc:
         why = exc.strerror or type(exc).__name__
-    return f"no se pudo leer {RELATIVE.as_posix()} de su carpeta ({why}): corrígelo en la rama que lee"
+    return f"no se pudo leer {RELATIVE.as_posix()} de su carpeta ({why}): corrígelo {where}"
+
+
+# -- `orq ask` with agy: one agent in a folder that is not only its own -----------------------------------------------
+
+#: how the hooks of orq that are for one agent alone begin, in a folder others may work in
+_ASK_READER, _ASK_AUTHOR = f"{READER_HOOK}-", "orq-escritura-"
+
+
+def install_ask(folder: Path, state_dir: Path, spec: RunSpec) -> tuple[Path | None, str, str]:
+    """The hook of an agent launched by hand (``orq ask``) in ``folder``, which may be the project's own: a reader's, or
+    for one that writes the guard that keeps its writes inside (nobody is there to answer more, as for a Claude one).
+    Returns its file (None: not left), its name to take it away with (``drop_ask``) and why it was not left.
+
+    agy runs every hook of the folder for every agent in it. So its name is of this agent, and it is not left next to one
+    of orq that is for another kind of agent: a reader's would stop the writes of a Maestro at work there."""
+    from .write_guard import put_hook
+
+    folder, reads = Path(folder), spec.mode == MODE_READONLY
+    kind = _ASK_READER if reads else _ASK_AUTHOR
+    try:
+        there = json.loads((folder / RELATIVE).read_text(encoding="utf-8"))
+        others = [name for name in there if name.startswith("orq-") and not name.startswith(kind)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        others = []                         # no file, or one that ``put_hook`` will not take either
+    if others:
+        return None, "", (f"en {RELATIVE.as_posix()} de esa carpeta hay ya un hook de otro agente de orq ({', '.join(others)}): "
+                          "espera a que acabe o usa --cwd con otra carpeta; si no hay ninguno trabajando, quita esa entrada")
+    name = kind + spec.agent_id
+    if reads:
+        target = install_reader(folder, state_dir, spec, name)
+        return target, name, "" if target else why_no_hook(folder, state_dir, spec)
+    command = _command([sys.executable, "-m", "orq.core.write_guard", *(str(d) for d in spec.add_dirs)])
+    target = put_hook(folder, name, command, 30)
+    return target, name, "" if target else why_no_hook(folder)
+
+
+def drop_ask(target: Path | None, name: str) -> None:
+    from .write_guard import drop_hook
+
+    drop_hook(target, name)
 
 
 def reads_only(command: str, cwd: Path) -> bool:

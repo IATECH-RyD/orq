@@ -149,6 +149,45 @@ def _git_marker(folder: Path) -> Path | None:
     return found if found.is_absolute() else folder / found
 
 
+def _shared_git_dir(root: Path) -> Path | None:
+    """``_common_git_dir``, without a process where the folder itself shows it."""
+    own = root / ".git"
+    return own if own.is_dir() else _common_git_dir(root)
+
+
+def _stale_records(root: Path) -> bool:
+    """Whether ``git worktree prune`` would have anything to take away, read where git keeps its record of each worktree:
+    one whose folder is gone, that cannot be read, or two of the same folder. A locked one stays. Yes when in doubt."""
+    common = _shared_git_dir(root)
+    if common is None:
+        return True
+    seen: set[str] = set()
+    try:
+        records = list((common / "worktrees").iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for record in records:
+        try:
+            if (record / "locked").exists():
+                continue
+            said = (record / "gitdir").read_text(encoding="utf-8").strip()
+            where = os.path.normcase(os.path.abspath(record / said))
+            if not said or where in seen or not os.path.exists(extended(Path(where))):
+                return True
+        except (OSError, ValueError):
+            return True
+        seen.add(where)
+    return False
+
+
+def prune_records(root: Path) -> None:
+    """``git worktree prune``, launched only when some record is stale."""
+    if _stale_records(root):
+        _git(root, "worktree", "prune")
+
+
 def belongs(root: Path, folder: Path) -> bool:
     """Whether ``folder`` is a git worktree of this repository."""
     marker, common = _git_marker(folder), _common_git_dir(root)
@@ -173,8 +212,7 @@ def folders(profile) -> list[Path]:
                 continue
             if (child / ".git").exists():       # ``of_another``, asking for the repository's git folder only once
                 if common is None:
-                    own = profile.root / ".git"
-                    common = own if own.is_dir() else _common_git_dir(profile.root)
+                    common = _shared_git_dir(profile.root)
                 marker = _git_marker(child)
                 if marker is None or common is None or not _same(marker.parent, common / "worktrees"):
                     continue
@@ -530,12 +568,14 @@ def remove(root: Path, worktree: Path, state_dir: Path, branch: str = "") -> lis
     if worktree.exists() and _links_inside(worktree):
         raise OSError(f"quedan enlaces en {worktree}; no borro nada")
     existed = worktree.exists()
-    if existed and belongs(root, worktree):
+    marker = _git_marker(worktree) if existed else None
+    common = _shared_git_dir(root) if marker is not None else None
+    if marker is not None and common is not None and _same(marker.parent, common / "worktrees"):       # ``belongs``
         # git first; what it cannot delete (a path too long for it) is deleted below
         _git(root, "worktree", "remove", "--force", str(worktree), timeout=GIT_FOLDER_TIMEOUT_S)
     if os.path.lexists(extended(worktree)):
         _delete_tree(worktree)
-    _git(root, "worktree", "prune")
+    prune_records(root)
     if os.path.lexists(extended(worktree)):
         paths = _remaining(worktree)
         _remember_leftover(state_dir, worktree, branch, paths)
@@ -873,6 +913,14 @@ def _asked(root: Path, *args: str) -> tuple[int, str, str]:
     return code, out, f"git {args[0]} salió con código {code}" + (f": {said}" if said else "")
 
 
+def resolved(root: Path, *names: str) -> list[str] | None:
+    """What ``git rev-parse`` says of each of ``names`` (options aside), in one process and so all of the same instant.
+    None when git does not say all of them: whoever asks then goes one by one, to tell which is missing and why."""
+    code, out = _git(root, "rev-parse", *names)
+    lines = out.splitlines()
+    return lines if code == 0 and len(lines) == sum(not n.startswith("-") for n in names) else None
+
+
 def check_branch(root: Path, branch: str) -> tuple[bool | None, str]:
     """``branch_exists``, with why it is not known (empty when it is)."""
     code, _, why = _asked(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
@@ -941,18 +989,30 @@ def merged_state(root: Path, branch: str, target: str) -> bool | None:
     return check_merged(root, branch, target)[0]
 
 
-def check_merged(root: Path, branch: str, target: str) -> tuple[bool | None, str]:
-    """``merged_state``, with why it is not known (empty when it is)."""
-    if _git(root, "merge-base", "--is-ancestor", branch, target)[0] == 0:
+def check_merged(root: Path, branch: str, target: str, tree: str = "", rehearsed: dict | None = None
+                 ) -> tuple[bool | None, str]:
+    """``merged_state``, with why it is not known (empty when it is). ``tree``: the content of ``target``, from whoever
+    has resolved both together (``target`` is then a commit, not a name that may move). ``rehearsed``: when the merge
+    could be rehearsed, filled in with whether it ``clashes`` and in which ``files``."""
+    def inside() -> bool:
+        return _git(root, "merge-base", "--is-ancestor", branch, target)[0] == 0
+    if not tree and inside():
         return True, ""
-    code, out, doubt = _asked(root, "merge-tree", "--write-tree", target, branch)
+    code, out, doubt = _asked(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", target, branch)
+    if rehearsed is not None and code in (0, 1) and out:
+        rehearsed.update(clashes=code == 1,
+                         files=[line.strip().replace("\\", "/") for line in out.splitlines()[1:] if line.strip()])
     if code == 0 and out:
-        tree_code, tree, why = _asked(root, "rev-parse", f"{target}^{{tree}}")
-        if tree_code != 0:
-            return None, why or f"git rev-parse no dio el contenido de {target}"
+        if not tree:
+            tree_code, tree, why = _asked(root, "rev-parse", f"{target}^{{tree}}")
+            if tree_code != 0:
+                return None, why or f"git rev-parse no dio el contenido de {target}"
+        # merging what is already in the history changes nothing either: with ``tree`` this one answers for both
         return out.splitlines()[0].strip() == tree, ""
     if code == 1 and out:
         return False, ""            # it would conflict: it is not there (without a tree, git could not even try)
+    if tree and inside():
+        return True, ""
     # compare the files the branch touched. With a git that has no such merge-tree a difference is a no; after one
     # that failed or was cut only a yes counts: the files may differ just because the target changed them later
     sure = code != 124 and _before_merge_tree(root)

@@ -164,6 +164,8 @@ Cómo actúas, siempre con el comando `orq` desde tu terminal:
 - `orq ticket tiempo <id> --min <N> --motivo '<por qué>'`  cambia los minutos que puede durar cada turno del autor y los revisores de un ticket ya creado, en vez de cancelarlo y crearlo otra vez; el turno en marcha no se corta, rige desde el siguiente. Sin `--min`, los dice.
 - `orq ticket criterios <id> [--quitar <n>] [--poner '<criterio>'] --motivo '<por qué>'`  corrige los criterios de aceptación de un ticket ya creado (sin opciones, los lista numerados); si recortas o cambias lo pedido, cámbialos también: el revisor juzga contra los vigentes, no contra tu nota.
 - `orq ticket requeue <id>`  otra pasada del mismo autor (con sus notas pendientes).
+    Si escala con «el autor pide replantear», comprueba su evidencia y no lo relances igual: corrige con una nota y
+    requeue, amplía con `orq ticket alcance`, cambia con `orq ticket criterios`, pártelo o cancélalo con --reason alcance.
 - `orq ticket compuertas <id>`  repite solo las compuertas de un implement o spike que espera a la persona, que
     escaló porque falló una compuerta, o en corrección por una compuerta que falló (y nadie lo trabaja), sobre su
     rama tal como está: sin turno del autor, ni ronda, ni presupuesto. Úsalo cuando el fallo fue ajeno al cambio
@@ -1211,6 +1213,9 @@ class MaestroSession:
             from . import agy_hook
 
             self._agy_hook = agy_hook.install(profile.root, self.hub.state_dir, agent_id=MAESTRO_ID, model=holder.model)
+            if self._agy_hook is None:      # its commands would run with nothing to keep what they write inside
+                raise LaunchRefused("no se pudo poner el hook de orq que pregunta por lo que el Maestro de agy escribe y "
+                                    f"ejecuta; {agy_hook.why_no_hook(profile.root)}. O elige un Maestro de otro motor")
         spec = RunSpec(
             agent_id=MAESTRO_ID,
             engine=holder.engine,
@@ -1222,7 +1227,7 @@ class MaestroSession:
             resume=holder.session_id,
             keep_open=True,
             # the Maestro has the tools of a Claude Code session, and orq asks the person what is not allowed
-            ask_host=holder.engine == "claude" or (holder.engine == "agy" and self._agy_hook is not None),
+            ask_host=holder.engine in ("claude", "agy"),
             system_append=(build_instructions(profile, self.scratch, hands_on=holder.engine == "claude", engine=holder.engine)
                            if holder.engine != "agy" else None),
             # agy runs commands in a sandbox that cannot see orq's data unless the folder is part of

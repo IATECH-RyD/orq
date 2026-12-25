@@ -71,14 +71,13 @@ async def clean_tree(folder: Path) -> tuple[str, str] | None:
         code, out, _ = await gitops.git(folder, "status", "--porcelain", "-uno", timeout=60)
         if code != 0 or out.strip():
             return None
-        code, tree, _ = await gitops.git(folder, "rev-parse", "--verify", "--quiet", "HEAD^{tree}", timeout=20)
-        code2, commit, _ = await gitops.git(folder, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", timeout=20)
+        code, out, _ = await gitops.git(folder, "rev-parse", "HEAD^{tree}", "HEAD^{commit}", timeout=20)
     except (gitops.GitError, OSError):
         return None
-    tree, commit = tree.strip(), commit.strip()
-    if code != 0 or code2 != 0 or len(tree) < 40 or len(commit) < 40:
+    said = out.split()
+    if code != 0 or len(said) != 2 or min(map(len, said)) < 40:
         return None
-    return tree, commit
+    return said[0], said[1]
 
 
 def find(state_dir: Path, name: str, fp: str, tree: str, minutes: float, now: float | None = None) -> dict | None:

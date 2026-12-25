@@ -279,6 +279,14 @@ for line in _messages():
         assert answer["response"]["request_id"] == f"req-{turn}"
         emit(f"permitido: {response['updatedInput']['command']}" if response["behavior"] == "allow"
              else f"rechazado: {response['message']}")
+    elif scenario == "replan":
+        # commits something each time; answers FAKE_REPLAN the first FAKE_REPLAN_TIMES times, then delivers
+        n = len([f for f in os.listdir(".") if f.startswith("parte_")]) + 1
+        with open(f"parte_{n}.txt", "w", encoding="utf-8") as fh:
+            fh.write(f"parte {n}\n")
+        git("add", "-A")
+        git("-c", "user.email=a@b.c", "-c", "user.name=Autor", "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"parte {n}")
+        emit(os.environ["FAKE_REPLAN"] if n <= int(os.environ.get("FAKE_REPLAN_TIMES") or 1) else "hecho")
     elif scenario in ("once", "blocked", "stuck"):
         # once: commits only the first time, then answers without changing anything (T-002's author);
         # blocked: commits, then says which permission it lacks

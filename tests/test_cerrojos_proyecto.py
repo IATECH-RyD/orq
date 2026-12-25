@@ -75,9 +75,11 @@ def written() -> dict:
 
 async def test_two_projects_integrate_at_the_same_time(two, tmp_path):
     """Each one's gate ends well only if the other's is running too."""
+    # only so that two that take turns end: on a busy computer one reaches its gate long after the other
+    alone_s = 300
     probe = tmp_path / "coinciden.py"
     probe.write_text("import pathlib, sys, time\nhere, other = map(pathlib.Path, sys.argv[1:])\nhere.write_text('x')\n"
-                     "end = time.time() + 40\nwhile not other.exists():\n    time.sleep(0.05)\n"
+                     f"end = time.time() + {alone_s}\nwhile not other.exists():\n    time.sleep(0.05)\n"
                      "    if time.time() > end: sys.exit(1)\n", encoding="utf-8")
     seen = [(tmp_path / "uno.txt").as_posix(), (tmp_path / "dos.txt").as_posix()]
     started = []
@@ -95,7 +97,7 @@ async def test_two_projects_integrate_at_the_same_time(two, tmp_path):
     await asyncio.gather(*(scheduler.run_ticket("T-001") for _, _, scheduler in started))
     for root, _, _ in started:
         assert cli.main(["ticket", "integrate", "T-001", "-C", str(root)]) == 0
-    await asyncio.wait_for(asyncio.gather(*(scheduler._guard("T-001") for _, _, scheduler in started)), 90)
+    await asyncio.wait_for(asyncio.gather(*(scheduler._guard("T-001") for _, _, scheduler in started)), 2 * alone_s)
     for _, hub, _ in started:
         final = hub.mailbox.get("T-001")
         assert final.state == M.DONE, final.history[-1].note

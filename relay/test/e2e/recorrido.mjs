@@ -269,6 +269,9 @@ async function main() {
       demoLog.ev('maestro', ${JSON.stringify(kind)}, ${JSON.stringify(summary)}, ${JSON.stringify(data)}); return true;`);
     const where = () => run(`const v = document.querySelector('.view'); return { top: Math.round(v.scrollTop), end: Math.round(v.scrollHeight - v.scrollTop - v.clientHeight) };`);
     const arrowCount = `Number((document.querySelector('.conv-jump-n:not([hidden])') || {}).textContent || 0)`;
+    // what the page left for its next frame is done: after drawing the chat again it goes back to the end once more
+    // there, and on a busy computer that frame comes late
+    const frames = () => run(`await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))); return true;`);
     await step('el chat es solo la conversación: ni órdenes, ni avisos, ni otras sesiones, ni registro', async () => {
       await go('#view=conversacion');
       await until('la respuesta del Maestro', `const l = document.querySelector('.conv-log'); return !!l && /Te tocan/.test(l.textContent) && !l.querySelector('.say.writing');`, 20000);
@@ -309,8 +312,9 @@ async function main() {
     await step('leyendo arriba, lo nuevo no mueve la vista y la flecha lo cuenta; se conserva al volver', async () => {
       const height = await run(`const v = document.querySelector('.view'); return v.scrollHeight - v.clientHeight;`);
       if (height < 200) throw new Error('el chat de la demo no da para subir (' + height + ' px)');
+      await frames();                   // one still pending would take the view back to the end
       await run(`document.querySelector('.view').scrollTop = 60; return true;`);
-      await sleep(300);
+      await frames();
       const before = (await where()).top;
       await arrives('text', { text: 'Primer mensaje mientras lees arriba.' });
       await arrives('result', { ok: true });
@@ -321,7 +325,7 @@ async function main() {
       if (Math.abs(moved - before) > 2) throw new Error(`la vista saltó de ${before} a ${moved}`);
       // a new picture of the computer draws the chat again: still no jump
       await run(`const { emit } = await import('/state.js'); emit(['snapshot', 'conversation']); return true;`);
-      await sleep(300);
+      await frames();
       if (Math.abs((await where()).top - before) > 2) throw new Error('al redibujar, la vista saltó a ' + (await where()).top);
       await tidy('flecha con contador');
       await sweep();
@@ -330,12 +334,12 @@ async function main() {
       await go('#view=esquema');
       await go('#view=conversacion');
       await until('el chat otra vez', `return !!document.querySelector('.conv-log .say');`);
-      await sleep(300);
+      await frames();
       if (Math.abs((await where()).top - before) > 2) throw new Error(`al volver a la pestaña: ${(await where()).top} en vez de ${before}`);
-      if ((await run(`return ${arrowCount};`)) < count) throw new Error('al volver se perdió la cuenta de la flecha');
+      await until('la flecha conserva su cuenta al volver', `return ${arrowCount} >= ${count};`);
       await run(`document.querySelector('.conv-jump').click(); return true;`);
-      await until('al final, sin flecha', `const v = document.querySelector('.view'); return v.scrollHeight - v.scrollTop - v.clientHeight < 80 && document.querySelector('.conv-jump').hidden;`);
-      await sleep(400);
+      // all the way down: the smooth scroll has ended, however long it takes
+      await until('al final, sin flecha', `const v = document.querySelector('.view'); return v.scrollHeight - v.scrollTop - v.clientHeight < 2 && document.querySelector('.conv-jump').hidden;`);
       await arrives('text', { text: 'Ya al final: esto se sigue solo.' });
       await until('sigue al final', `const v = document.querySelector('.view'); return /se sigue solo/.test(document.querySelector('.conv-log').textContent)
         && v.scrollHeight - v.scrollTop - v.clientHeight < 8 && document.querySelector('.conv-jump').hidden;`);

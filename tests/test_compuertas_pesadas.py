@@ -27,6 +27,9 @@ PY = Path(sys.executable).as_posix()
 QUICK = f'"{PY}" -c "print(1)"'
 ME = os.getpid()
 windows = pytest.mark.skipif(sys.platform != "win32", reason="solo en Windows")
+#: only so that a broken test ends, never what is checked: a gate runs below the normal priority, so on a busy computer
+#: its command takes long to start
+SAFETY = 300
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +59,7 @@ def _place(n: int) -> str:
     return f"{compuertas.QUEUE}-{n}"
 
 
-async def _until(true, seconds: float = 30) -> None:
+async def _until(true, seconds: float = SAFETY) -> None:
     end = time.time() + seconds
     while not true():
         assert time.time() < end, "no llegó a pasar"
@@ -90,7 +93,11 @@ async def test_a_short_gate_does_not_wait_with_every_place_taken(repo):
     _history(scheduler, corta=5)
     _take(_place(1), "a")
     _take(_place(2), "b")
-    code, _ = await asyncio.wait_for(scheduler._run_gate("T-001", "corta", QUICK, repo, 60), 30)
+    said: list[str] = []            # why it waits, if it does: that says it, not how long the command takes
+    run = asyncio.create_task(scheduler._run_gate("T-001", "corta", QUICK, repo, SAFETY, on_wait=said.append))
+    await _until(lambda: said or run.done())
+    assert not said
+    code, _ = await run
     assert code == 0 and locks.waits() == []
 
 
@@ -279,8 +286,17 @@ async def test_an_old_wait_does_not_block_an_integration_that_holds_main(repo, m
 
 # -- time, and sessions that die -----------------------------------------------------------------------------------
 
-async def test_waiting_for_a_place_counts_neither_in_its_time_nor_in_what_it_took(repo, tmp_path):
-    (repo / "orq.toml").write_text(_heavy("max_heavy_gates = 1", "timeout_min = 0.1\ndefault = true", "echo hecho"), encoding="utf-8")
+def _clocks_jump(monkeypatch, seconds: float) -> None:
+    """``seconds`` go by at once, both for what reads the date and for asyncio's time limits."""
+    for name in ("time", "monotonic"):
+        real = getattr(time, name)
+        monkeypatch.setattr(time, name, lambda real=real: real() + seconds)
+
+
+async def test_waiting_for_a_place_counts_neither_in_its_time_nor_in_what_it_took(repo, tmp_path, monkeypatch):
+    # its limit (600 s) is far above what the command takes on a busy computer: the wait is made longer than it by
+    # moving the clocks, not by sleeping
+    (repo / "orq.toml").write_text(_heavy("max_heavy_gates = 1", "timeout_min = 10\ndefault = true", "echo hecho"), encoding="utf-8")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "perfil")
     base = git(repo, "rev-parse", "HEAD")
@@ -293,13 +309,14 @@ async def test_waiting_for_a_place_counts_neither_in_its_time_nor_in_what_it_too
     scheduler = Scheduler(hub)
     _take(_place(1), "otra sesión")
     run = asyncio.create_task(scheduler._gates(hub.mailbox.get("T-001"), repo, base, catch_up=False))
-    await _until(lambda: len(locks.waits()) == 1)
-    await asyncio.sleep(7)                                  # more than its whole ``timeout_min`` (6 s)
+    await _until(lambda: len(locks.waits()) == 1 or run.done())
+    _clocks_jump(monkeypatch, 3600)                         # more than its whole ``timeout_min``
+    await asyncio.sleep(0.3)
     assert not run.done()
     locks.release(_place(1), "otra sesión")
-    assert await asyncio.wait_for(run, 30) == (None, "")
+    assert await asyncio.wait_for(run, SAFETY) == (None, "")
     [proved] = hub.mailbox.get("T-001").evidence
-    assert proved["ok"] and proved["seconds"] < 6
+    assert proved["ok"] and proved["seconds"] < 600
 
 
 async def test_two_sessions_share_the_places_and_one_that_dies_leaves_its_own(repo, tmp_path):
@@ -348,7 +365,7 @@ async def test_a_gate_and_what_it_starts_run_below_the_normal_priority_unless_tu
     mine = int(psutil.Process().nice())
     low = int(psutil.BELOW_NORMAL_PRIORITY_CLASS) if sys.platform == "win32" else min(19, mine + compuertas.NICE)
     cmd = f'"{PY}" "{parent.as_posix()}"'
-    assert (await scheduler._run_gate("T-001", "corta", cmd, repo, 60))[1].split() == [str(low)] * 2
+    assert (await scheduler._run_gate("T-001", "corta", cmd, repo, SAFETY))[1].split() == [str(low)] * 2
     real, asked = asyncio.create_subprocess_shell, []
 
     async def spy(command, **kw):
@@ -356,9 +373,9 @@ async def test_a_gate_and_what_it_starts_run_below_the_normal_priority_unless_tu
         return await real(command, **kw)
 
     monkeypatch.setattr(asyncio, "create_subprocess_shell", spy)
-    await scheduler._run_gate("T-001", "corta", QUICK, repo, 60)
+    await scheduler._run_gate("T-001", "corta", QUICK, repo, SAFETY)
     scheduler.hub.profile.limits.gate_low_priority = False
-    await scheduler._run_gate("T-001", "corta", QUICK, repo, 60)
+    await scheduler._run_gate("T-001", "corta", QUICK, repo, SAFETY)
     assert asked == [compuertas.low_priority(QUICK), (QUICK, 0)] and asked[0] != asked[1]
 
 

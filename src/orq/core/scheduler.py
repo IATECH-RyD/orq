@@ -20,10 +20,12 @@ from .events import Ev, redact, shorten
 from .exploracion import SHADOW_ROLE
 from .fleet import LOOP_REASON, QUOTA
 from .hub import READING_QUOTA, Hub, LaunchRefused
+from .integrate import _insist
 from .labs import labs_signing
 from .mailbox import MailboxError, atomic_write_text
 from .quota import QUOTA_WORDS
 from .models import AgentReq, ReviewReq, RunRecord, Ticket
+from .permissions import REPLAN_NOTE
 from .review import (
     NOT_INDEPENDENT,
     VERDICT_SCHEMA,
@@ -69,6 +71,8 @@ _DELIVERED_FROM = frozenset({M.GATE, M.REVIEW, M.MERGING})
 _STOPPED_AFTER_DELIVERY = frozenset({M.ESCALATED, M.AWAITING_HUMAN, M.FAILED})
 #: how orq says it stopped a ticket whose author left no work to correct (``_implement_pass``): not a delivery
 _UNDELIVERED_NOTES = ("el autor terminó sin cambiar nada", "su carpeta de trabajo ya no está")
+#: why a pass of the gates stops when git cannot say what the branch changes (``_gates``): nothing its author can correct
+GIT_SILENT = "git no contestó al preguntarle qué cambia su rama, y sin saberlo no se comprueban ni su alcance ni sus compuertas"
 #: what stands between a requeue and the pass that takes it without any author's turn
 _IN_THE_QUEUE = frozenset({M.QUEUED, M.WAITING_LOCK, M.PREPARING})
 #: how often, at most, the words of a wait for quota or for the card are written again on its ticket: they carry
@@ -126,6 +130,20 @@ def back_for_correction(ticket: Ticket) -> bool:
     if i < 1 or history[i].state not in _STOPPED_AFTER_DELIVERY or history[i - 1].state not in _DELIVERED_FROM:
         return False
     return not any(said in (history[i].note or "") for said in _UNDELIVERED_NOTES)
+
+
+def replan_note(ticket: Ticket, why: str) -> str:
+    """The history line of a ticket whose author asks to replan it. What stopped a ticket is read from words of that
+    line (``Ticket.waiting_for``, ``evaluacion.escalation_causes``, and with it the rescue of an explored one): a reason
+    that would pass for another cause («dos criterios chocan») stays in the report, and the Maestro's notice."""
+    from .evaluacion import escalation_causes
+
+    note = f"{REPLAN_NOTE} {shorten(why, 200)}"
+    probe = ticket.model_copy(update={"state": M.ESCALATED,
+                                      "history": [M.HistoryItem(state=M.ESCALATED, by="orq", note=note)]})
+    if (probe.waiting_for() or {}).get("kind") == "escalated" and escalation_causes(probe) == ["otro"]:
+        return note
+    return f"{REPLAN_NOTE} lee el motivo en su informe"
 
 
 def loop_message(call: str, times: int, reader: bool) -> str:
@@ -1701,10 +1719,18 @@ class Scheduler:
         if mode == MODE_AUTHOR and req.engine == "agy":
             # what a Claude author gets through stdio, an agy author gets through a hook in its worktree: the
             # guard that keeps its writes inside, and the person's answer to what no rule allows
-            from .agy_hook import install_author
+            from .agy_hook import install_author, why_no_author_hook
             if install_author(cwd, self.hub.state_dir, spec, persona=req.native_agent) is None:
-                self.hub.note(f"{ticket_id}: no se pudo poner el hook de orq en la carpeta de trabajo; el autor de agy "
-                              "trabaja sin el freno a escribir fuera de ella ni la pregunta de permisos")
+                why = (f"{req.role} (agy) no se lanza: no se pudo poner el hook de orq que le impide escribir fuera de su "
+                       f"carpeta y pregunta los permisos; {why_no_author_hook(cwd, self.hub.state_dir, spec)}")
+                if closing:                 # the integration is done: it ends without its closing agent, and says so
+                    self.hub.note(f"{ticket_id}: {why}")
+                    return Outcome(ok=False, error=why)
+                try:
+                    self._move(ticket_id, M.ESCALATED, why)
+                except MailboxError:
+                    self._fail(ticket_id, why)
+                raise TicketStopped()
         record = RunRecord(agent_id=spec.agent_id, role=req.role, engine=req.engine, model=req.model, effort=req.effort,
                            round=self.hub.mailbox.get(ticket_id).round, fresh=fresh)
         # What orq itself puts in front of the agent: the brief and what it tells it to read.
@@ -2013,7 +2039,9 @@ class Scheduler:
             # what differs from it, which is what it would otherwise ask git for (T-010)
             head = await gitops.rev_parse(root, "HEAD")
             if head:
-                live = (head, await gitops.status_porcelain(root))
+                changed = await _insist(lambda: gitops.uncommitted(root))
+                if changed is not None:     # not known: its brief does not say the folder is clean
+                    live = (head, changed)
         if req.engine == "agy" and in_repo:
             # Claude Code can be held to read-only tools (also when it runs a local model); agy cannot,
             # so it works on a copy. Of a fixed commit, which its brief names: otherwise the agent spends a
@@ -2186,7 +2214,14 @@ class Scheduler:
                         except gitops.GitError:
                             has_changes = False
                 stat = await gitops.diff_stat(root, base, commit, exclude=hidden)
-                touched = await gitops.changed_files(root, base or f"{commit}~1", commit)
+                read = await _insist(lambda: gitops.changed_files(root, base or f"{commit}~1", commit))
+                if read is None:
+                    # what it is given to read depends on them: from the patch it already has, and all it may write,
+                    # which stands for what the patch leaves out. More to read, never less
+                    read = [*gitops.patch_files(patch), *now.scope.allowed_write_globs]
+                    self.hub.note(f"{ticket_id}: git no contestó al listar los archivos cambiados; la lectura de "
+                                  f"{review.role} sale del parche y del alcance del ticket")
+                touched = read
             if review.engine == "agy":
                 self._write_index(snapshot)
             self.hub.note(f"{ticket_id}: copia de {commit[:8]} lista ({count} archivos) para {review.role}")
@@ -2389,7 +2424,10 @@ class Scheduler:
             tip = await gitops.rev_parse(self.hub.profile.root, ticket.scope.branch or f"orq/{ticket.id.lower()}")
             if head != commit or tip != commit:
                 return f"su rama cambió desde la entrega (era {commit[:7]}, ahora {(tip or head or 'no se sabe')[:7]})"
-            if await gitops.status_porcelain(worktree):
+            dirty = await _insist(lambda: gitops.uncommitted(worktree))
+            if dirty is None:
+                return "git no pudo decir si su carpeta tiene cambios sin confirmar"
+            if dirty:
                 return "su carpeta tiene cambios sin confirmar"
         except (gitops.GitError, OSError) as exc:
             return f"git no pudo decir cómo está su rama ({shorten(str(exc), 80)})"
@@ -2575,6 +2613,7 @@ class Scheduler:
                 message += "\n## Lo que quedó por corregir\n" + carried_why + "\n"
         skip_author = gates_only or bool(left)
         while True:
+            unproven = False            # its author asked to replan with nothing orq can check
             if not skip_author:
                 if gates_only:
                     # after a repetition of its gates its reviewer asked for changes: from here, its author's turn
@@ -2602,6 +2641,9 @@ class Scheduler:
                 atomic_write_text(self._deliveries() / (self._free_stem(f"{ticket.id}-autor-r{ticket.round}", ".md") + ".md"),
                                   outcome.text.strip() + "\n")
                 self.hub.mailbox.save(ticket)
+                replan = context.replan_asked(outcome.text)
+                # looked at before its attachments, which it may cite, are moved out of its folder
+                proven = replan is not None and context.replan_proven(outcome.text, worktree)
                 attached = await asyncio.to_thread(deliveries.collect, worktree, self.hub.profile.attachments_dir,
                                                    self.hub.state_dir, ticket.id)
                 if attached:
@@ -2617,15 +2659,33 @@ class Scheduler:
 
                 # It says it cannot go on without a permission: another round or a review would cost the same
                 # and end the same (a ticket can go round after round on one denied `npm`). The person decides.
-                asked = context.blocked_by(outcome.text, outcome.denials)
+                asked = context.author_blocked_by(outcome.text, outcome.denials)
                 if asked:
                     self._move(ticket.id, M.ESCALATED, f"el autor pide permiso: {shorten(asked, 200)}")
                     return
+                # The brief cannot be done as written: gates and a review would only find that out again
+                if replan is not None and proven:
+                    if author.engine == "agy":
+                        await self._backup_commit(ticket.id, worktree)
+                    self._move(ticket.id, M.ESCALATED, replan_note(self.hub.mailbox.get(ticket.id), replan[0]))
+                    return
+                if replan is not None:
+                    # back to its author, as after a failed gate and for a round; with none left the mark is ignored
+                    # and it goes on as any delivery: it never stops a ticket by itself
+                    now = self.hub.mailbox.get(ticket.id)
+                    unproven = now.round < now.max_rounds
+                    if not unproven:
+                        said = ("el autor pide otro plan sin evidencia comprobable y no quedan rondas: su marca se ignora "
+                                "y sigue como una entrega normal")
+                        now.history.append(M.HistoryItem(state=now.state, by="orq", note=said, aside=True))
+                        self.hub.mailbox.save(now)
+                        self.hub.note(f"{ticket.id}: {said}")
                 stuck = context.no_changes(outcome.text) if self.hub.mailbox.get(ticket.id).round else None
                 if stuck:
                     # after a failed gate, whether it touched anything says if its gates alone may be repeated
                     # (orq ticket compuertas)
-                    if (await gitops.status_porcelain(worktree)
+                    # (not known if it left something uncommitted: as if it had)
+                    if (await _insist(lambda: gitops.uncommitted(worktree)) != []
                             or await gitops.rev_parse(worktree, "HEAD") != compuertas.failed_on(self.hub.state_dir,
                                                                                                  ticket.id)):
                         compuertas.gate_failed_on(self.hub.state_dir, ticket.id, "")
@@ -2634,10 +2694,13 @@ class Scheduler:
 
                 if author.engine == "agy" and outcome.ok:
                     await self._backup_commit(ticket.id, worktree)
-                self._move(ticket.id, M.GATE)
+                # (no state goes from the author straight to a correction: through here, without running any gate)
+                self._move(ticket.id, M.GATE, "sin correr compuertas: vuelve a su autor" if unproven else "")
             resumed, left = left, None
             if resumed:
                 reason, details = None, ""          # they passed on this very commit before the pause
+            elif unproven:
+                reason, details = "el autor pide otro plan sin evidencia comprobable", ""
             else:
                 asked = self._gates_asked(self.hub.mailbox.get(ticket.id))
                 reason, details = await self._gates(ticket, worktree, base, catch_up=not skip_author)
@@ -2653,6 +2716,11 @@ class Scheduler:
                 return
             if reason == "conflict":
                 self._move(ticket.id, M.ESCALATED, details)
+                return
+            if reason == GIT_SILENT:
+                # nothing its author can correct: no round, and the person may repeat only its gates. In the words of
+                # that order, which the evaluation of models does not count as an escalation of its author
+                self._move(ticket.id, M.ESCALATED, self._gates_again_failed(ticket.id, reason))
                 return
             base = self.hub.mailbox.get(ticket.id).base or base       # the branch may have been put on top of main
             if reason is None:
@@ -2761,7 +2829,8 @@ class Scheduler:
             if ticket.round >= ticket.max_rounds:
                 self._move(ticket.id, M.ESCALATED, f"tras {ticket.round} rondas de corrección sigue fallando: {reason}")
                 return
-            why = self._with_carried(ticket.id, context.rework_message(reason, details))
+            why = self._with_carried(ticket.id, context.REPLAN_UNPROVEN if unproven
+                                     else context.rework_message(reason, details))
             ticket.round += 1
             self.hub.mailbox.save(ticket)
             self._mark_fresh(ticket.id, why)        # before anything else can fail or wait
@@ -3075,18 +3144,22 @@ class Scheduler:
 
     async def _gates(self, ticket: Ticket, worktree: Path, base: str, catch_up: bool = True) -> tuple[str | None, str]:
         """Deterministic checks. Returns (reason, details); reason is None when everything passed.
+        It is ``GIT_SILENT`` when git could not say what the branch changes: neither its scope nor which gates it needs
+        are known, and it is no fault of its author.
         After a gate fails, the ones left that are quick and take nothing shared (``_after_a_failure``) run too, so that
         the author corrects every failure in one round; the pass has failed all the same.
         ``catch_up=False`` (``orq ticket compuertas``): on the branch as it is, without bringing a validator's tests
         in nor putting it on top of the project's branch."""
         self._gate_failed.pop(ticket.id, None)
         self._gate_retry.pop(ticket.id, None)
-        dirty = await gitops.status_porcelain(worktree)
-        files = await gitops.changed_files(worktree, base)
-        if not files and not dirty:
+        dirty = await _insist(lambda: gitops.uncommitted(worktree))
+        files = await _insist(lambda: gitops.changed_files(worktree, base))
+        if files == [] and dirty == []:
             return "nothing", ""
         if dirty:
             return "quedan cambios sin commit", "Archivos sin confirmar:\n" + "\n".join(dirty[:40])
+        if dirty is None or files is None:
+            return GIT_SILENT, ""
         problem = await self._bring_validators(ticket.id, worktree) if catch_up else ""
         if problem:
             return "conflict", problem
@@ -3095,7 +3168,9 @@ class Scheduler:
             return "conflict", clash
         if moved:
             base = moved
-            files = await gitops.changed_files(worktree, base)
+            files = await _insist(lambda: gitops.changed_files(worktree, base))
+            if files is None:
+                return GIT_SILENT, ""
         scope = self.hub.mailbox.get(ticket.id).scope      # as it is now: «orq ticket alcance» may have widened it
         bad = out_of_scope(files, scope.allowed_write_globs, scope.forbidden_paths)
         if bad:
@@ -3287,7 +3362,10 @@ class Scheduler:
         """agy's sandbox sometimes cannot write in .git/worktrees, and its author ends with its work uncommitted
         (the Maestro had to commit it by hand and requeue it). orq commits it for the author, in
         the ticket's branch, so the gates and the review see it. A real limit of agy, not of the model."""
-        dirty = await gitops.status_porcelain(worktree)
+        dirty = await _insist(lambda: gitops.uncommitted(worktree))
+        if dirty is None:
+            self.hub.note(f"{ticket_id}: git no contestó al mirar si el autor de agy dejó cambios sin confirmar; no se "
+                          "confirma nada por él")
         if not dirty:
             return
         ticket = self.hub.mailbox.get(ticket_id)

@@ -66,7 +66,9 @@ def _settings_file(data: dict) -> Path:
 #: what `git branch` may be called with where nobody answers, word for word: with a «*» behind, a rule would also let
 #: `-qD x` by, and no rule tells a `-D` in a cluster from a name
 _BRANCH_READS = ("", " --list", " -l", " -a", " --all", " -r", " --remotes", " -v", " -vv", " -av", " -avv", " -rv", " -rvv",
-                 " -a -v", " -a -vv", " --show-current", " --merged", " --no-merged")
+                 " -a -v", " -a -vv", " --show-current", " --merged", " --no-merged",
+                 *(f" --{option} {branch}" for option in ("merged", "no-merged")
+                   for branch in ("main", "master", "HEAD", "origin/main", "origin/master")))
 #: what the shell makes of these may be an option (`$x`, `{a,b}`, `{1..3}`)
 _MADE = ("$", "`", "{*,", "{*..*}")
 
@@ -81,7 +83,7 @@ def write_rules(rules: list[str], refuse: bool = False) -> list[str]:
     middle or made by the shell. Anything after ``git branch`` is asked for (a bare name makes a branch), and orq lets
     what lists through without asking. ``refuse``: nobody is there to tell them apart, so they are refused, but those a
     rule of the profile names (``git diff --no-index*``); ``git branch`` is then narrowed by ``unasked_rules``."""
-    from ..core.permissions import git_more, reading_branch_rule, reading_head
+    from ..core.permissions import git_clusters, git_more, git_quoted, reading_branch_rule, reading_head, rule_quotes
 
     out = []
     for rule in rules:
@@ -93,11 +95,14 @@ def write_rules(rules: list[str], refuse: bool = False) -> list[str]:
             if reading_branch_rule(rule):
                 out += [] if refuse else [f"{shell}({head}{after}*)" for after in " \t\"'\\$`{"]
                 continue
-            options = git_more(sub) if sub else ()
+            options, quotes = git_more(sub) if sub else (), rule_quotes(shell)
             more = [f"{shell}({head}*{option}*)" for option in (*options, *(_MADE if sub else ()))]
-            # `--no"-index"`, `-\-ext-diff`: a quote before the prefix ends
-            starts = dict.fromkeys(option[:end] for option in options if "*" not in option for end in range(1, len(option)))
-            more += [f"{shell}({head}*{start}{quote}*)" for start in starts for quote in "\"'\\"]
+            # `--no"-index"`, `-\-ext-diff`: a quote before the prefix ends (`--"` has the `-"` of the first one)
+            starts = dict.fromkeys(option[:end] for option in (git_quoted(sub) if sub else ()) for end in range(1, len(option)) if end != 2)
+            more += [f"{shell}({head}*{start}{quote}*)" for start in starts for quote in quotes]
+            more += [f"{shell}({head}{cluster}*)" for cluster in git_clusters(sub, refuse, shell)]
+            if sub == "diff":               # `git diff*` is also how `git difftool` starts, which runs a program
+                more += [f"{shell}({head}{tool}*)" for tool in ("to", *(start + quote for start in ("t", "") for quote in quotes))]
             out += [one for one in more if not any(fnmatchcase(rule.strip(), one) for rule in rules)] if refuse else more
     return list(dict.fromkeys(out))
 
