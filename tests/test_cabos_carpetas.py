@@ -19,6 +19,7 @@ from orq.core.mailbox import DecisionStore, Mailbox
 from orq.core.models import AgentReq, Decision, ReviewReq, Ticket
 from orq.core.quota import POOL_AGY_3P, POOL_GEMINI, POOL_LABEL, POOL_OPENAI, QuotaBoard, pool_for
 from orq.core.scheduler import Scheduler
+from orq.ordenes import comun
 
 FOLDER = "agente:carpeta de un ticket"
 
@@ -34,7 +35,7 @@ def dest(repo, tmp_path) -> Path:
 
 
 def _who(repo: Path) -> str:
-    return cli._caller(argparse.Namespace(project=str(repo)))
+    return comun._caller(argparse.Namespace(project=str(repo)))
 
 
 def _inside(monkeypatch, folder: Path) -> None:
@@ -175,7 +176,7 @@ def test_what_lists_the_pools_takes_codex_without_a_measured_window(repo, capsys
 
     board = QuotaBoard(persist=False)
     board.mark_hit("codex", "codex")
-    cli.print_quota(board)
+    comun.print_quota(board)
     line = next(text for text in capsys.readouterr().out.splitlines() if "OpenAI (Codex)" in text)
     assert "sin límite conocido" in line and "se prueba otra vez a las" in line
     assert quota_view(board) == [] and render.quota_lines(board)

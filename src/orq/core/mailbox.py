@@ -7,15 +7,17 @@ needed and nothing is lost when the terminal closes.
 
 from __future__ import annotations
 
+import copy
 import os
-import pickle
 import re
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic import BaseModel
 
-from .models import TRANSITIONS, Decision, HistoryItem, Ticket
+from .models import TERMINAL_STATES, TRANSITIONS, Decision, HistoryItem, Ticket
 
 
 class MailboxError(Exception):
@@ -50,18 +52,138 @@ _ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(\d+)$")
 SETTLED_S = 2.0
 
 #: what each folder's files said when last read, for every store of this process: (class, folder) -> id ->
-#: (``_stamp`` of the file, the item pickled). Pickled, so that each reader gets its own copy (and cheaper than
-#: a deep copy). Only a shortcut: an entry counts while the file on disk still has its stamp
-_seen: dict[tuple[str, str], dict[str, tuple[tuple[int, ...], bytes]]] = {}
+#: (``_stamp`` of the file, what makes a copy of the item: ``_copier``), so that each reader gets its own. Only a
+#: shortcut: an entry counts while the file on disk still has its stamp
+_seen: dict[tuple[str, str], dict[str, tuple[tuple[int, ...], Callable[[], BaseModel]]]] = {}
+
+#: folder -> a mark that changes each time this process writes there (``Mailbox.this_tick``)
+_writes: dict[str, object] = {}
+
+_PLAIN = frozenset({str, int, float, bool, type(None)})
 
 
-def _stamp(path: Path) -> tuple[int, ...] | None:
+def _copier(value) -> Callable[[], object] | None:
+    """What makes copies of ``value`` that share nothing that can change; None when it cannot change itself. It is
+    worked out once, going through the whole of ``value``: a copy then only makes the containers again, cheaper than
+    ``pickle.loads`` or a deep copy. ``value`` is kept as the mould: nobody else may hold it."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return None
+    if kind is list or kind is dict:
+        inner = [(k, c) for k, v in (enumerate(value) if kind is list else value.items()) if (c := _copier(v))]
+        if not inner:
+            return value.copy
+
+        def container():
+            new = value.copy()
+            for key, make in inner:
+                new[key] = make()
+            return new
+
+        return container
+    if isinstance(value, BaseModel) and not value.__pydantic_extra__ and not value.__pydantic_private__:
+        fields, given = value.__dict__, value.__pydantic_fields_set__
+        extra, private = value.__pydantic_extra__, value.__pydantic_private__
+        parts = [(k, c) for k, v in fields.items() if (c := _copier(v))]
+        put = object.__setattr__        # past the model's own ``__setattr__``, as pydantic's ``__copy__`` does
+
+        def model():
+            new, values = kind.__new__(kind), fields.copy()
+            for key, make in parts:
+                values[key] = make()
+            put(new, "__dict__", values)
+            put(new, "__pydantic_fields_set__", given.copy())
+            put(new, "__pydantic_extra__", None if extra is None else {})
+            put(new, "__pydantic_private__", None if private is None else {})
+            return new
+
+        return model
+    return lambda: copy.deepcopy(value)
+
+
+def _refuse(self, *args, **kwargs):
+    raise TypeError("este ticket se comparte entre quienes miran el buzón en el mismo tic y es de solo lectura: "
+                    "para cambiarlo, léelo con Mailbox.get")
+
+
+class _FixedList(list):
+    """A list nobody can change. Its copies (``copy``, ``deepcopy``, ``pickle``) are plain lists."""
+
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse
+    append = extend = insert = remove = pop = clear = sort = reverse = _refuse
+
+    def __reduce_ex__(self, protocol):
+        return list, (list(self),)
+
+
+class _FixedDict(dict):
+    """The same for a dict."""
+
+    __setitem__ = __delitem__ = __ior__ = update = setdefault = pop = popitem = clear = _refuse
+
+    def __reduce_ex__(self, protocol):
+        return dict, (dict(self),)
+
+
+#: model -> its read-only kind, made the first time a tick shares one
+_fixed_kinds: dict[type, type] = {}
+
+
+def _fixed(value):
+    """``value`` made again so that nothing in it can be changed: assigning to it or to any list, dict or model inside
+    is a ``TypeError``. Still an instance of its class, for whoever only looks; its copies are plain (``_loose``)."""
+    if isinstance(value, list):
+        return _FixedList(map(_fixed, value))
+    if isinstance(value, dict):
+        return _FixedDict((k, _fixed(v)) for k, v in value.items())
+    if not isinstance(value, BaseModel):
+        return value
+    kind = type(value)
+    fixed = _fixed_kinds.get(kind)
+    if fixed is None:
+        fixed = _fixed_kinds[kind] = type(kind)(kind.__name__, (kind,), {
+            "__module__": __name__, "__doc__": kind.__doc__, "__setattr__": _refuse, "__delattr__": _refuse,
+            "__copy__": _loose, "__deepcopy__": _loose,
+            "__reduce_ex__": lambda self, protocol: (_itself, (_loose(self),)),
+            "model_config": {"defer_build": True}})     # its validator is never needed
+    new = fixed.__new__(fixed)
+    for name, part in (("__dict__", {k: _fixed(v) for k, v in value.__dict__.items()}),
+                       ("__pydantic_fields_set__", set(value.__pydantic_fields_set__)),
+                       ("__pydantic_extra__", value.__pydantic_extra__),
+                       ("__pydantic_private__", value.__pydantic_private__)):
+        object.__setattr__(new, name, part)
+    return new
+
+
+def _loose(value, memo=None):
+    """The way back from ``_fixed``: a copy of ``value`` that can be changed at every depth and shares nothing with it.
+    It is every copy of a read-only model (``copy``, ``deepcopy``, ``model_copy``, ``pickle``): one of its own kind
+    could not be changed, and a shallow one would still have read-only parts."""
+    if isinstance(value, list):
+        return [_loose(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _loose(v) for k, v in value.items()}
+    kind = type(value).__base__
+    if _fixed_kinds.get(kind) is not type(value):
+        return copy.deepcopy(value)
+    new = kind.__new__(kind)
+    for name in ("__dict__", "__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__"):
+        object.__setattr__(new, name, _loose(getattr(value, name)))
+    return new
+
+
+def _itself(value):
+    """What ``pickle`` calls to make a read-only model again: the plain copy it wrote in its place."""
+    return value
+
+
+def _stamp(path: Path | str) -> tuple[int, ...] | None:
     """What tells one version of a file from the next; None when it cannot be told. The date and the size are not
     enough: ``atomic_write_text`` puts a new file in place of the old one, so its number (``st_ino``) changes even
-    within one tick of the clock. ``Path.stat``, not ``os.scandir``: on Windows that one brings no number and may
+    within one tick of the clock. ``os.stat``, not ``os.scandir``: on Windows that one brings no number and may
     lag behind."""
     try:
-        st = path.stat()
+        st = os.stat(path)
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
@@ -76,7 +198,8 @@ class _JsonStore:
     def __init__(self, directory: Path) -> None:
         self.dir = directory
         directory.mkdir(parents=True, exist_ok=True)
-        self._cache = _seen.setdefault((type(self).__name__, str(directory.absolute())), {})
+        self._key = (type(self).__name__, str(directory.absolute()))
+        self._cache = _seen.setdefault(self._key, {})
 
     def _read(self, item_id: str):
         """The item as it is on disk now, opening its file only if it changed since this process last read it.
@@ -87,7 +210,7 @@ class _JsonStore:
             stamp = _stamp(path)
             known = self._cache.get(item_id)
             if known is not None and known[0] == stamp:
-                return pickle.loads(known[1])
+                return known[1]()
             self._cache.pop(item_id, None)
             if stamp is None and not path.exists():
                 raise MailboxError(self.missing.format(item_id))
@@ -100,21 +223,40 @@ class _JsonStore:
                 continue
             # the stamp is from before reading: a file replaced meanwhile no longer has it, and is read again
             if stamp is not None and now - stamp[0] / 1e9 >= SETTLED_S:
-                self._cache[item_id] = (stamp, pickle.dumps(item, pickle.HIGHEST_PROTOCOL))
+                make = _copier(item)
+                self._cache[item_id] = (stamp, make)
+                return make()           # not ``item``: it is the mould of the copies
             return item
         raise MailboxError(f"no se pudo leer {item_id}")  # pragma: no cover
 
     def _write(self, item_id: str, item: BaseModel) -> None:
         atomic_write_text(self._path(item_id), item.model_dump_json(indent=2))
         self._cache.pop(item_id, None)
+        _writes[self._key[1]] = object()        # after writing: a reading begun before no longer counts
 
-    def _all(self) -> list:
-        """Every item that can be read: an unreadable file must not hide the rest."""
+    def _all(self, shared: dict[str, tuple[tuple[int, ...], BaseModel]] | None = None) -> list:
+        """Every item that can be read: an unreadable file must not hide the rest. All copies, unless ``shared`` (id ->
+        stamp, read-only ticket) is given: a closed ticket whose file is the same comes from there (``this_tick``)."""
         ids = self.ids()
-        for gone in set(self._cache.copy()).difference(ids):
-            self._cache.pop(gone, None)
+        for kept in (self._cache, shared or {}):
+            for gone in set(kept.copy()).difference(ids):
+                kept.pop(gone, None)
         items = []
+        folder = str(self.dir)
         for item_id in ids:
+            known = self._cache.get(item_id)
+            if known is not None and known[0] == _stamp(os.path.join(folder, item_id + ".json")):
+                # as ``_read`` does, without building a ``Path`` for each
+                ours = shared.get(item_id) if shared is not None else None
+                if ours is not None and ours[0] == known[0]:
+                    items.append(ours[1])
+                    continue
+                item = known[1]()
+                if shared is not None and item.state in TERMINAL_STATES:
+                    item = _fixed(item)
+                    shared[item_id] = (known[0], item)
+                items.append(item)
+                continue
             try:
                 items.append(self.get(item_id))
             except Exception:
@@ -128,7 +270,11 @@ class _JsonStore:
         return self.dir / f"{item_id}.json"
 
     def ids(self) -> list[str]:
-        return sorted(p.stem for p in self.dir.glob("*.json"))
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return []
+        return sorted(n[:-5] for n in names if os.path.normcase(n).endswith(".json"))
 
     def next_id(self, prefix: str) -> str:
         highest = 0
@@ -154,6 +300,46 @@ class Mailbox(_JsonStore):
     model = Ticket
     missing = "no existe el ticket {}"
     tries = 3
+    #: the reading shared in the tick under way, ``[mark of _writes, tickets]``; None outside a tick
+    _tick: list | None = None
+
+    def __init__(self, directory: Path) -> None:
+        super().__init__(directory)
+        self._closed: dict[str, tuple[tuple[int, ...], BaseModel]] = {}     # the read-only ones of ``this_tick``
+
+    @contextmanager
+    def one_reading(self) -> Iterator[None]:
+        """A tick of the session: while it lasts, whoever asks with ``this_tick`` shares one reading of the folder. It
+        lasts until the event loop gets its turn back, so what the session does right after the scheduler's pass is
+        still in it and nothing that runs later is; without a loop, until the block ends."""
+        tick = self._tick = [None, None]
+
+        def over() -> None:
+            if self._tick is tick:
+                self._tick = None
+
+        try:
+            yield
+        finally:
+            import asyncio
+
+            try:
+                asyncio.get_running_loop().call_soon(over)
+            except RuntimeError:
+                over()
+
+    def this_tick(self) -> list[Ticket]:
+        """``list``, read once per tick (``one_reading``), and again only if this process wrote a ticket meanwhile. The
+        tickets are shared by all who ask in the tick, to be looked at and not changed: the closed ones, which stay from
+        one tick to the next while their file does not change, refuse it (``_fixed``); the open ones are copies made
+        for this reading. Outside a tick, plain ``list``."""
+        tick = self._tick
+        if tick is None:
+            return self.list()
+        mark = _writes.get(self._key[1])
+        if tick[1] is None or tick[0] is not mark:
+            tick[:] = [mark, self._all(self._closed)]
+        return tick[1].copy()
 
     def save(self, ticket: Ticket) -> Ticket:
         ticket.updated = time.time()

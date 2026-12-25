@@ -23,6 +23,7 @@ from orq.core.hub import Hub
 from orq.core.mailbox import Mailbox
 from orq.core.models import AgentReq, Ticket
 from orq.core.scheduler import Scheduler
+from orq.ordenes import comun, ticket_crear
 
 REPORT = ("# Informe\n\n" + "Lo que se pidió, respondido con `src/calc.py:5` y su contexto. " * 12
           + "\n\n## Sin verificar\n- no pude ejecutar `git ls-files` para confirmar que no hay archivos sin seguimiento\n")
@@ -235,7 +236,7 @@ def new_implement(repo, *extra: str, agent: str = "claude:opus@high", kind: str 
 @pytest.fixture
 def engines(monkeypatch):
     installed = {"claude", "agy"}
-    monkeypatch.setattr(cli, "_engine_installed", lambda engine: engine in installed)
+    monkeypatch.setattr(ticket_crear, "_engine_installed", lambda engine: engine in installed)
     return installed
 
 
@@ -284,7 +285,7 @@ def test_sin_revision_is_written_and_shown(repo, engines, monkeypatch, capsys):
     as_person(monkeypatch)
     assert new_implement(repo, "--sin-revision") == 0
     ticket = box_of(repo).get("T-001")
-    assert ticket.reviews == [] and ticket.history[0].note == cli.NO_REVIEW_NOTE
+    assert ticket.reviews == [] and ticket.history[0].note == comun.NO_REVIEW_NOTE
     capsys.readouterr()
     assert cli.main(["ticket", "show", "T-001", "-C", str(repo)]) == 0
     assert "revisor: sin revisión (pedido con --sin-revision)" in capsys.readouterr().out

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+import git_repetido
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FAKE_CLI = Path(__file__).parent / "fakes" / "fake_cli.py"
@@ -15,6 +18,22 @@ FAKE_CLI = Path(__file__).parent / "fakes" / "fake_cli.py"
 def pytest_addoption(parser):
     parser.addoption("--recorrido", action="store_true",
                      help="incluye el recorrido de la app en Chrome sin pantalla (marcador «recorrido»)")
+    parser.addoption("--git-sin-memoria", action="store_true",
+                     help="lanza git también para lo que ya contestó sin que nada cambiara (tests/git_repetido.py)")
+    parser.addoption("--git-comprobar", action="store_true",
+                     help="lanza git siempre y falla si la respuesta guardada no es la que da ahora")
+
+
+def pytest_configure(config):
+    """In Windows the ``git`` of the PATH is usually ``Git\\cmd\\git.exe``, a launcher that starts the real one: two
+    processes per command. The real one goes first in the PATH of the tests, and ``usr\\bin`` last, as the launcher
+    does: without its ``sh``, the real one crashes (0xC0000005) in a push or a hook."""
+    found = shutil.which("git")
+    if sys.platform == "win32" and found and Path(found).parent.name.lower() == "cmd":
+        base = Path(found).parent.parent
+        real, tools = base / "mingw64" / "bin", base / "usr" / "bin"
+        if (real / "git.exe").is_file() and (tools / "sh.exe").is_file():
+            os.environ["PATH"] = os.pathsep.join([str(real), os.environ["PATH"], str(tools)])
 
 
 def pytest_collection_modifyitems(config, items):
@@ -40,6 +59,7 @@ from orq.core import caller as _caller  # noqa: E402
 
 #: the real one, for the tests that look at real processes
 REAL_LAUNCHED_BY_AGENT = _caller.launched_by_agent
+REAL_IDENTITY_ABOVE = _caller.identity_above
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +71,7 @@ def as_the_person(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     # nor from the processes above it, which keep theirs
     monkeypatch.setattr(_caller, "launched_by_agent", lambda: "")
+    monkeypatch.setattr(_caller, "identity_above", lambda: "")
 
 
 from orq.core import catalog as _catalog  # noqa: E402
@@ -85,6 +106,27 @@ def no_real_agy_quota(monkeypatch):
     async def nothing(timeout: float = 45):
         return None
     monkeypatch.setattr("orq.core.hub.fetch_agy_quota", nothing)
+
+
+#: what git has answered in this worker (tests/git_repetido.py): each answer is kept with the content it came from
+GIT_ANSWERS: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def git_once(monkeypatch, request):
+    """git is asked once for what has not changed since (tests/git_repetido.py), and really asked otherwise."""
+    if request.config.getoption("--git-sin-memoria"):
+        yield None
+        return
+    from orq.core import gitops, worktrees
+
+    memory = git_repetido.Memory(subprocess.run, gitops.run_capture, worktrees._git, GIT_ANSWERS,
+                                 check=request.config.getoption("--git-comprobar"))
+    monkeypatch.setattr(subprocess, "run", memory.run)
+    monkeypatch.setattr(gitops, "run_capture", memory.run_capture)
+    monkeypatch.setattr(worktrees, "_git", memory.git)
+    yield memory
+    assert not memory.wrong, "\n".join(memory.wrong)
 
 
 class FakeCard:
@@ -133,9 +175,58 @@ def fixture_cwd(name: str) -> Path:
 
 
 def git(repo: Path, *args: str) -> str:
+    if len(args) == 2 and args[0] == "rev-parse":
+        known = git_repetido.commit_of(Path(repo), args[1])
+        if known:
+            return known                                  # «which commit is it» is what the ref's file says
     done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8")
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
+
+
+#: What the repositories of the tests are told so that they start fewer processes. ``trustctime``: the copy of a
+#: repository keeps the dates its index knows, except the one of creation: with it, the index needs no refreshing. ``maintenance`` and ``gc``: git
+#: would otherwise start a process of its own after each commit to look at whether there is anything to tidy.
+#: ``longpaths``: without it orq asks and sets it in every worktree it makes, five processes each time; what it does
+#: then is tested in test_carpetas.py, on a repository that does not have it.
+QUIET = """[core]
+\ttrustctime = false
+\tlongpaths = true
+[maintenance]
+\tauto = false
+[gc]
+\tauto = 0
+"""
+AUTHOR = """[user]
+\temail = test@example.com
+\tname = Test
+[commit]
+\tgpgsign = false
+"""
+
+
+def settle(repo: Path, settings: str = AUTHOR + QUIET) -> None:
+    """Write ``settings`` in a repository just made: one file, not one process per setting."""
+    folder = repo / ".git" if (repo / ".git").is_dir() else repo
+    with (folder / "config").open("a", encoding="utf-8", newline="\n") as config:
+        config.write(settings)
+
+
+def commit_on(repo: Path, branch: str, files: dict[str, str], message: str, base: str = "main") -> str:
+    """Make ``branch`` on ``base`` with one commit that writes ``files``, without leaving the branch that is checked
+    out nor touching the folder: one process where checkout, add, commit and checkout back are four. Returns the commit."""
+    def data(text: str) -> bytes:
+        raw = text.encode("utf-8")
+        return b"data %d\n%s\n" % (len(raw), raw)
+    start = git(repo, "rev-parse", base)
+    said = [f"commit refs/heads/{branch}\ncommitter Test <test@example.com> now\n".encode(), data(message),
+            f"from {start}\n".encode()]
+    for path, text in files.items():
+        said += [f"M 100644 inline {path}\n".encode(), data(text)]
+    done = subprocess.run(["git", "-C", str(repo), "-c", "fastimport.unpackLimit=1", "fast-import", "--quiet",
+                           "--date-format=now"], input=b"".join(said), capture_output=True)
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    return git(repo, "rev-parse", f"refs/heads/{branch}")
 
 
 @pytest.fixture(scope="session")
@@ -144,15 +235,13 @@ def repo_template(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("plantilla") / "proyecto"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
-    git(root, "config", "user.email", "test@example.com")
-    git(root, "config", "user.name", "Test")
-    git(root, "config", "commit.gpgsign", "false")
+    settle(root)
     (root / "src").mkdir()
-    (root / "src" / "calc.py").write_text("def suma(a, b):\n    return a + b\n", encoding="utf-8")
+    (root / "src" / "calc.py").write_text("def suma(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "inicial")
     (root / "src" / "calc.py").write_text(
-        "def suma(a, b):\n    return a + b\n\n\ndef divide(a, b):\n    return a / b\n", encoding="utf-8")
+        "def suma(a, b):\n    return a + b\n\n\ndef divide(a, b):\n    return a / b\n", encoding="utf-8", newline="\n")
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "divide")
     for sample in (root / ".git" / "hooks").glob("*.sample"):
@@ -165,7 +254,6 @@ def repo(tmp_path, repo_template) -> Path:
     """A small git repository with two commits."""
     root = tmp_path / "proyecto"
     shutil.copytree(repo_template, root)
-    git(root, "update-index", "-q", "--refresh")          # the copied index knows the template's files, not these
     return root
 
 

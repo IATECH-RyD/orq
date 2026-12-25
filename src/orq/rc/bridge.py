@@ -468,7 +468,8 @@ def review_rounds(ticket: M.Ticket, state_dir: Path) -> list[dict]:
             if isinstance(c, dict):
                 item["criteria"].append({"criterion": _text(c.get("criterion"), 600), "status": str(c.get("status") or ""),
                                          "evidence": _text(c.get("evidence"), 1500)})
-        found = data.get("checked") if isinstance(data.get("checked"), list) else verdict.get("findings") or []
+        by_orq = isinstance(data.get("checked"), list)     # only there is ``line_given`` orq's note, not the reviewer's
+        found = data["checked"] if by_orq else verdict.get("findings") or []
         kept = [i for i in v.get("items") or [] if isinstance(i, dict)]
         for k, f in enumerate(found[:60]):
             if isinstance(f, dict):
@@ -479,7 +480,9 @@ def review_rounds(ticket: M.Ticket, state_dir: Path) -> list[dict]:
                                          "quote": _text(f.get("quote"), 1500), "fix": _text(f.get("fix"), 3000),
                                          "citation": str(f.get("citation") or ""), "n": mine.get("n"),
                                          "resolved": ({"why": _text(done.get("why"), 600), "by": str(done.get("by") or "")}
-                                                      if done else None)})
+                                                      if done else None),
+                                         # orq moved the citation to where the quote is: the line the reviewer gave
+                                         **({"line_given": f["line_given"]} if by_orq and "line_given" in f else {})})
         item["not_checked"] = [_text(n, 800) for n in (verdict.get("not_checked") or [])[:20]]
         out.append(item)
     return out
@@ -1467,8 +1470,10 @@ class Bridge:
     async def _op_decision_answer(self, order: dict, device: Device) -> dict | None:
         decision = self.hub.decisions.get(self._text(order, "id", 40).upper())
         if decision.state != "asked":
-            if decision.kind == "permiso" and decision.answer == "sin respuesta":     # core/permissions.py gave up on it
-                raise Stop(f"El permiso {decision.id} caducó antes de recibir tu respuesta.")
+            # a permission or a plan nobody answered in time (core/permissions.py gave up on it)
+            gave_up = {"permiso": "El permiso", "plan": "El plan"}.get(decision.kind)
+            if gave_up and decision.answer == "sin respuesta":
+                raise Stop(f"{gave_up} {decision.id} caducó antes de recibir tu respuesta.")
             raise Stop(f"La decisión {decision.id} ya estaba contestada.")
         answer = self._text(order, "answer", 4000)
         decision.answer, decision.state = answer, "answered"
@@ -1707,7 +1712,7 @@ class Bridge:
         self._state_at = 0.0
         text = "Poder pleno apagado: el Maestro vuelve a dejarte lo que es tuyo. Su resumen dice qué hizo con él."
         if seen.get("sin_rastro"):
-            # as the terminal says it (cli.py, `orq piloto pleno off`): switching off never waits for the trail
+            # as the terminal says it (ordenes/permisos.py, `orq piloto pleno off`): switching off never waits for the trail
             text += f" Aviso: {seen['sin_rastro']}. Se apaga igualmente."
         return {"text": text, "pleno": self._pleno_now()}
 

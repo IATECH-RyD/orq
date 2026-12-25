@@ -6,6 +6,7 @@ import { h, icon, clear, fmtClock, fmtMoney, shorten } from '../dom.js';
 import { S, ticketById } from '../state.js';
 import { ticketPill, whoLine, kindLabel, emptyState } from '../ui.js';
 import { route } from './esquema.js';
+import { waitLine } from './ticket.js';
 import { createSorter, seenActivity, markActivity } from '../actividad.js';
 import { atEnd, placeOf, goBackTo, itemKey } from '../lugar.js';
 
@@ -131,11 +132,13 @@ export function mount(root, ctx) {
         return;
       }
       el.className = 'ctk tk-' + (t.needs_human ? 'wait' : t.closed ? (t.state === 'DONE' ? 'done' : 'idle') : t.active ? 'live' : 'idle');
+      const holds = waitLine(t);
       el.append(
         h('div', { class: 'ctk-top' }, h('span', { class: 'tk-id', text: t.id }), ticketPill(t), icon('chevron', 'tk-go')),
         h('div', { class: 'ctk-title', text: t.title || '' }),
         h('div', { class: 'ctk-meta' }, h('span', { text: kindLabel(t.kind) }), t.cost >= 0.005 ? h('span', { text: fmtMoney(t.cost) }) : null,
           t.files ? h('span', { text: t.files === 1 ? '1 entrega' : t.files + ' entregas' }) : null),
+        holds ? h('div', { class: 'ctk-wait' }, icon('wait'), h('span', { text: holds })) : '',
         whoLine(t) || '');
     };
     update();

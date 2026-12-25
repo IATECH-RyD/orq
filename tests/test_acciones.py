@@ -173,6 +173,8 @@ async def test_only_the_person_decides_on_a_ticket_from_the_dialog(repo, monkeyp
     monkeypatch.setattr("orq.core.lote.count", lambda *a, **k: 2)      # so that «Integrar todos» is offered
     app = make_app(repo, no_maestro=True)
     app.scheduler.tick = lambda: None
+    # the list is read every 2 s and tells of the new ticket: on a loaded machine, among what is checked here
+    app._ticket_settled = lambda ticket: None
     ran: list[str] = []
     app._approve = lambda *a: ran.append("approve")
     app._ask_integrate = lambda *a: ran.append("integrate")
@@ -190,7 +192,8 @@ async def test_only_the_person_decides_on_a_ticket_from_the_dialog(repo, monkeyp
         app.notify = lambda text, **_: told.append(text)
         await _choose(pilot, app, action)
         await until(pilot, lambda: any("son de la persona" in t for t in told))
-        assert told == [acciones.refused_to("maestro" if opener == "maestro" else "agente:autor")]
+        # the interface may also announce, whenever its next look comes, the ticket this test has just made
+        assert [t for t in told if t != "x\ncreado"] == [acciones.refused_to("maestro" if opener == "maestro" else "agente:autor")]
         assert not ran and len(app.screen_stack) == 1
         assert box.get("T-001").state == M.AWAITING_HUMAN and not box.get("T-001").merge_requested
 

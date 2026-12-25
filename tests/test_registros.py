@@ -254,3 +254,49 @@ def test_status_says_what_the_logs_take(repo, capsys):
     assert cli.main(["status", "-C", str(repo)]) == 0
     [line] = [x for x in capsys.readouterr().out.splitlines() if x.startswith("Registros:")]
     assert "2.0 MB" in line
+
+
+# -- the paths a ticket's history names -----------------------------------------
+
+
+def test_a_note_names_a_compressed_log_as_it_is_now(tmp_path, repo, capsys):
+    from orq.core import reintento
+    from orq.core.scheduler import Scheduler, logs_as_they_are
+
+    hub = Hub(load_profile(repo))
+    state = hub.state_dir
+    gates = state / "logs" / "gates"
+    first = _write(gates / "T-001-gate-pytest-101010-1.log", "primero\n", days_old=30)
+    last = _write(gates / "T-001-gate-pytest-101010-2.log", "segundo\n", days_old=30)
+    # the notes as orq writes them
+    scheduler = Scheduler(hub)
+    scheduler._gate_failed["T-001"] = [("pytest", last, str(first))]
+    notes = [scheduler._gates_again_failed("T-001", "la compuerta «pytest» falló (código 1)"),
+             reintento.history_line("pytest", {"code": 1, "again_code": 1, "log": str(first), "failed": []}, "en T-001")]
+    assert [logs_as_they_are(n, state) for n in notes] == notes                  # still there: said as they were
+    ticket = _ticket("T-001", M.DONE, 10)
+    ticket.history = [M.HistoryItem(state=M.DONE, ts=time.time() - 10 * DAY, note=n) for n in notes]
+    hub.mailbox.create(ticket)
+    assert salud.compress_closed(state, [hub.mailbox.get("T-001")], set()) is False
+    assert not first.exists() and not last.exists()
+
+    assert cli.main(["ticket", "show", "T-001", "-C", str(repo)]) == 0
+    out = capsys.readouterr().out
+    assert f"Registro: {last}.gz. " in out and f"Registro del primer intento: {first}.gz. Para que" in out
+    assert f"Registro del primer intento: {first}.gz.\n" in out
+    assert cli.main(["wait", "T-001", "-C", str(repo)]) == 0
+    assert f"Registro del primer intento: {first}.gz." in capsys.readouterr().out
+    assert [h.note for h in hub.mailbox.get("T-001").history] == notes            # what is saved does not change
+
+
+def test_only_the_projects_own_logs_are_renamed(tmp_path):
+    state = tmp_path / "mi estado"                                                # a path with spaces
+    own = _gz(state / "logs" / "gates" / "T-001-gate-t-1.log.gz", "x").with_suffix("")
+    other = _gz(tmp_path / "otra" / "x.log.gz", "x").with_suffix("")
+    from orq.core.scheduler import logs_as_they_are
+
+    assert logs_as_they_are(f"falló. Registro: {own}. Sigue", state) == f"falló. Registro: {own}.gz. Sigue"
+    assert logs_as_they_are(f"Registro: {own}.gz.", state) == f"Registro: {own}.gz."
+    assert logs_as_they_are(f"Registro: {other}.", state) == f"Registro: {other}."
+    gone = own.with_name("T-002-gate-t-1.log")                                    # neither: nothing to say instead
+    assert logs_as_they_are(f"Registro: {gone}.", state) == f"Registro: {gone}."

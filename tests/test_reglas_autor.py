@@ -95,6 +95,18 @@ def test_a_profile_that_already_has_these_rules_in_author_rules_breaks_nothing(t
     assert rules.index(DOCS) < rules.index("Regla propia del proyecto")    # the project's rules still come after
 
 
+def test_the_rule_on_documentation_gives_way_to_what_the_brief_says(tmp_path):
+    """In a batch the Maestro asks each author to leave the shared documents alone: the fixed rule must not fight it."""
+    assert f"{DOCS}, salvo que el encargo diga otra cosa." in _brief(_profile(tmp_path))
+
+
+def test_the_maestro_is_told_of_the_phone_and_how_long_informative_notices_wait(tmp_path):
+    flat = " ".join(maestro.build_instructions(_profile(tmp_path)).split())
+    assert "orq telefono <estado|captura|toca|desliza|escribe|tecla|instala|abre|registro|grabar>" in flat
+    assert "Un autor lo usa si su ticket lleva --lock phone" in flat
+    assert "solo salen solos sin tickets en marcha" in flat and "15 min" not in flat.split("orq rsi")[0]
+
+
 def test_the_maestro_is_told_not_to_ask_authors_for_the_gates_nor_to_catch_up():
     flat = " ".join(maestro.INSTRUCTIONS.split())
     assert "No le pidas ejecutar las compuertas del proyecto ni la batería completa" in flat
@@ -162,6 +174,29 @@ def test_the_maestro_is_told_to_batch_small_changes_and_to_check_with_bounded_qu
     # it says how to check for less, never to stop checking: rule 4 stands as it was
     assert ("4. Lo que afirma un agente no es un hecho hasta que lo respalda una prueba: pide evidencia y compruébala."
             in maestro.INSTRUCTIONS)
+
+
+def test_the_maestro_is_told_one_author_by_default_contract_first_and_docs_at_the_end(tmp_path):
+    """The three rules on splitting work, inside rule 2 of what the Maestro really receives, whatever its engine."""
+    for engine in ("claude", "agy", "codex"):
+        text = maestro.build_instructions(_profile(tmp_path), engine=engine)
+        rule = text[text.index("\n2. "):text.index("\n3. ")]
+        added = rule[rule.index("   Reparto: "):]
+        assert len(added) <= 900                        # read again on every turn: each word costs
+        one, rest = " ".join(added.split()).split(" Contrato primero: ")
+        contract, docs = rest.split(" En una tanda de varios, ")
+        for part, texts in (
+            (one, ("por defecto, un solo autor", "de 2 a 4 como mucho", "solo si las partes caen en archivos o zonas distintas",
+                   "lo que comparten cabe en un contrato escrito", "cada una se prueba por separado",
+                   "el total es demasiado grande para un autor", "Leer, investigar y revisar sí se reparten siempre")),
+            (contract, ("si dos o más", "un primer ticket fija solo eso", "estructuras de datos", "casos de ejemplo",
+                        "una prueba que lo compruebe", "los demás, a la vez, con --despues-de ese")),
+            (docs, ("el autor no toque la documentación compartida ni las novedades (README, docs, registro de cambios)",
+                    "deje el texto propuesto en su informe",
+                    "un ticket final los aplica contrastándolos con el código")),
+        ):
+            for said in texts:
+                assert said in part
 
 
 def test_the_maestro_starts_cheap_too_on_research_and_on_reviews_of_small_changes_without_preferring_a_laboratory():

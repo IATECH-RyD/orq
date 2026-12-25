@@ -1242,6 +1242,77 @@ async function main() {
       await run(`document.querySelector('.stage-x').click(); return true;`);
       await until('la lista', `return location.hash === '#view=artefactos' && ${art()}.length >= 8;`);
     });
+    await step('Actividad y Espacio dicen qué retiene a un ticket y desde cuándo', async () => {
+      // T-021 is held in the demo: its reviewer has no seat
+      const why = /Espera plaza para lanzar revisor.* · desde .*\d{2}:\d{2}/;
+      // loaded again, with a demo that starts over: what the earlier steps moved is as it was
+      await run(`location.href = ${JSON.stringify(base + '&flecos#view=actividad')}; return true;`);
+      await sleep(900);
+      await until('la vista de actividad', `return !!document.querySelector('.act-log');`, 15000);
+      await run(`const { demoLog } = await import('/demo.js');
+        demoLog.ev('maestro', 'user', '', { text: '[aviso de orq] T-021 sigue sin revisor.', internal: 'aviso' }); return true;`);
+      await until('la tarjeta con su motivo', `return !!document.querySelector('.act-log .ctk-wait');`);
+      const card = await run(`const l = document.querySelector('.act-log .ctk-wait'); l.scrollIntoView({ block: 'center' }); return l.textContent;`);
+      if (!why.test(card)) throw new Error('Actividad dice «' + card + '»');
+      await tidy('actividad, con un ticket retenido');
+      await shot('w1-actividad-motivo');
+      await go('#view=esquema');
+      await click('button', 'Espacio');
+      await until('la lista de cuerpos', `return [...document.querySelectorAll('.sr-only a')].some((a) => a.textContent.startsWith('T-021') && /desde/.test(a.textContent));`);
+      await sleep(900);
+      // a finger over the scene until it lands on T-021: its card says the same
+      await until('la tarjeta de T-021', `const c = [...document.querySelectorAll('canvas')].sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
+        const box = c.getBoundingClientRect();
+        const touch = (type, x, y) => c.dispatchEvent(new PointerEvent(type, { pointerId: 7, pointerType: 'touch', bubbles: true, clientX: x, clientY: y }));
+        for (let y = box.top + 40; y < box.bottom - 20; y += 16) {
+          for (let x = box.left + 16; x < box.right - 16; x += 16) {
+            touch('pointerdown', x, y);
+            touch('pointerup', x, y);
+            const peek = document.querySelector('a.peek');
+            if (peek && /T-021/.test(peek.textContent)) return !!peek.querySelector('.peek-w');
+            const close = document.querySelector('.peek-x');
+            if (close) close.click();
+          }
+        }
+        return false;`);
+      const peek = await run(`return document.querySelector('a.peek .peek-w').textContent;`);
+      if (!why.test(peek)) throw new Error('Espacio dice «' + peek + '»');
+      await shot('w2-espacio-motivo');
+      await run(`document.querySelector('.peek-x').click(); return true;`);
+      await click('button', 'Esquema');
+    });
+    await step('un agente que da vueltas lleva su color, y una cita recolocada dice la línea del revisor', async () => {
+      await go('#view=esquema');
+      await run(`const { S, emit } = await import('/state.js');
+        const a = S.fleet.find((x) => x.id.startsWith('T-013-autor'));
+        window.__was = a.state;
+        a.state = 'DA VUELTAS';
+        a.loop = { times: 6, call: 'Bash: npm test' };
+        emit(['fleet']);
+        return true;`);
+      await until('la píldora en el esquema', `return !!document.querySelector('.pill.as-loop');`);
+      const ink = await run(`const p = document.querySelector('.pill.as-loop'); p.scrollIntoView({ block: 'center' });
+        const probe = (cls) => { const e = document.createElement('span'); e.className = 'pill ' + cls; document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c; };
+        return [getComputedStyle(p).color, ...['as-proc', 'as-quota', 'as-silent', 'as-other', 'as-think'].map(probe)];`);
+      if (ink.slice(1).includes(ink[0])) throw new Error('el color de «da vueltas» no es suyo: ' + ink.join(' '));
+      await tidy('esquema, un agente da vueltas');
+      await shot('w3-da-vueltas');
+      await run(`const { S, emit } = await import('/state.js');
+        const a = S.fleet.find((x) => x.id.startsWith('T-013-autor'));
+        a.state = window.__was; a.loop = null; emit(['fleet']); return true;`);
+      await go('#view=ticket/T-012');
+      await until('las pestañas', `return !!document.querySelector('#tk-tab-revision');`);
+      await run(`document.querySelector('#tk-tab-revision').click(); return true;`);
+      await until('el hallazgo', `return !!document.querySelector('#tk-panel-revision .rv-fd');`);
+      await run(`const f = document.querySelector('#tk-panel-revision .rv-fd'); f.open = true; f.scrollIntoView({ block: 'center' }); return true;`);
+      await until('la línea recolocada', `return /Línea recolocada: el revisor dio la 9\\./.test(document.querySelector('#tk-panel-revision .rv-fd').innerText);`);
+      await tidy('hallazgo recolocado');
+      await shot('w4-linea-recolocada');
+      await run(`document.querySelector('.actions .btn.more').click(); return true;`);
+      await until('lo que hace aprobar', `return [...document.querySelectorAll('dialog[open] .menu-i')].some((b) => /^Aprobar.*queda esperando para integrarlo/.test(b.textContent));`);
+      await shot('w5-aprobar');
+      await run(`document.querySelector('dialog[open]').close(); return true;`);
+    });
     // the last one: it loads the page again, with a demo that starts over
     await step('con un orq anterior, Te esperan no enseña poder pleno, Integrar todos ni Te toca, y no falla', async () => {
       await run(`location.href = ${JSON.stringify(base.replace('?demo', '?demo=antiguo') + '#view=esperan')}; return true;`);

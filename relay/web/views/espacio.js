@@ -33,6 +33,7 @@ import { agentPill, ticketPill, kindLabel } from '../ui.js';
 import { prefs, smoothMotion } from '../prefs.js';
 import { novaState, onNova } from '../nova.js';
 import { route } from './esquema.js';
+import { waitLine } from './ticket.js';
 import { campoEstrellas, spriteEstrella, spriteNova, spriteHalo, rng, hexLin, COLORES } from '../espacio/novaia-espacio.js';
 
 const TAU = Math.PI * 2;
@@ -1691,7 +1692,10 @@ export function mount(root, ctx) {
     clear(list);
     list.append(h('li', null, h('a', { href: route('conversacion'), text: 'Maestro: conversación' })));
     for (const d of S.decisions) list.append(h('li', null, h('a', { href: route('esperan'), text: `${d.kind === 'permiso' ? 'Permiso' : 'Pregunta'} ${d.id}: ${d.question}` })));
-    for (const t of S.tickets) list.append(h('li', null, h('a', { href: route('ticket', t.id), text: `${t.id}, ${t.label || t.state}: ${t.title}` })));
+    for (const t of S.tickets) {
+      const holds = waitLine(t);
+      list.append(h('li', null, h('a', { href: route('ticket', t.id), text: `${t.id}, ${t.label || t.state}: ${t.title}${holds ? `. ${holds}` : ''}` })));
+    }
   }
 
   function renderEmpty() {
@@ -1742,13 +1746,14 @@ export function mount(root, ctx) {
   function buildPeek(peekBox) {
     if (!selected) return;
     const close = h('button', { type: 'button', class: 'peek-x', 'aria-label': 'Cerrar', on: { click: () => select('') } }, icon('close'));
-    const card = (st, href, top, title, sub, go, extra) => h('div', { class: 'peek-wrap' },
+    const card = (st, href, top, title, sub, go, holds = '') => h('div', { class: 'peek-wrap' },
       h('a', { class: 'peek', href, vars: { '--st': st } },
         h('div', { class: 'peek-top' }, top),
         h('div', { class: 'peek-t', text: title }),
         sub ? h('div', { class: 'peek-s', text: sub }) : null,
+        holds ? h('div', { class: 'peek-w' }, icon('wait'), h('span', { text: holds })) : null,
         h('span', { class: 'peek-go' }, go, icon('chevron'))),
-      close, extra || null);
+      close);
     if (selected === 'M') {
       const m = S.maestro;
       if (!m) {
@@ -1796,7 +1801,7 @@ export function mount(root, ctx) {
     const live = [...body.moons.values()].filter((moon) => moon.ref.live).length;
     if (live) who.push(live === 1 ? '1 agente en marcha' : live + ' agentes en marcha');
     peekBox.append(card(LOOK[body.look].ink, route('ticket', t.id), [h('span', { class: 'tk-id', text: t.id }), ticketPill(t)],
-      t.title || '', [kindLabel(t.kind), ...who].filter(Boolean).join(' · '), 'Abrir ticket'));
+      t.title || '', [kindLabel(t.kind), ...who].filter(Boolean).join(' · '), 'Abrir ticket', waitLine(t)));
   }
 
   // -- hands -----------------------------------------------------------------

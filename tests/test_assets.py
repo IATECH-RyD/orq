@@ -307,6 +307,74 @@ async def test_a_prop_fails_when_its_concept_was_rejected(staged, monkeypatch):
     await hub.stop_all()
 
 
+def _prop(ticket_id: str, **extra) -> Ticket:
+    return Ticket(id=ticket_id, kind="asset", title="Pilar", created_by="maestro",
+                  asset=AssetSpec(type="prop", name="SM_Pilar", prompt="pillar", image="ticket:T-001"), **extra)
+
+
+def test_an_asset_that_waits_for_another_ticket_keeps_no_server_up(repo):
+    profile = load_profile(repo)
+    hub = Hub(profile)
+    box = hub.mailbox
+    concept = texture_ticket("T-001")
+    box.create(concept)
+
+    def waiting(**kw) -> bool:
+        return comfy.other_requests_waiting(box, "T-009", profile, **kw)
+
+    def concept_is(state: str, verdict: str = "") -> None:
+        now = box.get("T-001")
+        now.state = state
+        now.verdicts = [{"mode": "asset", "verdict": verdict}] if verdict else []
+        box.save(now)
+
+    concept_is(M.REVIEW)
+    box.create(_prop("T-002"))
+    assert not waiting()                                    # its concept is still being reviewed
+    assert waiting(blocked_too=True)
+    concept_is(M.AWAITING_HUMAN, "REJECT")                  # it will never generate
+    assert not waiting()
+    concept_is(M.AWAITING_HUMAN, "APPROVE")
+    assert waiting()
+
+    # --despues-de: nothing of it starts until what it names is resolved
+    box.create(Ticket(id="T-003", title="antes", kind="research", created_by="maestro"))
+    now = box.get("T-002")
+    now.after = ["T-003"]
+    box.save(now)
+    assert not waiting()
+    before = box.get("T-003")
+    before.state = M.DONE
+    box.save(before)
+    assert waiting()
+
+
+def test_what_starts_from_the_concept_just_made_keeps_the_server_up_unless_it_is_reviewed(repo):
+    profile = load_profile(repo)
+    box = Hub(profile).mailbox
+    concept = texture_ticket("T-001", reviews=False)
+    concept.state = M.AUTHORING
+    box.create(concept)
+    box.create(_prop("T-002"))
+    assert comfy.other_requests_waiting(box, "T-001", profile, made=True)       # it can go on at once
+    assert not comfy.other_requests_waiting(box, "T-001", profile)              # it failed: it never will
+    reviewed = box.get("T-001")
+    reviewed.reviews = texture_ticket().reviews
+    box.save(reviewed)
+    assert not comfy.other_requests_waiting(box, "T-001", profile, made=True)
+
+
+async def test_the_server_stops_while_the_concept_a_queued_prop_waits_for_is_reviewed(staged):
+    hub, scheduler, calls, _ = staged
+    hub.mailbox.create(texture_ticket("T-001"))
+    hub.mailbox.create(_prop("T-002"))
+    scheduler.tick()
+    await run_all(scheduler)
+    assert calls == ["start", "stop"] and gpu.read_lease() is None
+    await scheduler.drain()
+    await hub.stop_all()
+
+
 async def test_when_another_session_asks_for_the_card_comfyui_lets_go_after_the_current_piece(staged):
     hub, scheduler, calls, notes = staged
     hub.mailbox.create(texture_ticket("T-001", reviews=False))

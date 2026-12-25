@@ -7,12 +7,13 @@ import asyncio
 import json
 import time
 import tomllib
+from pathlib import Path
 
 import pytest
 from conftest import deliver_notices, fake_argv
 
 from orq import cli
-from orq.config import PROFILE_TEMPLATE, MaestroSpec, load_profile
+from orq.config import COMPACT_TOKENS, PROFILE_TEMPLATE, MaestroSpec, load_profile
 from orq.core import events as E, pendientes, perfil, rsi
 from orq.core.conversations import PERSON_TURN, ConversationStore, Stretch
 from orq.core.events import Ev
@@ -148,7 +149,11 @@ def test_the_line_leaves_out_what_the_engine_does_not_say(repo):
     ("compact_at = 0.9\ncompact_tokens = 150000", 420_000, ["compact_tokens = 150000"]),
     ("compact_at = 0.3\ncompact_tokens = 150000", 420_000, ["compact_at = 0.3", "compact_tokens = 150000"]),
     ("compact_at = 0.9\ncompact_tokens = 500000", 420_000, []),
-    ("", 990_000, []),                                                              # both off: as before
+    ("", 120_001, ["compact_tokens = 120000"]),                                     # orq's default
+    ("", 120_000, []),
+    ("compact_at = 0.9", 420_000, []),                                              # its own choice: only that one
+    ("compact_reread_tokens = 90000000", 420_000, []),
+    ("compact_tokens = 0", 990_000, []),
     ("compact_at = 0\ncompact_tokens = 0", 990_000, []),
 ])
 async def test_a_maestro_is_compacted_in_a_pause_by_either_key(repo, monkeypatch, keys, tokens, causes):
@@ -189,7 +194,8 @@ async def compactions(repo, monkeypatch, spec: str, tokens: int) -> list[str]:
 def test_the_key_is_in_the_template_validated_and_the_maestros_to_change(repo):
     (repo / "orq.toml").write_text("[project]\nname = \"juego\"\n", encoding="utf-8")
     profile = load_profile(repo)
-    assert profile.maestro_compact_tokens == 0 and "# compact_tokens = 250000" in PROFILE_TEMPLATE
+    assert profile.maestro_compact_tokens == COMPACT_TOKENS == 120_000
+    assert f"# compact_tokens = {COMPACT_TOKENS} " in PROFILE_TEMPLATE and "Encendido con este valor" in PROFILE_TEMPLATE
     for wrong in (-1, "mucho", 1.5, True):
         with pytest.raises(perfil.PerfilError, match="maestro_compact_tokens"):
             perfil.change(profile, perfil.Change("set", "maestro.compact_tokens", wrong, why="una prueba del tope"),
@@ -198,6 +204,29 @@ def test_the_key_is_in_the_template_validated_and_the_maestros_to_change(repo):
     assert not perfil.sensitive(what)
     perfil.change(profile, what, "maestro")
     assert load_profile(repo).maestro_compact_tokens == 200_000
+
+
+@pytest.mark.parametrize("text, compact, warn", [
+    ("", 120_000, 150_000),
+    ("[maestro]\nmust_read = []\n[limits]\nstall_minutes = 5\n", 120_000, 150_000),
+    ("[limits]\ncontext_warn_tokens = 90000\n", 120_000, 90_000),
+    ("[limits]\ncontext_warn_tokens = 0\n", 120_000, 0),
+    # a profile that says how to compact keeps what it had, the warning too
+    ("[maestro]\ncompact_tokens = 250000\n", 250_000, 200_000),
+    ("[maestro]\ncompact_tokens = 0\n", 0, 200_000),
+    ("[maestro]\ncompact_at = 0.3\n", 0, 200_000),
+    ("[maestro]\ncompact_reread_tokens = 9000000\n", 0, 200_000),
+])
+def test_compacting_is_on_by_default_and_a_profile_that_chose_keeps_its_choice(repo, text, compact, warn):
+    (repo / "orq.toml").write_text(text, encoding="utf-8")
+    profile = load_profile(repo)
+    assert (profile.maestro_compact_tokens, profile.limits.context_warn_tokens) == (compact, warn)
+
+
+def test_a_new_project_with_the_template_untouched_compacts(repo):
+    (repo / "orq.toml").write_text(PROFILE_TEMPLATE.format(name="nuevo"), encoding="utf-8")
+    profile = load_profile(repo)
+    assert (profile.maestro_compact_tokens, profile.limits.context_warn_tokens) == (120_000, 150_000)
 
 
 # -- how it is compacted ------------------------------------------------------
@@ -347,7 +376,7 @@ def measured(repo, heavy: int, keys: str = "") -> None:
 
 
 def test_rsi_proposes_compacting_with_the_measured_figures_and_does_not_do_it_itself(repo, capsys):
-    measured(repo, heavy=20)
+    measured(repo, heavy=20, keys="compact_tokens = 0")
     assert cli.main(["rsi", "-C", str(repo)]) == 0
     out = capsys.readouterr().out
     proposal = next(p for p in rsi.known(load_profile(repo)) if p.kind == "compactar")
@@ -356,16 +385,33 @@ def test_rsi_proposes_compacting_with_the_measured_figures_and_does_not_do_it_it
     assert proposal.why.startswith(
         "en C-001, 20 turnos del Maestro leyeron más de 262k tokens por llamada, el doble de lo que leía al empezar "
         "su tramo y no menos de 250k (el que más, 310k); lleva 30 turnos, 18 por avisos, 5.4M tokens leídos y 4.50 $.")
-    assert load_profile(repo).maestro_compact_tokens == 0                       # only proposed
+    assert load_profile(repo).maestro_compact_tokens == 0                       # only proposed: still off
     assert cli.main(["rsi", "aplicar", proposal.id, "-C", str(repo)]) == 0
     assert tomllib.loads((repo / "orq.toml").read_text(encoding="utf-8"))["maestro"]["compact_tokens"] == 262_000
 
 
-@pytest.mark.parametrize("heavy, keys", [(19, ""), (40, "compact_at = 0.3"), (40, "compact_tokens = 300000")])
+@pytest.mark.parametrize("heavy, keys", [(19, "compact_tokens = 0"), (40, ""), (40, "compact_at = 0.3"), (40, "compact_tokens = 300000")])
 def test_rsi_says_nothing_with_too_few_heavy_turns_or_compaction_on(repo, heavy, keys):
     measured(repo, heavy, keys)
     fresh, _ = rsi.analyse(load_profile(repo))
     assert [p for p in fresh if p.kind == "compactar"] == []
+
+
+def test_the_tariff_of_the_cache_is_the_one_of_the_calls_measured():
+    probes = Path(__file__).parent.parent / "sondas" / "2026-11-19"
+    if not probes.is_dir():
+        pytest.skip("la copia pública no trae las sondas")
+    bills = [json.loads((probes / "claude-json-schema.json").read_text(encoding="utf-8"))]
+    for line in (probes / "claude-stream-haiku.ndjson").read_text(encoding="utf-8").splitlines():
+        if '"total_cost_usd"' in line:
+            bills.append(json.loads(line))
+    assert len(bills) == 2
+    for bill in bills:
+        use = bill["usage"]
+        assert use["cache_creation"]["ephemeral_1h_input_tokens"] == use["cache_creation_input_tokens"] > 0
+        weighed = (use["input_tokens"] + use["cache_read_input_tokens"] * rsi.CACHE_READ
+                   + use["cache_creation_input_tokens"] * rsi.CACHE_WRITE + use["output_tokens"] * rsi.ANSWERED)
+        assert weighed * 0.1 / 1_000_000 == pytest.approx(bill["total_cost_usd"], rel=1e-9)    # 0,10 USD per million
 
 
 # -- the use by who opened the turn (T-105) -----------------------------------
@@ -447,7 +493,7 @@ async def test_a_maestro_is_compacted_by_what_it_reread_since_the_last_time(repo
 
 
 async def test_with_the_key_off_what_it_reread_compacts_nothing(repo, monkeypatch, heard):
-    scheduler, maestro, notes = await spender(repo, monkeypatch, keys="")
+    scheduler, maestro, notes = await spender(repo, monkeypatch, keys="compact_tokens = 0")
     assert scheduler.hub.profile.maestro_compact_reread_tokens == 0
     maestro.stretch.read_tokens = 900_000_000
     await pause(scheduler)
@@ -560,7 +606,8 @@ def test_the_reread_key_is_validated_and_the_maestros_to_change(repo):
     assert not perfil.sensitive(perfil.Change("set", "maestro.compact_reread_tokens", 9_000_000, why="relee mucho"))
 
 
-def rereading(repo, *, turns: int = 89, start: int = 60_000, now: int = 146_000, keys: str = "") -> None:
+def rereading(repo, *, turns: int = 89, start: int = 60_000, now: int = 146_000,
+              keys: str = "compact_tokens = 0") -> None:
     """A Claude Maestro that reads ``now`` tokens a turn, in one call, and read ``start`` when its session began."""
     (repo / "orq.toml").write_text(f"[project]\nname = \"juego\"\n[maestro]\n{keys}\n", encoding="utf-8")
     store = ConversationStore(load_profile(repo).state_dir / "conversations")
@@ -583,8 +630,8 @@ def test_rsi_proposes_compacting_a_maestro_of_146k_after_89_turns(repo):
     assert "lleva 89 turnos desde la última compactación" in proposal.why
     assert "ha releído 13,0 M tokens, 146 k por turno" in proposal.why and "al empezar leía 60 k" in proposal.why
     # 45 % less per call: 5,9 M at the tariff of the cache, less the compaction, at what this Maestro's tokens cost
-    # (587.400 - 139.600 of 1.771.100 weighed tokens, of 8,90 USD)
-    assert "releería unos 5,9 M menos, unos 2,25 USD descontado lo que cuesta compactar" in proposal.why
+    # (587.400 - 199.600 of 1.904.600 weighed tokens, of 8,90 USD)
+    assert "releería unos 5,9 M menos, unos 1,81 USD descontado lo que cuesta compactar" in proposal.why
     assert not proposal.person
     rsi.propose(load_profile(repo), fresh)
     assert rsi.compact_proposals(load_profile(repo)) == []                       # asked once
@@ -596,6 +643,7 @@ def test_rsi_proposes_compacting_a_maestro_of_146k_after_89_turns(repo):
     {"turns": 59},                              # too soon
     {"start": 140_000},                         # a clean session would read as much
     {"keys": "compact_reread_tokens = 20000000"},
+    {"keys": ""},                               # orq's default by size is on, and this key would turn it off
 ])
 def test_rsi_does_not_propose_it_when_it_would_not_pay(repo, case):
     rereading(repo, **case)

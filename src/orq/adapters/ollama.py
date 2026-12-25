@@ -20,7 +20,7 @@ import urllib.request
 
 from ..core.events import Ev
 from .base import MODE_MAESTRO, MODE_READONLY, READ_TOOLS, WRITE_TOOLS, RunSpec
-from .claude import _SCRUB, LOCK_RUN, MAESTRO_ALLOWED, ClaudeAdapter, ClaudeParser
+from .claude import _SCRUB, LOCK_RUN, MAESTRO_ALLOWED, ClaudeAdapter, ClaudeParser, refuse_settings, unasked_rules
 
 DEFAULT_URL = "http://localhost:11434"
 #: a local model has a small window and no use for subagents: the Maestro gets the plain list
@@ -143,11 +143,13 @@ class OllamaAdapter(ClaudeAdapter):
                 argv += ["--allowedTools", *spec.allowed_tools]
         elif spec.mode == MODE_MAESTRO:
             argv += ["--permission-mode", "dontAsk", "--tools", ",".join(LOCAL_MAESTRO_TOOLS)]
-            argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools, "--disallowedTools", *LOCK_RUN]
+            argv += ["--allowedTools", *unasked_rules([*MAESTRO_ALLOWED, *spec.allowed_tools]), "--disallowedTools", *LOCK_RUN]
+            argv += refuse_settings([*MAESTRO_ALLOWED, *spec.allowed_tools])
         else:
             argv += ["--permission-mode", "acceptEdits", "--tools", ",".join(WRITE_TOOLS)]
             if spec.allowed_tools:
-                argv += ["--allowedTools", *spec.allowed_tools]
+                argv += ["--allowedTools", *unasked_rules(spec.allowed_tools)]
+            argv += refuse_settings(spec.allowed_tools)             # nobody answers here: what writes a file is refused
 
         if spec.max_turns:
             argv += ["--max-turns", str(spec.max_turns)]

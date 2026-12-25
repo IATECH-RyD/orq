@@ -23,6 +23,7 @@ from orq.core import deliveries, events as E, models as M
 from orq.core.events import Ev
 from orq.core.hub import Hub
 from orq.core.models import AgentReq, Decision, Ticket
+from orq.ordenes import remoto
 from orq.rc import qr, seal
 from orq.rc.bridge import Bridge, slim, ticket_actions
 from orq.rc.devices import Book, Gate, Refused, auth_hash, b64u, derive, signature, unb64u
@@ -472,6 +473,54 @@ async def test_answering_a_permission_that_ran_out_says_so(repo):
     assert not result["ok"] and "ya estaba contestada" in result["error"]
 
 
+async def test_answering_a_plan_that_ran_out_says_so(repo):
+    from orq.core import slash
+    from orq.core.runner import MODE_AUTHOR, RunSpec
+
+    bridge, wire, _ = bridge_for(repo)
+    dev, key, _ = paired_phone()
+    hub = bridge.hub
+    hub.permissions.wait_s = 0                  # its agent gives up at once, as when the time it had is over
+    spec = RunSpec(agent_id="maestro", engine="claude", model="opus", cwd=repo, role="maestro",
+                   mode=MODE_AUTHOR, ask_host=True)
+    assert (await hub.permissions.ask(spec, {"tool_name": "ExitPlanMode", "input": {"plan": "1. Leer"}}))["behavior"] == "deny"
+    late = hub.decisions.list()[0]
+    assert late.kind == "plan"
+    n = int(time.time() * 1000)
+    result = await give(bridge, wire, dev, key, {"op": "decision.answer", "id": late.id, "answer": slash.APPROVE}, n)
+    assert not result["ok"] and result["error"] == f"El plan {late.id} caducó antes de recibir tu respuesta."
+    assert hub.decisions.get(late.id).answer == "sin respuesta"
+
+    # a plan the person did answer is still told as answered
+    hub.decisions.save(Decision(id="D-050", question="x", options=[slash.APPROVE, slash.KEEP_PLANNING], kind="plan",
+                                state="applied", answer=slash.APPROVE))
+    result = await give(bridge, wire, dev, key, {"op": "decision.answer", "id": "D-050", "answer": slash.APPROVE}, n + 1)
+    assert not result["ok"] and "ya estaba contestada" in result["error"]
+
+
+def test_a_relocated_citation_travels_with_the_line_the_reviewer_gave(repo):
+    from orq.core import deliveries
+    from orq.rc.bridge import review_rounds
+
+    folder = deliveries.folder(repo) / "T-001"
+    folder.mkdir(parents=True)
+    report = folder / "T-001-revisor-r0.md"
+    report.write_text("informe", encoding="utf-8")
+    moved = {"severity": "major", "file": "a.py", "line": 20, "line_given": 3, "problem": "p", "citation": "ok"}
+    stayed = {"severity": "minor", "file": "a.py", "line": 8, "problem": "q", "citation": "ok"}
+    said = {"severity": "major", "file": "a.py", "line": 3, "line_given": 99, "problem": "r"}    # the reviewer's own words
+    ticket = Ticket(id="T-001", title="x", verdicts=[{"round": 0, "verdict": "REQUEST_CHANGES", "report": str(report)}])
+
+    report.with_suffix(".json").write_text(json.dumps({"verdict": {"findings": [said]}, "checked": [moved, stayed]}),
+                                           encoding="utf-8")
+    first, second = review_rounds(ticket, repo)[0]["findings"]
+    assert (first["line"], first["line_given"]) == (20, 3)
+    assert "line_given" not in second
+
+    report.with_suffix(".json").write_text(json.dumps({"verdict": {"findings": [said]}}), encoding="utf-8")
+    assert "line_given" not in review_rounds(ticket, repo)[0]["findings"][0]       # orq did not check it: not its note
+
+
 async def test_orders_do_what_the_terminal_does_and_nothing_else(repo):
     bridge, wire, host = bridge_for(repo)
     dev, key, _ = paired_phone()
@@ -884,7 +933,7 @@ def test_pairing_and_revoking_from_the_command_line(repo, relay, capsys, monkeyp
         if pending:
             relay.paired = [{"id": pending[0]["id"], "name": "Android · Chrome", "at": time.time()}]
 
-    monkeypatch.setattr(cli.time, "sleep", phone_arrives)
+    monkeypatch.setattr(remoto.time, "sleep", phone_arrives)
     assert cli.main(["rc", "pair", "-C", str(repo)]) == 0
     out = capsys.readouterr().out
     assert "#pair=" in out and "▀" in out and "Emparejado: Android · Chrome." in out
@@ -903,8 +952,8 @@ def test_pairing_and_revoking_from_the_command_line(repo, relay, capsys, monkeyp
     # a code nobody opens leaves nothing behind
     relay.paired = []
     clock = iter(range(0, 100000, 400))
-    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(cli.time, "time", lambda: 1_764_300_000 + next(clock))
+    monkeypatch.setattr(remoto.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(remoto.time, "time", lambda: 1_764_300_000 + next(clock))
     assert cli.main(["rc", "pair", "-C", str(repo)]) == 1
     assert Book.load().devices == []
 

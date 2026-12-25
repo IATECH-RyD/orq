@@ -222,6 +222,15 @@ async def test_an_exam_is_given_once_blind_and_graded_when_its_verdict_comes(con
     assert "## Exámenes sembrados" in ev.render(result)
 
 
+def test_an_exam_gives_its_reviewer_the_profiles_minutes_per_turn(con_codigo):
+    profile = load_profile(con_codigo)
+    EX.seed(profile, [], n=1)
+    profile.limits.turn_timeout_min = 300
+    [ticket] = EX.give(profile, box_of(con_codigo), "agy:gemini-4-neon@low")
+    assert [r.timeout_min for r in ticket.reviews] == [300]
+    assert [r.timeout_min for r in box_of(con_codigo).get(ticket.id).reviews] == [300]
+
+
 def test_grading_needs_the_right_file_and_a_line_close_by():
     exam = {"id": "E-001", "file": "src/reglas.py", "line": 10, "kind": "comparacion"}
 

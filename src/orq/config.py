@@ -109,9 +109,23 @@ class GateSpec(BaseModel):
     #: reuse_gates``, core/reuso.py). Unset: yes, unless it declares ``locks`` or ``needs`` (a gate that needs Unity
     #: or a device depends on something outside the tree, which the same tree does not make the same)
     reusable: bool | None = None
+    #: whether it counts for ``[limits] max_heavy_gates``. Unset: what it usually takes says it (core/compuertas.py
+    #: ``heavy``); say it for one that only runs when integrating, whose time is not measured
+    heavy: bool | None = None
 
     def may_reuse(self) -> bool:
         return self.reusable if self.reusable is not None else not (self.locks or self.needs)
+
+
+#: ``[maestro] compact_tokens`` where the profile names none of the three keys that compact. Compacting costs one read
+#: of the context, the summary, and writing to the cache what the session starts again with (at twice the input);
+#: from here down to 30-50 k that is paid back in some 10-20 calls (core/rsi.py has the tariff). Lower, a session that
+#: starts by reading a lot would be compacted again and again
+COMPACT_TOKENS = 120_000
+#: ``[limits] context_warn_tokens`` with that default on: past it, the Maestro should have been compacted and was not
+WARN_TOKENS_COMPACTING = 150_000
+#: ``[maestro] notice_max_wait_min``
+NOTICE_MAX_WAIT_MIN = 120
 
 
 class Limits(BaseModel):
@@ -135,7 +149,8 @@ class Limits(BaseModel):
     context_warn_at: float = 0.70
     #: share at which orq hands the conversation over to a clean session, where the CLI will not do it itself
     context_compact_at: float = 0.85
-    #: the same warning by size, for models whose window is so large that a share says little; 0 turns it off
+    #: the same warning by size, for models whose window is so large that a share says little; 0 turns it off. A profile
+    #: that names neither this nor how to compact gets ``WARN_TOKENS_COMPACTING``
     context_warn_tokens: int = 200_000
     #: what one ticket may spend before the person decides whether it goes on: dollars and tokens; 0: no limit
     ticket_budget_usd: float = 0.0
@@ -167,6 +182,14 @@ class Limits(BaseModel):
     #: after a gate fails, the ones left are run too, so that the author gets every failure at once, when they take no
     #: locks, have no ``needs`` and their ``timeout_min`` is not above these minutes; 0 = stop at the first failure
     gate_after_fail_max_min: float = Field(default=10, ge=0)
+    #: heavy gates running at once on the computer, counting those of every session and project (core/compuertas.py);
+    #: each project obeys its own number. 0 = no limit
+    max_heavy_gates: int = Field(default=2, ge=0)
+    #: a gate is heavy when it usually takes more than these minutes, unless its ``heavy`` says otherwise; 0 = only
+    #: those that say it
+    heavy_gate_min: float = Field(default=2, ge=0, allow_inf_nan=False)
+    #: the processes of a gate run below the normal priority of the system, for the computer to stay usable
+    gate_low_priority: bool = True
 
     #: the minutes a turn of an agent may take, for the agents of a new ticket (``--timeout-min`` wins); a ticket
     #: already created is changed with ``orq ticket tiempo``
@@ -218,6 +241,8 @@ class ContextSpec(BaseModel):
 
     Paths are relative to the project. Only what a ticket's agent needs reaches it: ``always`` goes
     to everyone, the rest by what the agent does, by its role name and by the files it works on.
+    An entry may be a part of a file, as in ``--context``: ``ruta#sección`` or ``ruta:10-20``. What
+    cannot be given is said when a ticket is created and when it is launched, not when the profile loads.
     """
 
     always: list[str] = Field(default_factory=list)
@@ -228,6 +253,10 @@ class ContextSpec(BaseModel):
     roles: dict[str, list[str]] = Field(default_factory=dict)
     #: glob of project files -> files to read when the ticket touches them
     paths: dict[str, list[str]] = Field(default_factory=dict)
+    #: documents that map the project (a table row or a heading per file): an author gets, whether or not another list
+    #: names them, their introduction and what names the files of its ticket, and the rest to consult; whole when
+    #: nothing does. Reviewers and research get them as the other lists say, whole (core/context.py, ``map_for``)
+    maps: list[str] = Field(default_factory=list)
     #: estimated size of a brief plus its reading list above which orq warns
     warn_tokens: int = 25_000
 
@@ -533,11 +562,15 @@ class Profile(BaseModel):
     #: session with a summary), while it is free, tickets running or not (a long session re-reads its whole context on
     #: every call); 0: only when its CLI or orq's limit requires it
     maestro_compact_at: float = 0.0
-    #: ``[maestro] compact_tokens``: the same, by size: once its last call read more than this many tokens; 0: off
-    maestro_compact_tokens: int = Field(default=0, ge=0, strict=True)
+    #: ``[maestro] compact_tokens``: the same, by size: once its last call read more than this many tokens; 0: off.
+    #: The default is for a profile that names none of the three keys: one that does keeps what it chose
+    maestro_compact_tokens: int = Field(default=COMPACT_TOKENS, ge=0, strict=True)
     #: ``[maestro] compact_reread_tokens``: the same, by what it has spent: once it has read more than this many tokens
     #: over all its calls (cache included) since it was last compacted. Any of the three is enough; 0: off
     maestro_compact_reread_tokens: int = Field(default=0, ge=0, strict=True)
+    #: ``[maestro] notice_max_wait_min``: the longest a notice that asks nothing of the Maestro waits for company when no
+    #: ticket is at work (core/avisos.py); never without end, or it could be forgotten
+    maestro_notice_max_wait_min: float = Field(default=NOTICE_MAX_WAIT_MIN, ge=1, le=7 * 24 * 60)
     #: ``[maestro] answer_permissions``: the Maestro may answer the agents' permission requests (core/maestro_permits.py)
     maestro_answers_permissions: bool = False
     #: extra tool permissions for agents that write (Claude ``--allowedTools`` syntax)
@@ -855,7 +888,6 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
         "maestro_must_read": maestro.get("must_read", []),
         "maestro_answers_permissions": bool(maestro.get("answer_permissions", False)),
         "maestro_compact_at": float(maestro.get("compact_at", 0.0) or 0.0),
-        "maestro_compact_tokens": maestro.get("compact_tokens", 0),
         "maestro_compact_reread_tokens": maestro.get("compact_reread_tokens", 0),
         "author_allowed_tools": agents.get("author_allowed_tools", []),
         "extra_tools": agents.get("extra_tools", []),
@@ -883,6 +915,12 @@ def _profile_from_raw(raw: dict, root: Path, source: str, base: dict) -> Profile
     if isinstance(data["locks_per_launch"], list):      # one of the project's locks too, without saying it twice
         known = {str(n).strip().lower() for n in data["locks"]}
         data["locks"] += [n for n in data["locks_per_launch"] if str(n).strip().lower() not in known]
+    if any(key in maestro for key in ("compact_at", "compact_tokens", "compact_reread_tokens")):
+        data["maestro_compact_tokens"] = maestro.get("compact_tokens", 0)
+    else:                                   # orq's default compacts it: the warning by size goes with it
+        limits.setdefault("context_warn_tokens", WARN_TOKENS_COMPACTING)
+    if "notice_max_wait_min" in maestro:
+        data["maestro_notice_max_wait_min"] = maestro["notice_max_wait_min"]
     lab_table.declare(data["labs"])
     if "never_read" in project:
         data["never_read"] = list(DEFAULT_NEVER_READ) + [p for p in project["never_read"] if p not in DEFAULT_NEVER_READ]
@@ -978,15 +1016,21 @@ name = "{name}"
 
 [maestro]
 # default   = "claude:opus@high"     # motor:modelo@esfuerzo para la primera vez; despues orq recuerda el ultimo que usaste
-# must_read = ["CONTRIBUTING.md"]    # lo que el Maestro lee antes de empezar
+# must_read = ["CONTRIBUTING.md"]    # lo que el Maestro lee antes de empezar; admite "ruta#seccion" y "ruta:10-20"
 # compact_at = 0.3                   # pasado este trozo de su ventana, y con el Maestro libre, se compacta: Claude Code
 #                                    # su propia sesión; los demás siguen en una limpia con un resumen
-# compact_tokens = 250000            # lo mismo por tamaño: cuando su última llamada leyó más que estos tokens (mejor que
-#                                    # compact_at con ventanas enormes); basta una de las tres; 0 = apagado. Ponlo en al
-#                                    # menos el doble de lo que lee al empezar una sesión
+# compact_tokens = 120000            # lo mismo por tamaño: cuando su última llamada leyó más que estos tokens (mejor que
+#                                    # compact_at con ventanas enormes). Encendido con este valor si no pones ninguna de
+#                                    # las tres claves de compactar; si pones otra, esta queda apagada salvo que la
+#                                    # escribas también, y entonces basta una. 0 = apagado. Cada llamada relee todo el
+#                                    # contexto, y compactar se paga en unas 10-20 llamadas. Ponlo en al menos el doble
+#                                    # de lo que lee al empezar una sesión: si no, compacta una y otra vez
 # compact_reread_tokens = 10000000   # lo mismo por gasto: cuando lo releído en todas sus llamadas (con caché) desde la
 #                                    # última compactación pasa de estos tokens; 0 = apagado. Al compactar pierde
 #                                    # detalle: ponlo en lo que lee en unos 60 turnos (orq rsi lo propone con tus cifras)
+# notice_max_wait_min = 120          # lo que no le pide nada (un cerrojo libre, propuestas de orq rsi, un ticket integrado que
+#                                    # nadie espera) no le abre un turno mientras haya tickets en marcha: viaja con el
+#                                    # siguiente aviso urgente o tu mensaje. Sin nadie trabajando, sale a estos minutos
 # answer_permissions = true          # el Maestro puede contestar los permisos que piden los agentes (nunca la red,
 #                                    # instalar, push, fuera de la carpeta del ticket, ajustes ni claves)
 
@@ -997,12 +1041,16 @@ name = "{name}"
 # all_tools = true                   # todas las del CLI, como antes (unos 17 000 tokens mas por agente)
 # mcp = "project"                    # servidores MCP de un autor: "project" (.mcp.json), "all" (los tuyos) o "none"
 
-# Que lee cada agente antes de empezar. Rutas relativas al proyecto; solo llega lo que toca.
+# Que lee cada agente antes de empezar. Rutas relativas al proyecto; solo llega lo que toca. Cada entrada puede ser una
+# parte de un archivo: "docs/guia.md#Instalar" (el texto de un encabezado) o "docs/guia.md:10-20" (lineas).
 [context]
 # always   = ["AGENTS.md"]                    # todos
 # author   = ["docs/como-compilar.md"]        # quien escribe
 # reviewer = ["docs/criterios-revision.md"]   # quien revisa
 # research = []
+# maps     = ["docs/arquitectura.md"]         # mapa del proyecto (una fila de tabla o un encabezado por archivo): cada
+#                                             # autor recibe solo lo que nombra los archivos de su ticket, y el resto
+#                                             # para consultar; si nada coincide, entero
 # warn_tokens = 25000                         # aviso si el encargo y su lectura pesan mas que esto
 # [context.roles]
 # auditor = ["docs/seguridad.md"]             # por nombre de rol
@@ -1033,6 +1081,8 @@ stall_minutes = 10
 # stop_at = 0.85                     # deja de lanzar a un laboratorio al llegar a esta parte de su cuota
 # stop_at_engine = {{ claude = 1.0 }}  # ... salvo a este motor, que puede gastarla entera
 # context_warn_at = 0.70             # aviso cuando el Maestro llena esta parte de su contexto
+# context_warn_tokens = 150000       # lo mismo por tamaño, en tokens por llamada; 0 = apagado. Sin ponerlo: 150000 con la
+#                                    # compactación por defecto, y 200000 si eliges tú cómo compactar
 # context_compact_at = 0.85          # relevo automatico a una sesion limpia (modelos que no compactan solos)
 # context_windows = {{ "gemini-4-neon" = 1000000 }}   # ventana de los modelos cuya CLI no la dice (agy)
 # context_compact_tokens = 500000    # sin ventana conocida: relevo al leer tantos tokens por llamada
@@ -1050,6 +1100,11 @@ stall_minutes = 10
 # gate_after_fail_max_min = 10       # tras fallar una compuerta corren tambien las que quedan con timeout_min hasta estos
 #                                    # minutos, sin locks ni needs: el autor recibe todos los fallos juntos. 0: para en la
 #                                    # primera. Ojo: sin timeout_min una compuerta tiene 60, y no correria
+# max_heavy_gates = 2                # compuertas pesadas a la vez en todo el ordenador, entre todas las sesiones y
+#                                    # proyectos; las demas esperan turno, y las de integracion van antes. 0: sin tope
+# heavy_gate_min = 2                 # pesada: la que suele tardar mas de estos minutos, o la que pone heavy = true.
+#                                    # 0: solo las que lo ponen
+# gate_low_priority = true           # las compuertas corren con prioridad baja, para que el ordenador siga respondiendo
 # turn_timeout_min = 120             # minutos que puede durar un turno de cada agente (autor y revisores) de un ticket
 #                                    # nuevo; --timeout-min al crearlo manda, y orq ticket tiempo cambia uno ya creado
 # ticket_budget_usd = 15             # lo que puede gastar un ticket antes de que decidas si sigue (--budget)
@@ -1075,6 +1130,8 @@ stall_minutes = 10
 # locks = ["unity"]                  # cerrojos que toma mientras corre, y solo si corre (una que abre el editor)
 # reusable = false                   # con [integrate] reuse_gates: si su paso vale por otro sobre el mismo contenido
 #                                    # (por defecto si, salvo las que declaran locks o needs)
+# heavy = true                       # cuenta para [limits] max_heavy_gates. Sin ponerlo lo dice lo que suele tardar en
+#                                    # los tickets; ponlo en una que solo corre al integrar. false: nunca cuenta
 
 # Cerrojos por lanzamiento: el ticket que los nombra con --lock no los retiene mientras trabaja. Los toma cada orden que
 # los usa, solo mientras corre: el autor la envuelve en «orq lock run --name unity -- <orden>», y una compuerta o un paso

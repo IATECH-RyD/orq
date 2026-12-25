@@ -7,17 +7,17 @@ import shutil
 
 import pytest
 
-from orq import cli
 from orq.config import load_profile
 from orq.core import catalog
 from orq.core.hub import Hub
 from orq.core.quota import POOL_ANTHROPIC, Pool, Window
+from orq.ordenes import estado
 
 
 def test_without_a_choice_the_profile_says_and_the_defaults_stay(repo):
     profile = load_profile(repo)
     assert profile.agents_per_lab() == 2 and profile.stop_for("claude") == 0.85 and profile.stop_for("codex") == 0.85
-    assert profile.session_limits() == {} and cli.session_limit_lines(profile) == []
+    assert profile.session_limits() == {} and estado.session_limit_lines(profile) == []
 
 
 def test_what_the_session_chose_wins_over_the_profile(repo):
@@ -33,12 +33,12 @@ def test_what_the_session_chose_wins_over_the_profile(repo):
     profile.save_session_limits(stop_at={"claude": 0.6})
     assert profile.stop_for("claude") == 0.6 and profile.stop_for("agy") == 0.9 and profile.agents_per_lab() == 5
     assert profile.load_session()["stop_at_engine"] == {"agy": 0.9, "claude": 0.6}
-    assert cli.session_limit_lines(profile) == ["Límites de esta sesión:",
+    assert estado.session_limit_lines(profile) == ["Límites de esta sesión:",
                                                 "  agentes por laboratorio: 5 (elegido en la sesión)",
                                                 "  cuota de Antigravity (Gemini, y Claude/GPT por agy): hasta el 90 % (elegido en la sesión)",
                                                 "  cuota de Claude Code: hasta el 60 % (elegido en la sesión)"]
     profile.save_session_limits(stop_at={"claude": 1.0})
-    assert "  cuota de Claude Code: sin límite (elegido en la sesión)" in cli.session_limit_lines(profile)
+    assert "  cuota de Claude Code: sin límite (elegido en la sesión)" in estado.session_limit_lines(profile)
 
 
 @pytest.mark.parametrize("agents, stop_at", [

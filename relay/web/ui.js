@@ -183,6 +183,21 @@ export function sectionTitle(text, aside) {
   return h('div', { class: 'sec' }, h('h2', { class: 'sec-t', text }), aside ? h('span', { class: 'sec-a' }, aside) : null);
 }
 
+// -- an order that takes long ---------------------------------------------
+
+/** An order that outlasted the app's wait (net.js) may still be running: it is not said to have failed.
+ *  `where`: whose state will tell how it ends. */
+export function orderError(err, where) {
+  if (err && err.code === 'timeout') {
+    toast(`La orden sigue en curso: el ordenador aún no ha contestado. El resultado llegará por el estado de ${where}.`, { ms: 9000 });
+  } else toast(err.message, { kind: 'error' });
+}
+
+/** The `late` of such an order (`net.order`): a refusal that arrives afterwards, which no state would tell. */
+export function lateRefusal(where) {
+  return (err) => toast(`${where}: ${err.message.replace(/\s*Para integrarlo igualmente:.*$/s, '')}`, { kind: 'error', ms: 12000 });
+}
+
 // -- toasts --------------------------------------------------------------
 
 /** A short message at the bottom. `kind`: info | ok | error. `action`: {label, run}. */

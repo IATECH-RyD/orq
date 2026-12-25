@@ -92,7 +92,8 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
   let sessionReady = null;   // promise of the cookie session
   let saveTimer = 0;
   const pending = new Map(); // n -> {resolve, reject, timer}
-  let house = null;          // what opens with the house key (seal.house), once the relay handed its wrap
+  const overdue = new Map(); // n -> late: orders no longer waited for, whose "no" is still to be said
+  let house = null;         // what opens with the house key (seal.house), once the relay handed its wrap
   let pass = '';             // having gone through the door, for as long as the relay said
   let doorFrame = null;      // the relay's challenge, while it waits for the proof
   // the relay's name and this device's door keys, as the last challenge listed them: the fingerprint asked again
@@ -497,13 +498,18 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
         break;
       case 'result': {
         const waiting = pending.get(m.n);
-        if (!waiting) break;
+        if (!waiting) {
+          // no longer waited for: a "yes" shows in the state of the session, a "no" is only here
+          const late = overdue.get(m.n);
+          if (!late) break;
+          overdue.delete(m.n);
+          if (!m.ok) late(refusal(m, sealed));
+          break;
+        }
         pending.delete(m.n);
         clearTimeout(waiting.timer);
         if (m.ok) waiting.resolve(m);
-        else if (sealed) waiting.reject(new OrderError(typeof m.error === 'string' && m.error ? m.error : 'El ordenador rechazó la orden.', 'rejected', m));
-        // a "no" in the clear is the relay's (the computer is not there): its words never offer a second, stronger order
-        else waiting.reject(new OrderError(typeof m.error === 'string' && m.error ? m.error.slice(0, 300) : 'La orden no llegó al ordenador.', 'relay'));
+        else waiting.reject(refusal(m, sealed));
         break;
       }
       case 'woke': {
@@ -578,8 +584,18 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
 
   // -- orders ------------------------------------------------------------
 
-  /** Send a signed order. Resolves with the PC's `result`; rejects with its `error` text. */
-  async function order(body, { timeout = ORDER_TIMEOUT_MS } = {}) {
+  /** What a `result` that says no rejects with. */
+  function refusal(m, sealed) {
+    if (sealed) return new OrderError(typeof m.error === 'string' && m.error ? m.error : 'El ordenador rechazó la orden.', 'rejected', m);
+    // a "no" in the clear is the relay's (the computer is not there): its words never offer a second, stronger order
+    return new OrderError(typeof m.error === 'string' && m.error ? m.error.slice(0, 300) : 'La orden no llegó al ordenador.', 'relay');
+  }
+
+  /**
+   * Send a signed order. Resolves with the PC's `result`; rejects with its `error` text. One that outlasts `timeout`
+   * rejects with code `timeout` and may still be running: `late` is then told if it ends up refused.
+   */
+  async function order(body, { timeout = ORDER_TIMEOUT_MS, late = null } = {}) {
     if (S.link !== 'open' || !ws) throw new OrderError('Sin conexión con el relé.', 'link');
     if (!online()) throw new OrderError('El ordenador no está conectado.', 'offline');
     const sid = S.sid;
@@ -592,6 +608,7 @@ export function createNet({ creds, pairing = false, preferSid = '' }) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.delete(n);
+        if (late) overdue.set(n, late);
         reject(new OrderError('El ordenador no contestó a tiempo.', 'timeout'));
       }, timeout);
       pending.set(n, { resolve, reject, timer });

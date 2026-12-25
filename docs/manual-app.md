@@ -129,7 +129,7 @@ despierta. Desde suspensión también funciona, y ahí orq ya estaba abierto.
   Lo ves en la conversación. Al pedir **Integrar**, el ticket sale de aquí y queda «POR INTEGRAR»
   hasta que orq lo fusiona (puede esperar su turno o el cerrojo de Unity); mientras tanto no se puede
   aprobar, porque eso lo cerraría sin integrar.
-  «Aprobar sin integrar» cierra lo que no tiene nada que integrar (un informe, algo ya integrado). Con
+  «Aprobar» cierra lo que no tiene nada que integrar (un informe, algo ya integrado). Con
   trabajo sin integrar, el ticket queda aprobado pero sigue aquí, y orq te dice cómo integrarlo; si está
   escalado, no lo aprueba: se integra tal como está o se cancela (su rama se conserva).
   - **Te toca**, arriba, solo por debajo de los permisos pendientes: lo que el Maestro te dejó por hacer a ti (probar algo en el móvil,
@@ -332,7 +332,7 @@ contestar permisos, por ejemplo de noche. Se enciende en «Te esperan» → «Pi
   a su agente le faltó un permiso, si el informe ya responde lo que se pidió y lo bloqueado era secundario
   (`orq ticket aceptar`). Deja el motivo en el historial del ticket («cerrado por el Maestro: …») y te
   llega como cualquier cambio de estado. Con el piloto apagado ese ticket te espera en «Te esperan» →
-  «Fallos y atascos»: lo cierras con «⋯» → «Aprobar sin integrar», o le pasas el permiso;
+  «Fallos y atascos»: lo cierras con «⋯» → «Aprobar», o le pasas el permiso;
 - aprobar, integrar, borrar, hacer push y encender el piloto siguen siendo solo tuyos.
 
 Un informe que se entrega pero deja algo secundario sin comprobar ya no se para: queda HECHO y su ficha

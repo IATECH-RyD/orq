@@ -419,7 +419,7 @@ class AgentRun:
         try:
             left = locks.end_turn(self._lock_project, self.spec.ticket_id, self.spec.agent_id)
         except Exception:
-            return                      # it ends by its own time (cli.AGENT_LOCK_MIN)
+            return                      # it ends by its own time (ordenes.cerrojos.AGENT_LOCK_MIN)
         if left:
             self._emit(Ev(E.STATUS, f"el agente acabó sin devolver {', '.join(left)}: orq lo devuelve", {"locks": left}))
 

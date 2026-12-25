@@ -21,18 +21,25 @@ stay denied by the adapters and by ``orq`` itself, whatever is answered here.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import lanzamiento
 from ..adapters.base import MODE_MAESTRO, RunSpec
-from .context import PERMISSION_MARK
-from .mailbox import DecisionStore, MailboxError, atomic_write_text
-from .models import Decision
+
+# agy's hook (core/agy_hook.py) starts a Python process per tool call and imports this module: what brings pydantic
+# or asyncio (the mailbox, the models) is imported inside the functions that use it, so a call that is
+# decided without asking does not pay for it.
+if TYPE_CHECKING:
+    from .mailbox import DecisionStore
+
+#: how an agent says it cannot go on without a permission it does not have (asked for by core/context.py, read by
+#: core/scheduler.py); here and not there because context.py brings the whole configuration
+PERMISSION_MARK = "BLOQUEADO POR PERMISO:"
 
 ALLOW = "Permitir"
 ALWAYS = "Permitir siempre en este proyecto"
@@ -122,6 +129,11 @@ def rule_for(tool: str, data: dict, cwd: Path | None = None, roots: list[Path] |
                 command = plain[0]
         if _CHAIN.search(command) or not one_command(command, tool):
             return None                     # a chain is allowed once, never as a rule
+        if writes(command, tool):
+            return None                     # the rule would not cover it: see ``Permissions.allowed``
+        call = next(iter(_git_calls(command)), None)
+        if call and call[0] in _READ_GIT and not reads_git(command, tool, [*(roots or []), *([cwd] if cwd else [])]):
+            return None                     # nor `git branch*` a `git branch -D x`
         head = _shell_head(command)
         return f"{tool}({head}*)" if head else None
     if tool in ("Edit", "Write", "NotebookEdit", "Read"):
@@ -163,11 +175,23 @@ def matches(rule: str, tool: str, data: dict, split: bool = False) -> bool:
 #: what splits a chain; a command substitution, a backtick or a here-document makes it unreadable: no rule
 _SEPARATORS = ("&&", "||", ";", "|")
 _OPAQUE = re.compile(r"\$\(|`|<<")
-_CD = re.compile(r"^(?:cd|chdir|set-location|sl|pushd)(?:\s+/d)?\s+(.+)$", re.IGNORECASE)
-_GIT_C = re.compile(r"""^(git(?:\.exe)?)\s+-C\s+("[^"]*"|'[^']*'|\S+)\s+(.*)$""", re.IGNORECASE)
+_CD = re.compile(r"^(cd|chdir|set-location|sl|push-location|pushd|pop-location|popd)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+#: `-C` only in capitals: `git -c core.pager=x log` runs `x`, it does not name a folder
+_GIT_C = re.compile(r"""^((?i:git(?:\.exe)?))\s+-C\s+("[^"]*"|'[^']*'|\S+)\s+(.*)$""")
+#: the one argument of a `cd`, with PowerShell's name for it or not
+_CD_ARG = re.compile(r"""(?:(-(?:path|literalpath))(?:\s*:\s*|\s+))?("[^"]*"|'[^']*'|[^\s"']+)""", re.IGNORECASE)
+#: a redirection of a `cd` that writes nothing: it says nothing of where it goes
+#: (in PowerShell `/dev/null` is a file, `C:\dev\null`: there only `$null` and `nul` are nowhere)
+_CD_QUIET = {shell: re.compile(rf"(?:^|\s+)(?:\d?>{{1,2}}\s*(?:{null})|\d>&\d)(?=\s|$)", re.IGNORECASE)
+             for shell, null in (("Bash", r"/dev/null|\$null|nul"), ("PowerShell", r"\$null|nul"))}
+#: more folders than these where a chain may be: it is not followed
+_MAX_PLACES = 16
 #: writing to a file is not what a rule for a command allows: a command that redirects (but to null) is not covered
-_REDIRECT = re.compile(r"(?<![0-9&])>{1,2}(?!\s*(?:/dev/null|\$null|nul)(?![^\s;&|)]))|[0-9]>{1,2}(?!&|\s*(?:/dev/null|\$null|nul)(?![^\s;&|)]))",
-                       re.IGNORECASE)
+_REDIRECTS = {shell: re.compile(rf"(?<![0-9&])>{{1,2}}(?!\s*(?:{null})(?![^\s;&|)]))|[0-9]>{{1,2}}(?!&|\s*(?:{null})(?![^\s;&|)]))",
+                                re.IGNORECASE)
+              for shell, null in (("Bash", r"/dev/null|\$null|nul"), ("PowerShell", r"\$null|nul"))}
+#: for whoever does not know the shell
+_REDIRECT = _REDIRECTS["Bash"]
 
 
 #: what only reads what a pipe hands it: after a ``|`` and naming no path, it changes nothing a rule decides
@@ -184,7 +208,12 @@ _PATHISH = re.compile(r"(?:^|\s)(?:[A-Za-z]:[\\/]|/|\.\.|~)")
 
 
 #: what sets where `orq` finds its rules and its data (paths.py), or which program a name is: never "a name for a literal" (sh)
-_IDENTITY = re.compile(r"^(?:ORQ_\w+|PATH|PATHEXT|COMSPEC|LOCALAPPDATA|APPDATA|HOME|USERPROFILE|XDG_DATA_HOME)=")
+#: (CDPATH and OLDPWD: where a `cd` goes; GIT_ and the programs git, sh or a pager open: orq exports some of them, and one
+#: already exported reaches the next command; IFS: how sh cuts what a variable holds, exported or not). In PowerShell they are `$env:NAME`, and it takes any case
+_NAMES = (r"(?:ORQ_\w+|GIT_\w+|CDPATH|OLDPWD|PATH|PATHEXT|COMSPEC|LOCALAPPDATA|APPDATA|HOME|USERPROFILE|XDG_DATA_HOME"
+          r"|XDG_CONFIG_HOME|TEMP|TMP|TMPDIR|IFS|SHELL|PAGER|BASH_ENV|ENV|EDITOR|VISUAL|LESSOPEN|LESSCLOSE|SSH_ASKPASS"
+          r"|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES)")
+_IDENTITY = re.compile(rf"^(?:{_NAMES}\+?=|(?i:\$(?:env:{_NAMES}|\{{env:{_NAMES}\}})\s*[-+*/%]?=))")
 #: PowerShell takes the typographic quotes as the plain ones
 _QUOTES = {"Bash": {"'": "'", '"': '"'},
            "PowerShell": {**dict.fromkeys("'\u2018\u2019\u201a\u201b", "'"), **dict.fromkeys('"\u201c\u201d\u201e', '"')}}
@@ -225,14 +254,16 @@ def one_command(command: str, shell: str = "", computed: bool = False) -> bool:
     return all(read is not None and len(read) == 1 for read in reads)
 
 
-def _read_chain(command: str, shell: str, heredoc: bool = False, computed: bool = False) -> list[tuple[str, str]] | None:
+def _read_chain(command: str, shell: str, heredoc: bool = False, computed: bool = False,
+                sends: list[int] | None = None) -> list[tuple[str, str]] | None:
     """The commands of a chain as one shell separates them, or None. A quote after a backslash or a ``^`` (outside
     quotes) is a letter for some shells and opens a text for others: not read. Comments and the body of a
     here-document are left out.
 
     PowerShell runs what is in a parenthesis or a block outside quotes, and in a ``$(…)`` also inside double ones, before
     or while it runs the command (``git status (calc)``, ``… | where { calc }``): not read either. ``computed``: read it
-    all the same, for whoever looks for a command to refuse and not for one to allow."""
+    all the same, for whoever looks for a command to refuse and not for one to allow. ``sends``: filled with where each
+    ``>`` that redirects is (not one in a text, a comment or the body of a here-document)."""
     quotes, bash = _QUOTES[shell], shell == "Bash"
     parts: list[tuple[str, str]] = []
     current: list[str] = []
@@ -350,12 +381,328 @@ def _read_chain(command: str, shell: str, heredoc: bool = False, computed: bool 
                 i += 1                      # `|&`: a pipe that also takes the errors
             cut(sep)
             continue
+        if ch == ">" and sends is not None:
+            sends.append(i)
         current.append(ch)
         i += 1
     if quote or docs:
         return None
     parts.append((before, "".join(current).strip()))
     return [(sep, text) for sep, text in parts if text]
+
+
+#: where a redirection writes no file: the null device or another stream. In sh `$null` is a variable
+#: like any other, and `nul` a file (measured in Git Bash); in PowerShell `/dev/null` is one
+_NOWHERE = {
+    "Bash": re.compile(r">{1,2}(?:&?\s*/dev/null|&\s*(?:\d+|-))(?=[\s;&|<>)]|$)"),
+    "PowerShell": re.compile(r">{1,2}(?:\s*(?:\$null|nul)|&\s*\d)(?=[\s;&|<>)]|$)", re.IGNORECASE),
+}
+#: git that prints a diff or a log takes `--output=<file>`
+_GIT_PRINTS = {"diff", "log", "show", "diff-tree", "diff-index", "diff-files", "whatchanged", "range-diff", "reflog", "stash"}
+
+
+def writes(command: str, shell: str) -> bool:
+    """Whether a command, or one of a chain, sends what it prints to a file: a redirection (but to the null device or to
+    another stream) or git's ``--output``. A command that cannot be read counts as one that does. A ``>`` inside a text
+    (``git log --format='<%an>'``) is not a redirection."""
+    sends: list[int] = []
+    parts = _read_chain(command, shell, heredoc=True, sends=sends)
+    if parts is None or any(_git_output(part) for _, part in parts):
+        return True
+    after = -1                              # up to where the last redirection was read (`>>` is one)
+    for at in sends:
+        if at < after:
+            continue
+        nowhere = _NOWHERE[shell].match(command, at)
+        if nowhere is None:
+            return True
+        after = nowhere.end()
+    return False
+
+
+#: git's own options, before the subcommand, whose value may be the next word (also joined with ``=``)
+_GIT_VALUED = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--exec-path",
+               "--attr-source"}
+#: a word of a command with its quoted texts whole
+_WHOLE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+
+
+def _git_call(words: list[str]) -> tuple[str, list[str]] | None:
+    """The subcommand of a git command and what follows it; None when it is not git or has none."""
+    if "--" in words and _bare(words[0]) != "git":
+        words = words[words.index("--") + 1:]        # `orq lock run --name x -- git diff --output=f`
+    words = words[1:] if words[:1] == ["&"] else words
+    if not words or _bare(words[0]) != "git":
+        return None
+    at = 1
+    while at < len(words) and words[at].startswith("-"):
+        at += 2 if words[at] in _GIT_VALUED else 1
+    return (words[at].lower(), words[at + 1:]) if at < len(words) else None
+
+
+def _git_calls(part: str) -> list[tuple[str, list[str]]]:
+    """The git a command calls, read with its quoted texts whole and also cut at every space: whoever looks for something
+    to refuse looks in both."""
+    part = re.sub(r"^\$\w+\s*=\s*", "", part)
+    marks = re.compile(r"""["'\\`^\u2018-\u201e]""")
+    reads = ([marks.sub("", word) for word in _WHOLE.findall(part)], marks.sub("", part).split())
+    return [call for call in map(_git_call, reads) if call is not None]
+
+
+def _git_options(args: list[str]) -> list[str]:
+    """What git may read as options: up to ``--``, unless that ``--`` may be the value of the option before it
+    (``git log --grep -- --output=f``)."""
+    at = args.index("--") if "--" in args else len(args)
+    return args if at and at < len(args) and args[at - 1].startswith("-") else args[:at]
+
+
+def _git_output(part: str) -> bool:
+    return any(sub in _GIT_PRINTS and any(arg.startswith("--ou") for arg in _git_options(args))
+               for sub, args in _git_calls(part))
+
+
+#: git that only reads. Today an agy reader works on a copy made with `git archive` (no .git: these fail there with
+#: "not a git repository", and its brief says which commit the copy is, so it does not need them); they are allowed
+#: so that a reader on a folder with git, or `git -C` to its own copy if it ever has one, is not refused for nothing
+_READ_GIT = {
+    "log", "show", "diff", "grep", "status", "blame", "ls-files", "ls-tree",
+    "cat-file", "rev-parse", "merge-base", "describe", "branch",
+}
+#: long options that run a program, write a file or read outside the folder, in any of them, each with the shortest prefix
+#: that is not a common option's (``--text``, ``--no-indent-heuristic``): what an engine's rule looks for (``git_more``)
+_GIT_RUNS = {"--output": "--ou", "--ext-diff": "--ext", "--textconv": "--textc", "--filters": "--filters", "--no-index": "--no-i",
+             "--open-files-in-pager": "--op"}
+#: git's own, which only count before the subcommand (where no rule for reading fits): refused after it all the same
+_GIT_OWN = ("--config-env", "--exec-path", "--git-dir", "--work-tree")
+#: what only some subcommands take: `cat-file` has no other option with these prefixes, and `grep -O` opens a program
+_GIT_MORE_OF = {"cat-file": ("--t", "--fi"), "grep": ("-*O",)}
+#: read-only flags for `git branch`; anything else (mutating flags like `-D`/`-m`/`-f`, or a bare name that
+#: creates a branch) is refused
+_BRANCH_FLAGS = {
+    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+    "-av", "-va", "-avv", "-rv", "-vr", "-rvv",
+    "--show-current", "--list", "-l", "--no-color", "--color", "--no-abbrev", "--abbrev",
+    "--no-column", "--column", "-i", "--ignore-case",
+}
+#: options that take a separate value argument (or `=value`)
+_BRANCH_OPT_VALUE = {
+    "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--format", "--sort",
+}
+#: options whose optional value in git is only accepted attached with `=` (PARSE_OPT_OPTARG);
+#: a following bare word would be parsed by git as a branch name to create
+_BRANCH_EQ_ONLY = {"--abbrev", "--color", "--column"}
+
+
+def _safe_git_branch(args: list[str]) -> bool:
+    """Whether a ``git branch`` call only lists or inspects branches (never creates, deletes, renames or edits)."""
+    listing = False
+    take_value = False
+    for arg in args:
+        low = arg.lower()
+        if take_value:
+            take_value = False
+            continue                        # git takes the next word as the value, even `--list` (T-021)
+        if arg.startswith("-"):
+            if "=" in arg:
+                opt, _ = low.split("=", 1)
+                if opt in _BRANCH_OPT_VALUE or opt in _BRANCH_EQ_ONLY:
+                    continue
+                return False
+            if low in _BRANCH_OPT_VALUE:
+                take_value = True
+                continue
+            if low in _BRANCH_FLAGS and arg != "-L":
+                if low in ("--list", "-l"):
+                    listing = True
+                continue
+            return False
+        if not listing:
+            return False                    # positional arg without --list creates a branch
+    return True
+
+
+def safe_git_read(sub: str, args: list[str]) -> bool:
+    """Whether a git subcommand that reads does only that with these words: no option that writes a file, runs a program,
+    reads outside or changes a branch."""
+    if sub not in _READ_GIT:
+        return False
+    for arg in _git_options(args):
+        name = arg.lower().split("=", 1)[0]
+        # git accepts any unambiguous prefix of a long option (T-021); `--text` is one of its own where a diff is printed
+        if len(name) >= 3 and not (name == "--text" and sub in _GIT_PRINTS) and any(full.startswith(name) for full in (*_GIT_RUNS, *_GIT_OWN)):
+            return False
+        if sub == "grep" and arg.startswith("-") and not arg.startswith("--") and "O" in arg:
+            return False                    # -O, -1Osh, -nO: opens what it finds in a program
+    return sub != "branch" or _safe_git_branch(args)
+
+
+def git_more(sub: str) -> tuple[str, ...]:
+    """How the options ``safe_git_read`` refuses in a subcommand begin, for an engine whose rules compare text
+    (adapters/claude.py ``write_rules``); a ``*`` stands for anything. Those of ``git branch`` are its short list."""
+    return (*_GIT_RUNS.values(), *_GIT_MORE_OF.get(sub, ()))
+
+
+def _leads_out(arg: str, roots: list[Path]) -> bool:
+    return (re.match(r"[A-Za-z]:|[\\/~]", arg) is not None or ".." in re.split(r"[\\/]", arg)) \
+        and not (roots and inside(arg, roots[0], roots))
+
+
+def _shell_words(command: str, shell: str) -> list[tuple[str, str]]:
+    """The words of one command, each as its text and as what the shell still reads in it: the same length, with a
+    ``\0`` for each letter a quote or a bar makes a plain one. A redirection to nowhere is left out."""
+    bash, quotes = shell != "PowerShell", _QUOTES["PowerShell" if shell == "PowerShell" else "Bash"]
+    nowhere = _NOWHERE["Bash" if bash else "PowerShell"]
+    words: list[tuple[str, str]] = []
+    text = live = quote = ""
+    open_word = False
+    i = 0
+    while i < len(command):
+        ch, after = command[i], command[i + 1:i + 2]
+        i += 1
+        if quote:
+            if quotes.get(ch) == quote:
+                quote = ""
+            elif bash and quote == '"' and ch == "\\" and after and after in '$`"\\\n':
+                text, live, i = text + after, live + "\0", i + 1
+            else:
+                text, live = text + ch, live + (ch if quote == '"' and ch in "$`" else "\0")
+            continue
+        if ch in quotes:
+            quote, open_word = quotes[ch], True
+            continue
+        sent = nowhere.match(command, i - 1) if ch == ">" else None
+        if ch.isspace() or sent:
+            if open_word and not (sent and re.fullmatch(r"\d|[*&]", live)):
+                words.append((text, live))
+            text, live, open_word = "", "", False
+            i = sent.end() if sent else i
+            continue
+        open_word = True
+        if bash and ch == "\\" and after:
+            text, live, i = text + after, live + "\0", i + 1
+        else:
+            text, live = text + ch, live + ch
+    return [*words, (text, live)] if open_word else words
+
+
+def _braces(live: str) -> bool:
+    """Whether sh makes several words of this one: ``{a,b}``, ``{1..3}``, and also ``{a},b}``; not ``HEAD@{1}..HEAD``."""
+    depth = 0
+    for i, ch in enumerate(live):
+        depth += (ch == "{") - (ch == "}" and depth > 0)
+        if depth and live.startswith("..", i):
+            return True
+    return "," in live[live.find("{"):] if "{" in live else False
+
+
+def _shell_makes(command: str, shell: str) -> bool:
+    """Whether the shell makes any word of a git command out of something else, so that what git gets is not what is read
+    here: a variable, a brace, a backtick, a ``~`` that opens a word, or a wildcard that may give an option or, in a
+    diff, files outside. ``HEAD~1``, ``HEAD^``, ``HEAD@{1}``, ``a..b`` and ``-- *.py`` are what they look like."""
+    words = _shell_words(command, shell)
+    call = _git_call([text for text, _ in words])
+    sub, args = call or ("", [text for text, _ in words])
+    first = len(words) - len(args)
+    options = first + len(_git_options(args))
+    for at, (text, live) in enumerate(words):
+        if re.search(r"[$`]", live) or live.startswith("~") or _braces(live):
+            return True
+        if shell == "PowerShell" and (re.match(r"@[\w:?]", live) or re.match(r"[-\u2013-\u2015]{2}%", live)):
+            return True                     # `@x` hands over what a list holds, and after `--%` a `%x%` is a variable
+        glob = re.search(r"[*?\[]", live)
+        if glob is None or at < first:
+            continue
+        if at < options and (glob.start() == 0 or text.startswith("-")):
+            return True                     # there may be a file called `--output=x`
+        if sub == "diff" and (_leads_out(text, []) or re.search(r"(?:^|[\\/])\.[^\\/]*[*?\[]", text)):
+            return True                     # `../*` gives two files outside, and `.?` may be `..`
+    return False
+
+
+def reads_git(command: str, shell: str, roots: list[Path]) -> bool:
+    """Whether a command a rule for reading git would let through (``git diff*``, ``git branch*``) only reads, in the
+    folders of the agent; what is not git is not looked at. Not when the shell makes any of its words (``_shell_makes``)."""
+    command = re.sub(r"^\$\w+\s*=\s*", "", command)
+    argv = lanzamiento.argv_of(command, shell or "Bash")
+    known = _git_call(argv) if argv else None
+    calls = [known] if known else _git_calls(command)
+    if calls and _shell_makes(command, shell):
+        return False
+    for sub, args in calls:
+        if not safe_git_read(sub, args):
+            return False
+        paths = [arg for arg in args if arg != "--" and not arg.startswith("-")]
+        if sub == "diff" and len(paths) > 1 and any(_leads_out(arg, roots) for arg in paths):
+            return False                    # with a path outside, git compares files as with --no-index
+    return True
+
+
+def reading_branch_rule(rule: str) -> bool:
+    """Whether a rule lets branches be read, whatever follows (``git branch*``, ``git branch --list*``)."""
+    return _reading_git_rule(rule) and (reading_head(rule) or "").split()[1:2] == ["branch"]
+
+
+def _reading_git_rule(rule: str) -> bool:
+    """Whether a rule lets git be read and no more: ``git branch*``, and not ``git branch -D*``, which names what it
+    changes, nor ``git *``, which is for any git."""
+    found = re.fullmatch(r"(\w+)\((.*?)(?::|\s+)?\*\)", rule.strip())
+    call = _git_call(found[2].replace("*", " ").split()) if found and found[1] in SHELLS else None
+    return call is not None and safe_git_read(*call)
+
+
+def reading_head(rule: str) -> str | None:
+    """What a rule that lets something be read without asking begins with (``Bash(git status*)`` -> ``git status``), or
+    None for any other rule."""
+    from .agy_hook import _READ_HEADS
+
+    found = re.fullmatch(r"(\w+)\((.*?)(?::|\s+)?\*\)", rule.strip())
+    if not found or found[1] not in SHELLS or "*" in found[2]:
+        return None
+    words = found[2].split()
+    if not words:
+        return None
+    reads = len(words) > 1 and words[1].lower() in _READ_GIT if _bare(words[0]) == "git" else _bare(words[0]) in _READ_HEADS
+    return found[2] if reads else None
+
+
+#: what writes to a file what a pipe hands it
+_WRITERS = {"tee", "tee-object", "out-file", "set-content", "sc", "add-content", "ac", "export-csv", "epcsv", "export-clixml"}
+
+
+def reading_that_writes(rules: list[str], command: str, shell: str) -> bool:
+    """Whether a command starts as a rule for reading says and yet writes a file, or does more than read with git: an
+    engine that compares the rule with the start of the text would let it through."""
+    command = command.strip()
+    if not any(head and command.lower().startswith(head.lower()) for head in map(reading_head, rules)):
+        return False
+    return writes(command, shell) or any(
+        _bare(part.split()[0]) in _WRITERS or (any(sub in _READ_GIT for sub, _ in _git_calls(part))
+                                               and not reads_git(part, shell, []))
+        for part in split_chain(command, shell) or [])
+
+
+def _filter_writes(part: str, shell: str) -> bool:
+    """Whether a filter after a ``|`` writes a file or runs a program with the options it has: ``sort -o f``,
+    ``uniq - f``, ``rg --pre x``."""
+    from .agy_hook import _positionals, _safe_sort, _short_flags
+
+    head = _bare(part.split()[0])
+    if head not in ("sort", "uniq", "rg", "less"):
+        return False
+    argv = lanzamiento.argv_of(part, shell or "Bash")
+    if argv is None:
+        return True
+    args = argv[1:]
+    if head == "sort":
+        if shell == "PowerShell" and part.split()[0].lower() == "sort":      # Sort-Object, with its `-Property`
+            return any(re.match(r"-\w{0,2}o$|-o[^u]|--[oc]", arg, re.IGNORECASE) for arg in args)
+        return not _safe_sort(args)
+    if head == "uniq":
+        return _positionals(args) > 1
+    if head == "less":
+        return any(arg.startswith(("+", "--")) or (arg.startswith("-") and "o" in arg.lower()) for arg in args)
+    return "z" in _short_flags(args) or any(arg.startswith(("--pre", "--search-zip", "--hostname-bin")) for arg in args)
 
 
 def _unquote(text: str) -> str:
@@ -386,17 +733,63 @@ def inside(path: str, cwd: Path, roots: list[Path]) -> bool:
     return False
 
 
+def _own_folder(text: str, places: list[str], roots: list[Path], shell: str, literal: bool = False) -> list[str] | None:
+    """Where a folder named in a command is, from each of the ``places`` the chain may be in; None unless it is the
+    agent's own from all of them, or when the shell may make another path of what is written."""
+    quoted = len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'"
+    raw = text[1:-1] if quoted else text
+    if not raw or raw == "+" or re.match(r"[-\u2013-\u2015]", raw) or re.search(r"[\"'`<>|\u2018-\u201e]", raw):
+        return None                         # an option, `cd -`, or a quote inside a word (`'..'/x`)
+    if not quoted and (re.search(r"[{}(),;&]|^@", raw) or (shell != "PowerShell" and "\\" in raw)):
+        return None                         # what a shell expands; and the bar that sh drops (`.\\./x`)
+    if re.search(r"[*?\[]", raw) and not (literal or (quoted and shell == "Bash")):
+        return None                         # `.?` is `..` too
+    if ":" in re.sub(r"^[A-Za-z]:[\\/]", "", raw) or (shell == "PowerShell" and re.match(r"/[A-Za-z](?:/|$)", raw)):
+        return None                         # `env:`, `C:x`, `x::y`; and `/c/x` is a drive only in Git Bash
+    if any(len(seg) > 2 - (" " in seg) and not seg.strip(" .") for seg in re.split(r"[\\/]", raw)):
+        return None                         # `.. ` and `...`: Windows drops what ends a name
+    real = [os.path.normcase(os.path.realpath(_norm(str(root)))) for root in roots]
+    out = []
+    for place in places:
+        if not inside(raw, Path(place), roots):
+            return None
+        target = _norm(raw if re.match(r"^(?:[A-Za-z]:[\\/]|[\\/])", raw) else os.path.join(place, raw))
+        there = os.path.normcase(os.path.realpath(target))      # a link inside the folder may lead out of it
+        if not any(there == base or there.startswith(base.rstrip(os.sep) + os.sep) for base in real):
+            return None
+        out.append(target)
+    return out
+
+
+def _moved(name: str, rest: str, places: list[str], roots: list[Path], shell: str) -> list[str] | None:
+    """The places a chain may be in after a ``cd``, or None when it may leave the agent's folder. The ones before it stay:
+    a ``cd`` that fails moves nothing, and what follows a ``;`` runs all the same."""
+    rest = _CD_QUIET["PowerShell" if shell == "PowerShell" else "Bash"].sub("", rest or "").strip()
+    if shell != "Bash":
+        rest = re.sub(r"^/d\s+", "", rest, flags=re.IGNORECASE)
+    found = _CD_ARG.fullmatch(rest)
+    if name.lower() in ("popd", "pop-location") or not found or (found[1] and shell == "Bash"):
+        return None                         # back to a folder from before, home, or something that is not one path
+    there = _own_folder(found[2], places, roots, shell, literal=(found[1] or "").lower() == "-literalpath")
+    if there is None:
+        return None
+    places = list(dict.fromkeys([*places, *there]))
+    return places if len(places) <= _MAX_PLACES else None
+
+
 def plain_commands(command: str, cwd: Path, roots: list[Path], shell: str = "", computed: bool = False) -> list[str] | None:
     """The commands a chain runs, without the ones that only say where (into the agent's own folder), with
     ``git -C <its folder>`` as plain ``git`` and with what an ``orq lock run`` runs instead of it (core/lanzamiento.py).
-    None when the chain cannot be read safely (``computed``: see ``_read_chain``)."""
+    None when the chain cannot be read safely (``computed``: see ``_read_chain``) or may leave that folder: each folder is
+    judged from where the ``cd`` before it leave the chain."""
     parts = split_chain_seps(command.strip(), shell, computed)
     if parts is None:
         return None
     out = []
+    places = [str(cwd)]
     for sep, part in parts:
         if _IDENTITY.match(part):
-            return None
+            return None                     # what comes after it is not what a rule says
         assigned = _ASSIGN[shell].match(part) if shell in SHELLS else None
         if assigned:
             if not assigned[1]:
@@ -412,22 +805,24 @@ def plain_commands(command: str, cwd: Path, roots: list[Path], shell: str = "", 
             return None
         if inner != part:
             git = _GIT_C.match(inner)
-            if git and not inside(git[2], cwd, roots):
+            if git and _own_folder(git[2], places, roots, shell) is None:
                 return None
             out.append(f"{git[1]} {git[3]}" if git else inner)
             continue                        # it is a program, never a `cd` or a filter of what came before
         words = part.split()
         if sep == "|" and out and _bare(words[0]) in _FILTERS and not _PATHISH.search(part) \
-                and not _REDIRECT.search(part):
+                and not _REDIRECTS.get(shell, _REDIRECT).search(part) and not _filter_writes(part, shell):
             continue                        # `… | head -20`: reads only what the command before it printed
         found = _CD.match(part)
         if found:
-            if inside(found[1], cwd, roots):
-                continue
-            return None                     # moving somewhere else first: what follows runs there
+            moved = _moved(found[1], found[2], places, roots, shell)
+            if moved is None:
+                return None                 # moving somewhere else first: what follows runs there
+            places = moved
+            continue
         git = _GIT_C.match(part)
         if git:
-            if not inside(git[2], cwd, roots):
+            if _own_folder(git[2], places, roots, shell) is None:
                 return None
             part = f"{git[1]} {git[3]}"
         out.append(part)
@@ -499,6 +894,8 @@ class Permissions:
         return [str(r) for r in data.get("allow", []) if r and safe_rule(str(r))]
 
     def grant(self, rule: str) -> None:
+        from .mailbox import atomic_write_text
+
         rules = self.rules()
         if rule not in rules:
             rules.append(rule)
@@ -510,28 +907,39 @@ class Permissions:
         the agent was launched with (``spec.allowed_tools``: the profile's ``author_allowed_tools``...).
         A shell chain is allowed when each of its commands is, once a ``cd`` into the agent's own folder and
         ``git -C <its folder>`` are read as what they are; never when one of them is denied or writes a file.
+        That holds for a command alone too, unless the rule itself names where it writes (``npm test > salida.txt*``).
+        A rule for reading git (``git branch*``) covers only what reads (``reads_git``), not ``git branch -D x``.
         ``lasting``: False to look only at the rules it was launched with, the ones ``orq lock run`` knows."""
         # the rules the agent was launched with were written by the person (the profile) or by orq: trusted as
         # they are; only the lasting ones added by «Permitir siempre» are kept to a narrow form (safe_rule)
         rules = (self.rules() if lasting else []) + ([r for r in spec.allowed_tools if r] if spec else [])
         # a rule for `orq` says nothing of what an `orq lock run` runs: only what is inside is looked at
-        wrapped = tool in SHELLS and lanzamiento.is_run(str(data.get("command") or ""), tool)
-        found = None if wrapped else next((rule for rule in rules if matches(rule, tool, data)), None)
-        if found or spec is None or tool not in SHELLS:
+        text = str(data.get("command") or "")
+        wrapped = tool in SHELLS and lanzamiento.is_run(text, tool)
+        sent = tool in SHELLS and writes(text, tool)
+        roots = self.own_roots(spec) if spec and tool in SHELLS else []
+
+        def covers(rule: str, one: dict, split: bool = False) -> bool:
+            return matches(rule, tool, one, split) and (not _reading_git_rule(rule)
+                                                        or reads_git(str(one.get("command") or ""), tool, roots))
+
+        found = None if wrapped else next((rule for rule in rules if covers(rule, data)
+                                           and (not sent or rule == tool or ">" in rule or "--ou" in rule)), None)
+        if found or spec is None or tool not in SHELLS or sent:
             return found
-        plain = plain_commands(str(data.get("command") or ""), Path(spec.cwd), self.own_roots(spec), tool)
+        plain = plain_commands(text, Path(spec.cwd), roots, tool)
         if not plain:
             return None
         if spec.mode == MODE_MAESTRO:       # what it runs without asking: Claude Code asks for some of it (lanzamiento.ASK)
             rules = rules + lanzamiento.allowed_rules(spec)
         used = []
         for command in plain:
-            if _REDIRECT.search(command):
-                return None
+            if _REDIRECTS[tool].search(command) and plain != [text.strip()]:
+                return None                 # (alone, ``writes`` has read it: that `>` is in a text)
             one = {**data, "command": command}
             if any(matches(rule, tool, one, split=True) for rule in spec.denied_tools):
                 return None
-            rule = next((r for r in rules if matches(r, tool, one, split=True)), None)
+            rule = next((r for r in rules if covers(r, one, split=True)), None)
             if rule is None:
                 return None
             used.append(rule)
@@ -565,6 +973,7 @@ class Permissions:
     async def _plan(self, spec: RunSpec, data: dict, note) -> dict:
         """``/plan`` (core/slash.py): leaving plan mode is the person's approval of the plan, never a rule."""
         from . import slash
+        from .models import Decision
 
         decision = Decision(id=self.decisions.next_id("D"), question=slash.plan_question(str(data.get("plan") or "")),
                             options=[slash.APPROVE, slash.KEEP_PLANNING], recommended=slash.APPROVE, kind="plan",
@@ -615,6 +1024,8 @@ class Permissions:
         question = (f"{who} ({spec.engine}:{spec.model}) pide usar {tool}: {what}"
                     + (f"\nPara qué: {why}" if why else "")
                     + (f"\n«{ALWAYS}» añade la regla {lasting}." if lasting else ""))
+        from .models import Decision
+
         decision = Decision(id=self.decisions.next_id("D"), question=question,
                             options=OPTIONS if lasting else [ALLOW, DENY], kind="permiso",
                             asked_by=spec.agent_id, tickets=[spec.ticket_id] if spec.ticket_id else [],
@@ -654,6 +1065,10 @@ class Permissions:
         return {"behavior": "deny", "message": message}
 
     async def _wait(self, decision_id: str) -> str | None:
+        import asyncio
+
+        from .mailbox import MailboxError
+
         deadline = time.monotonic() + self.wait_s
         while time.monotonic() < deadline:
             try:
@@ -666,6 +1081,8 @@ class Permissions:
         return None
 
     def _who_answered(self, decision_id: str) -> tuple[str, str]:
+        from .mailbox import MailboxError
+
         try:
             decision = self.decisions.get(decision_id)
         except MailboxError:
@@ -673,6 +1090,8 @@ class Permissions:
         return decision.answered_by, decision.answer_note
 
     def _applied(self, decision_id: str) -> None:
+        from .mailbox import MailboxError
+
         try:
             decision = self.decisions.get(decision_id)
         except MailboxError:

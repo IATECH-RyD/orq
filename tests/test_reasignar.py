@@ -824,3 +824,66 @@ async def test_bridge_ticket_reassign_op_and_actions(repo, both_installed):
         "op": "ticket.reassign", "id": "T-002", "agent": "claude:sonnet@medium",
     }, n + 2)
     assert not refused["ok"] and "solo se puede reasignar" in refused["error"]
+
+
+# -- 9. Minutes per turn and whose quota a paused ticket waits for --------------
+
+
+def test_a_new_agent_keeps_the_tickets_minutes_per_turn(repo, both_installed):
+    profile = load_profile(repo)
+    box = _box(repo)
+
+    def ticket(tid, reviews):
+        _make_ticket(repo, tid, state=M.QUEUED, reviews=reviews,
+                     author=AgentReq(engine="agy", model="gemini-4-neon", role="autor", timeout_min=300))
+
+    def minutes(tid):
+        now = box.get(tid)
+        return [req.timeout_min for req in (now.author, *now.reviews)]
+
+    old = [ReviewReq(engine="claude", model="opus", role="auditor", timeout_min=300)]
+    ticket("T-001", old)                                            # --review: a new reviewer
+    R.reassign(profile, box, "T-001", reviews=["codex:codex@high", "claude:sonnet"])
+    assert minutes("T-001") == [300, 300, 300]
+    ticket("T-002", old)                                            # --agent that brings another reviewer by itself
+    done = R.reassign(profile, box, "T-002", "claude:opus@high", installed_engines=["claude", "agy"])
+    assert done.auto_review and minutes("T-002") == [300, 300]
+    ticket("T-003", [])                                             # a reviewer where there was none: the author's
+    R.reassign(profile, box, "T-003", reviews=["claude:opus"])
+    assert minutes("T-003") == [300, 300]
+    ticket("T-004", old)                                            # only the author
+    R.reassign(profile, box, "T-004", "codex:codex@high")
+    assert minutes("T-004") == [300, 300]
+
+
+async def test_the_scheduler_and_the_suggestion_name_the_reviewer_without_quota(repo, both_installed):
+    profile = load_profile(repo)
+    hub = Hub(profile)
+    scheduler = Scheduler(hub)
+    now = time.time()
+    since = now - 3 * 86400
+    hub.quota.pools[POOL_GEMINI] = Pool(POOL_GEMINI, windows={"5h": Window(0.10, now + 3600, "allowed")})
+    hub.quota.pools[POOL_ANTHROPIC] = Pool(POOL_ANTHROPIC, windows={"5h": Window(0.10, now + 3600, "allowed")})
+    hub.quota.pools["codex"] = Pool("codex", windows={"5h": Window(0.99, now + 3600, "allowed")})
+    reviews = [ReviewReq(engine="claude", model="opus", role="auditor"),
+               ReviewReq(engine="codex", model="codex", role="auditor")]
+
+    def paused(tid, before, runs=()):
+        hub.mailbox.create(Ticket(
+            id=tid, kind="implement", title="x", state=M.PAUSED_QUOTA, reviews=reviews, runs=list(runs),
+            author=AgentReq(engine="agy", model="gemini-4-neon", role="autor"),
+            history=[HistoryItem(ts=since - 60, state=before, note="antes"),
+                     HistoryItem(ts=since, state=M.PAUSED_QUOTA, note="límite de uso"),
+                     HistoryItem(ts=since + 1, state=M.PAUSED_QUOTA, note="tiempo por turno", aside=True)]))
+        return hub.mailbox.get(tid)
+
+    in_review = paused("T-001", M.REVIEW)           # the first reviewer has quota: it is the second one's
+    req, target = R.paused_agent(in_review, hub.quota, profile)
+    assert (req.engine, target) == ("codex", "review") and scheduler._paused_agent(in_review) == req
+    sug = R.quota_suggestion(in_review, profile, hub.quota, installed_engines=["claude", "agy", "codex"], now=now)
+    assert sug is not None and sug.from_label == "Codex" and sug.target == "review"
+
+    # it went back to the queue and stopped there for its author's: a failed review of before does not count
+    queued = paused("T-002", M.QUEUED, [RunRecord(agent_id="r", role="auditor", engine="codex", model="codex", ok=False)])
+    req, target = R.paused_agent(queued, hub.quota, profile)
+    assert (req.engine, target) == ("agy", "author") and scheduler._paused_agent(queued) == req

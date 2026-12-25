@@ -75,7 +75,7 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 | G11 | **Las cuotas se gobiernan.** Hay un tope de agentes por laboratorio. Por encima de un umbral de uso, orq deja de lanzar trabajo; lo cortado queda en `PAUSA CUOTA` y sigue solo cuando la ventana se reinicia. La persona elige ambos límites por sesión. | Problema 5. | `core/quota.py`, `core/resume.py`, `config.py` (`max_agents_per_lab`, `stop_at`, `stop_at_engine`). |
 | G12 | **Ningún laboratorio sale favorecido por diseño.** Un Maestro o un agente de Gemini debe tener lo mismo que uno de Claude, salvo lo que la CLI de su laboratorio no permita. | Comparar modelos solo tiene sentido si las condiciones son iguales. | `adapters/agy.py`, `core/agy_hook.py` frente a `adapters/claude.py`. |
 | G13 | **La evaluación de modelos es determinista y está versionada.** Mismos datos, misma tabla. Cada cambio de método sube la versión. | Si no se puede reproducir, no se le puede creer. | `core/evaluacion.py`, `core/exploracion.py`, `docs/evaluacion-modelos.md`. |
-| G14 | **Nada se pierde.** Cancelar o fallar conserva la rama y la carpeta. Borrar exige una orden explícita de la persona. | El trabajo de un agente cuesta dinero y cuota. | `cli.py` (`ticket cancel`, `worktree remove`). |
+| G14 | **Nada se pierde.** Cancelar o fallar conserva la rama y la carpeta. Borrar exige una orden explícita de la persona. | El trabajo de un agente cuesta dinero y cuota. | `ordenes/ticket_ciclo.py` (`ticket cancel`), `ordenes/ramas.py` (`worktree remove`). |
 
 ## 4. Quién hace qué
 
@@ -135,7 +135,8 @@ Romper cualquiera de estas reglas es un fallo grave, aunque las pruebas pasen.
 1. **Se crea** (`orq ticket new`) con un tipo, un encargo, un autor, un revisor de otro laboratorio y una
    dificultad. Según el tipo:
    - `implement` y `spike` cambian código;
-   - `research`, `audit_only` y `spec_review` solo leen;
+   - `research`, `audit_only` y `spec_review` solo leen; un `research` creado con `--web` además busca y abre
+     páginas: es un lector con el código y red, se pide por ticket y nunca por defecto;
    - `asset` genera recursos;
    - `validator` escribe pruebas.
 
@@ -269,7 +270,8 @@ resolverlas.
    Read, Grep y Glob, sin shell: Claude Code compara sus reglas por prefijo de texto y un shell filtrado así se
    burla con comillas o tabuladores. Lo que pedirían a git (qué commit leen, qué cambió) va en su encargo. Los
    lectores de agy tienen shell, filtrado por un hook de orq (`core/agy_hook.reads_only`), que lee cada palabra
-   como la shell y solo admite una lista de caracteres y de órdenes. Es el punto más delicado: una opción que
+   como la shell y solo admite una lista de caracteres y de órdenes; el mismo hook le deniega buscar en internet
+   si su ticket no lleva `--web`. Es el punto más delicado: una opción que
    ejecuta programas o escribe (`--open-files-in-pager`, `-c core.fsmonitor=…`, `rg --pre`, `sort -o`), una
    regla de comillas de PowerShell que no se haya previsto o una ruta con rodeos podría saltárselo.
 8. **orq es grande,** y su suite de pruebas es larga. ¿Qué sobra?

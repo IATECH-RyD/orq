@@ -22,6 +22,7 @@ from orq.core.hub import Hub
 from orq.core.models import AgentReq, Ticket
 from orq.core.runner import LOCK_WAIT_REASON, AgentRun, TicketSpec
 from orq.core.scheduler import Scheduler, TicketStopped
+from orq.ordenes import cerrojos
 from orq.tui import render
 
 SRC = str(Path(cli.__file__).parents[1])
@@ -287,7 +288,7 @@ def test_the_same_name_does_not_reserve_twice_and_renew_only_gives_it_more_time(
 
 def test_a_wait_that_runs_out_ends_with_2_and_leaves_the_queue(repo, capsys, monkeypatch):
     locks.reserve("unity", "otro")
-    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    monkeypatch.setattr(cerrojos.time, "sleep", lambda s: None)
     assert cli.main(["lock", "reserve", "--by", "yo", "--name", "unity", "--wait", "--timeout-min", "0.001",
                      "-C", str(repo)]) == 2
     assert "Tiempo de espera agotado" in capsys.readouterr().err and locks.waits() == []

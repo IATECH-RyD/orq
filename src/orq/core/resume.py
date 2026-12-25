@@ -30,7 +30,7 @@ MAX_RESUMES = 2
 def something_open(hub) -> bool:
     """A ticket not done with, or a decision waiting for its answer."""
     try:
-        return (any(t.state not in M.TERMINAL_STATES for t in hub.mailbox.list())
+        return (any(t.state not in M.TERMINAL_STATES for t in hub.mailbox.this_tick())
                 or bool(hub.decisions.pending()))
     except Exception:
         return True                     # not known: resumed, as ever
@@ -89,7 +89,7 @@ class QuotaWatch:
         hub = self.hub
         auto = auto_resume(hub)
         waiting: dict[str, dict] = {}
-        for ticket in hub.mailbox.list():
+        for ticket in hub.mailbox.this_tick():
             if ticket.state != M.PAUSED_QUOTA:
                 continue
             req = self._first_agent(ticket)
@@ -158,7 +158,7 @@ class QuotaWatch:
                               f"Sigue en pausa: {_names(still['tickets'], still['maestro'])}. Devuélvelo a la cola "
                               f"cuando quieras.", pool)
                 continue
-            gone = {t.id for t in hub.mailbox.list() if t.state == M.CANCELLED}
+            gone = {t.id for t in hub.mailbox.this_tick() if t.state == M.CANCELLED}
             back = sorted(known["tickets"] - gone)
             if back or known["maestro"]:
                 self._say("resumed", f"Cuota de {POOL_LABEL.get(pool, pool)} disponible",

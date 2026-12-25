@@ -12,6 +12,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from ..core import events as E
@@ -62,19 +63,77 @@ def _settings_file(data: dict) -> Path:
     return target
 
 
-def lock_run_settings() -> Path:
+#: what `git branch` may be called with where nobody answers, word for word: with a «*» behind, a rule would also let
+#: `-qD x` by, and no rule tells a `-D` in a cluster from a name
+_BRANCH_READS = ("", " --list", " -l", " -a", " --all", " -r", " --remotes", " -v", " -vv", " -av", " -avv", " -rv", " -rvv",
+                 " -a -v", " -a -vv", " --show-current", " --merged", " --no-merged")
+#: what the shell makes of these may be an option (`$x`, `{a,b}`, `{1..3}`)
+_MADE = ("$", "`", "{*,", "{*..*}")
+
+
+def write_rules(rules: list[str], refuse: bool = False) -> list[str]:
+    """For each rule that lets something be read, the same command with a redirection or git's ``--output`` (any prefix
+    git takes for it, as ``permissions._git_output`` knows): Claude Code compares a rule with the start of the text, and
+    ``git status > x.txt`` starts as ``git status``. Asked for, it comes to orq, whose reader (core/permissions.py
+    ``writes``) lets ``2>&1``, the null device and a ``>`` in a text through.
+
+    And for git, what does more than read (``permissions.git_more``), also in quotes, after a tab, with a quote in the
+    middle or made by the shell. Anything after ``git branch`` is asked for (a bare name makes a branch), and orq lets
+    what lists through without asking. ``refuse``: nobody is there to tell them apart, so they are refused, but those a
+    rule of the profile names (``git diff --no-index*``); ``git branch`` is then narrowed by ``unasked_rules``."""
+    from ..core.permissions import git_more, reading_branch_rule, reading_head
+
+    out = []
+    for rule in rules:
+        head = reading_head(rule)
+        if head:
+            shell = rule.strip().split("(", 1)[0]
+            out += [f"{shell}({head}*>*)"] + ([f"{shell}({head}*--ou*)"] if head.startswith("git ") else [])
+            sub = head.split()[1].lower() if head.startswith("git ") else ""
+            if reading_branch_rule(rule):
+                out += [] if refuse else [f"{shell}({head}{after}*)" for after in " \t\"'\\$`{"]
+                continue
+            options = git_more(sub) if sub else ()
+            more = [f"{shell}({head}*{option}*)" for option in (*options, *(_MADE if sub else ()))]
+            # `--no"-index"`, `-\-ext-diff`: a quote before the prefix ends
+            starts = dict.fromkeys(option[:end] for option in options if "*" not in option for end in range(1, len(option)))
+            more += [f"{shell}({head}*{start}{quote}*)" for start in starts for quote in "\"'\\"]
+            out += [one for one in more if not any(fnmatchcase(rule.strip(), one) for rule in rules)] if refuse else more
+    return list(dict.fromkeys(out))
+
+
+def unasked_rules(rules: list[str]) -> list[str]:
+    """The rules to allow where nobody answers: one for reading branches becomes the ways to list them (``_BRANCH_READS``)."""
+    from ..core.permissions import reading_branch_rule
+
+    out = []
+    for rule in rules:
+        shell = rule.strip().split("(", 1)[0]
+        out += [f"{shell}(git branch{words})" for words in _BRANCH_READS] if reading_branch_rule(rule) else [rule]
+    return list(dict.fromkeys(out))
+
+
+def lock_run_settings(rules: list[str] | None = None) -> Path:
     """Ask for every ``orq lock run`` (core/lanzamiento.py): ``MAESTRO_ALLOWED`` lets any `orq` through, and Claude Code
-    puts a rule to ask before one that allows."""
-    return _settings_file({"permissions": {"ask": LOCK_RUN}})
+    puts a rule to ask before one that allows. And for what writes a file under a rule for reading (``write_rules``)."""
+    return _settings_file({"permissions": {"ask": [*LOCK_RUN, *write_rules([*MAESTRO_ALLOWED, *(rules or [])])]}})
 
 
-def guard_settings(extra: list[Path], ask: bool = False) -> Path:
+def refuse_settings(rules: list[str]) -> list[str]:
+    """The line that refuses, where nobody answers, what ``write_rules`` finds for these rules: in a file, because they
+    are many and with a Maestro's instructions they would not fit in a command of Windows (32,767 letters)."""
+    refused = write_rules(rules, refuse=True)
+    return ["--settings", os.fspath(_settings_file({"permissions": {"deny": refused}}))] if refused else []
+
+
+def guard_settings(extra: list[Path], ask: bool = False, rules: list[str] | None = None) -> Path:
     """A settings file with the PreToolUse hook of core/write_guard.py, for ``--settings``.
 
     Measured on 2.1.332 under Windows: hooks given as inline JSON were never registered, and
     Claude Code runs a hook's command through bash, which eats backslashes («C:UsersusuarioDocuments…»:
     status 127, and a failing hook lets the call through). So: a file, forward slashes, POSIX quoting.
-    ``ask``: with the rules that make it ask for every ``orq lock run`` (core/lanzamiento.py)."""
+    ``ask``: with the rules that make it ask for every ``orq lock run`` (core/lanzamiento.py) and for what writes a file
+    under one of its ``rules`` for reading (``write_rules``)."""
     def posix(path: str) -> str:
         return path.replace("\\", "/")
 
@@ -82,7 +141,7 @@ def guard_settings(extra: list[Path], ask: bool = False) -> Path:
     data: dict = {"hooks": {"PreToolUse": [
         {"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": command}]}]}}
     if ask:
-        data["permissions"] = {"ask": LOCK_RUN}
+        data["permissions"] = {"ask": [*LOCK_RUN, *write_rules(rules or [])]}
     return _settings_file(data)
 
 
@@ -134,8 +193,9 @@ class ClaudeAdapter:
             # its copy is exactly one commit (core/context.py). agy readers have a shell because orq's own hook
             # reads each word as the shell would (core/agy_hook.reads_only).
             argv += ["--permission-mode", "dontAsk"]
-            if spec.allowed_tools:
-                argv += ["--allowedTools", *spec.allowed_tools]
+            allowed = [*spec.allowed_tools, *spec.web_tools()]      # offered is not allowed: dontAsk denies the rest
+            if allowed:
+                argv += ["--allowedTools", *allowed]
             argv += ["--disallowedTools", *AGENT_DENIED]
         elif spec.mode == MODE_MAESTRO and spec.ask_host:
             # All the tools of a Claude Code session, in its automatic mode, as the person works with Claude
@@ -144,12 +204,13 @@ class ClaudeAdapter:
             # and the deny rules still win. What is left to ask comes to orq, which asks the person.
             argv += ["--permission-mode", "auto"]
             argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools]
-            argv += ["--settings", os.fspath(lock_run_settings())]
+            argv += ["--settings", os.fspath(lock_run_settings(spec.allowed_tools))]
         elif spec.mode == MODE_MAESTRO:
             argv += ["--permission-mode", "dontAsk"]
-            argv += ["--allowedTools", *MAESTRO_ALLOWED, *spec.allowed_tools]
+            argv += ["--allowedTools", *unasked_rules([*MAESTRO_ALLOWED, *spec.allowed_tools])]
             # nobody answers here what an `orq lock run` runs, and the rule for `orq` would let anything through
             argv += ["--disallowedTools", *MAESTRO_DENIED, *LOCK_RUN]
+            argv += refuse_settings([*MAESTRO_ALLOWED, *spec.allowed_tools])
         else:
             # An author: acceptEdits, or with the autopilot (core/autopilot.py) Claude Code's automatic mode,
             # which decides what is not routine as for the Maestro; the deny rules still win. Either way a
@@ -160,7 +221,8 @@ class ClaudeAdapter:
                 argv += ["--allowedTools", *spec.allowed_tools]
             argv += ["--disallowedTools", *AGENT_DENIED]
             # with the autopilot too: `orq lock run` runs only what a rule allows or what was approved through orq
-            argv += ["--settings", os.fspath(guard_settings([Path(d) for d in spec.add_dirs], ask=True))]
+            argv += ["--settings", os.fspath(guard_settings([Path(d) for d in spec.add_dirs], ask=True,
+                                                         rules=spec.allowed_tools))]
         # The user's own MCP servers (a browser, a debugger) are theirs, not an agent's: unless the
         # profile says otherwise, an agent sees at most the servers the project itself declares.
         if spec.mcp != "all":

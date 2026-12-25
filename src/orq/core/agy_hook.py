@@ -15,7 +15,6 @@ Maestro keeps the old closed rules.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
@@ -24,9 +23,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..adapters.base import MODE_MAESTRO, RunSpec
+from ..adapters.base import MODE_MAESTRO, WEB_TOOLS, RunSpec
 from . import lanzamiento
-from .permissions import WAIT_S, Permissions
+from .permissions import WAIT_S, Permissions, reading_that_writes, reads_git, safe_git_read, writes
 
 HOOK_NAME = "orq-permisos"
 RELATIVE = Path(".agents") / "hooks.json"
@@ -114,8 +113,13 @@ def decide_author(payload: dict, conf: dict) -> dict | None:
     launch = name == "run_command" and lanzamiento.is_run(command, tool)
     if project.decision == "allow" and not launch:
         return {"decision": "allow"}
-    if project.decision != "ask" and not launch and (name != "run_command" or autopilot_in(state_dir)):
+    # nor does agy's automatic mode see that a rule for reading, which it compares with the start of the text, covers a
+    # command that writes a file (`git status > x.txt`)
+    sent = name == "run_command" and reading_that_writes([str(r) for r in conf.get("allowed") or []], command, tool)
+    if project.decision != "ask" and not launch and not sent and (name != "run_command" or autopilot_in(state_dir)):
         return None
+    import asyncio
+
     from .mailbox import DecisionStore
 
     permissions = Permissions(state_dir, DecisionStore(state_dir / "decisions"))
@@ -154,13 +158,6 @@ _READ_HEADS = {"dir", "ls", "get-childitem", "gci", "tree", "rg", "grep", "selec
                "format-list", "out-string", "out-host", "select", "measure", "where", "ft", "fl",
                # the filters people put after a `|`; sort and uniq are checked for what writes or runs (below)
                "sort", "uniq", "cut", "tr"}
-#: git that only reads. Today an agy reader works on a copy made with `git archive` (no .git: these fail there with
-#: "not a git repository", and its brief says which commit the copy is, so it does not need them); they are allowed
-#: so that a reader on a folder with git, or `git -C` to its own copy if it ever has one, is not refused for nothing
-_READ_GIT = {
-    "log", "show", "diff", "grep", "status", "blame", "ls-files", "ls-tree",
-    "cat-file", "rev-parse", "merge-base", "describe", "branch",
-}
 #: bash `&>` / `&>>` redirection (also writes a file; permissions._REDIRECT leaves `&` before `>` alone)
 _AMP_REDIRECT = re.compile(r"&>{1,2}(?!\s*(?:/dev/null|\$null)(?![^\s;&|)]))", re.IGNORECASE)
 #: lowercase `git -c <key>=<val>` and `--config-env` set git config (e.g. core.pager / core.fsmonitor);
@@ -169,52 +166,6 @@ _AMP_REDIRECT = re.compile(r"&>{1,2}(?!\s*(?:/dev/null|\$null)(?![^\s;&|)]))", r
 _GIT_CONFIG = re.compile(
     r"""\b(?i:git(?:\.exe)?)\s+(?:(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)\s+)*(?:-c(?:\s|=|$)|(?i:--config-env)(?:\s|=|$))|-C\s+["']?@)"""
 )
-#: read-only flags for `git branch`; anything else (mutating flags like `-D`/`-m`/`-f`, or a bare name that
-#: creates a branch) is refused
-_BRANCH_FLAGS = {
-    "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
-    "-av", "-va", "-avv", "-rv", "-vr", "-rvv",
-    "--show-current", "--list", "--no-color", "--color", "--no-abbrev", "--abbrev",
-    "--no-column", "--column", "-i", "--ignore-case",
-}
-#: options that take a separate value argument (or `=value`)
-_BRANCH_OPT_VALUE = {
-    "--contains", "--no-contains", "--merged", "--no-merged",
-    "--points-at", "--format", "--sort",
-}
-#: options whose optional value in git is only accepted attached with `=` (PARSE_OPT_OPTARG);
-#: a following bare word would be parsed by git as a branch name to create
-_BRANCH_EQ_ONLY = {"--abbrev", "--color", "--column"}
-
-
-def _safe_git_branch(args: list[str]) -> bool:
-    """Whether a ``git branch`` call only lists or inspects branches (never creates, deletes, renames or edits)."""
-    listing = False
-    take_value = False
-    for arg in args:
-        low = arg.lower()
-        if take_value:
-            take_value = False
-            continue                        # git takes the next word as the value, even `--list` (T-021)
-        if arg.startswith("-"):
-            if "=" in arg:
-                opt, _ = low.split("=", 1)
-                if opt in _BRANCH_OPT_VALUE or opt in _BRANCH_EQ_ONLY:
-                    continue
-                return False
-            if low in _BRANCH_OPT_VALUE:
-                take_value = True
-                continue
-            if low in _BRANCH_FLAGS:
-                if low == "--list":
-                    listing = True
-                continue
-            return False
-        if not listing:
-            return False                    # positional arg without --list creates a branch
-    return True
-
-
 #: what a reader may write outside quotes: letters, digits and a few signs that neither bash nor PowerShell turn
 #: into anything else. Left out on purpose: $ % ` (variables, escapes), { } ( ) [ ] , (brace expansion,
 #: subexpressions, arrays that split into several arguments), * ? (globs that bash expands to file names, which
@@ -343,37 +294,10 @@ def _safe_sort(args: list[str]) -> bool:
     return True
 
 
-#: long options that run a program, write a file or read outside the copy, in any git subcommand a reader has
-_GIT_RUNS = ("--output", "--ext-diff", "--textconv", "--filters", "--no-index", "--open-files-in-pager",
-             "--config-env", "--exec-path", "--git-dir", "--work-tree")
-
-
 def _safe_git_read(sub: str, args: list[str]) -> bool:
-    """Whether a read-only git subcommand has no flag that writes files, runs commands, or mutates refs."""
-    if sub not in _READ_GIT:
-        return False
-    for arg in args:
-        low = arg.lower()
-        # --output / -o write files (diff, log, show); for `git grep`, any single-dash option containing
-        # uppercase O (-O, -1O, -1Osh, -nO...) or any long-option prefix of --open-files-in-pager of >= 3 chars
-        # (--o, --op, --open, --open-files=...) is refused (strict on purpose: use `-e PATTERN` separated).
-        # (`git ls-files --others` still works because `--others` starts with `--`, not `-o`.)
-        if low == "--output" or low.startswith("--output="):
-            return False
-        name = low.split("=", 1)[0]
-        if len(name) >= 3 and any(full.startswith(name) for full in _GIT_RUNS):
-            return False                    # git accepts any unambiguous prefix of a long option (T-021)
-        if low.startswith("-o") and not low.startswith("--"):
-            return False
-        if sub == "grep":
-            if arg.startswith("-") and not arg.startswith("--") and "O" in arg:
-                return False
-            opt = low.split("=", 1)[0]
-            if len(opt) >= 3 and "--open-files-in-pager".startswith(opt):
-                return False
-    if sub == "branch":
-        return _safe_git_branch(args)
-    return True
+    """What a rule for reading covers (``permissions.safe_git_read``), and stricter for a reader: no `-o` either, which
+    in some subcommands writes a file (`git ls-files --others` still works)."""
+    return safe_git_read(sub, args) and not any(arg.lower().startswith("-o") for arg in args)
 
 
 def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
@@ -382,10 +306,27 @@ def install_reader(folder: Path, state_dir: Path, spec: RunSpec) -> Path | None:
     conf = Path(state_dir) / "hooks" / f"{spec.agent_id}.json"
     try:
         conf.parent.mkdir(parents=True, exist_ok=True)
-        conf.write_text(json.dumps({"state": str(state_dir), "agent": spec.agent_id, "mode": "reader"}), encoding="utf-8")
+        conf.write_text(json.dumps({"state": str(state_dir), "agent": spec.agent_id, "mode": "reader",
+                                    "web": bool(spec.web_tools())}), encoding="utf-8")
     except OSError:
         return None
     return put_hook(Path(folder), READER_HOOK, _command([sys.executable, "-m", "orq.core.agy_hook", "reader", str(conf)]), 30)
+
+
+def why_no_reader_hook(folder: Path, state_dir: Path, spec: RunSpec) -> str:
+    """Which file kept ``install_reader`` from leaving the hook."""
+    if not (Path(state_dir) / "hooks" / f"{spec.agent_id}.json").is_file():
+        return f"no se pudo escribir hooks/{spec.agent_id}.json en la carpeta de estado de orq"
+    target = Path(folder) / RELATIVE
+    try:
+        if not target.exists() or isinstance(json.loads(target.read_text(encoding="utf-8")), dict):
+            return f"no se pudo escribir {RELATIVE.as_posix()} en su carpeta"
+        why = "no contiene un objeto JSON"
+    except ValueError:
+        why = "no es JSON válido"
+    except OSError as exc:
+        why = exc.strerror or type(exc).__name__
+    return f"no se pudo leer {RELATIVE.as_posix()} de su carpeta ({why}): corrígelo en la rama que lee"
 
 
 def reads_only(command: str, cwd: Path) -> bool:
@@ -459,6 +400,28 @@ def _positionals(args: list[str]) -> int:
     return count
 
 
+#: why a reader is refused agy's web tools: it has the project's code in front of it, and no settings rule stops them
+_NO_WEB = ("Este ticket no tiene acceso a la web: se pide al crearlo con --web (orq ticket new --kind research --web). "
+           "Esta llamada no se ejecuta; sigue sin ella y, si te falta, dilo en tu entrega.")
+
+
+#: the tools of agy a reader has: all the others are refused, also the ones a later version of agy brings. The web ones
+#: (``WEB_TOOLS``) go by the mark of its ticket and ``run_command`` by ``reads_only``
+_READER_TOOLS = {
+    # reading files and looking in them (``read_file`` is how agy names ``view_file`` in a call)
+    "read_file", "view_file", "view_file_outline", "view_code_item", "list_dir", "find_by_name", "grep_search",
+    # how a turn goes on and ends: the output of a command already allowed, waiting for it, its own list of steps, the
+    # delivery. None of them reaches a file, the network or another agent
+    "command_status", "wait", "wait_5_seconds", "update_steps", "finish",
+}
+#: what a reader may ask of the background tasks of agy: how its command goes, never writing to it
+_READER_TASK_ACTIONS = {"status", "list"}
+
+
+def _reader_has(name: str, args: dict) -> bool:
+    return name in _READER_TOOLS or (name == "manage_task" and str(args.get("Action")) in _READER_TASK_ACTIONS)
+
+
 def decide_reader(payload: dict, conf: dict) -> dict | None:
     from . import denials
 
@@ -467,9 +430,21 @@ def decide_reader(payload: dict, conf: dict) -> dict | None:
     if project.decision == "deny":
         denials.record(Path(conf["state"]), str(conf.get("agent") or "lector"), str(call.get("name") or ""), "", project.reason)
         return {"decision": "deny", "reason": project.reason}
-    if str(call.get("name") or "") != "run_command":
-        return None                         # reading files is agy's own; writing, denied by its settings
+    name = str(call.get("name") or "")
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    if name in WEB_TOOLS["agy"] and conf.get("web") is not True:       # without the mark, closed
+        denials.record(Path(conf["state"]), str(conf.get("agent") or "lector"), name,
+                       str(args.get("query") or args.get("Url") or "")[:300], _NO_WEB)
+        return {"decision": "deny", "reason": _NO_WEB}
+    if name in WEB_TOOLS["agy"] or _reader_has(name, args):
+        return None                         # reading files is agy's own
+    if name != "run_command":
+        reason = (f"Solo puedes leer: las herramientas de leer archivos, listar carpetas y buscar en ellas, y órdenes que solo "
+                  f"leen. {name or 'Esa herramienta'} no es una de ellas y no se ejecuta; sigue sin ella y, si te falta, dilo "
+                  f"en tu entrega.")
+        denials.record(Path(conf["state"]), str(conf.get("agent") or "lector"), name,
+                       _what(args) or str(args.get("Url") or args.get("Action") or "")[:300], reason)
+        return {"decision": "deny", "reason": reason}
     command = str(args.get("CommandLine") or "").strip()
     if reads_only(command, Path(payload.get("cwd") or ".")):
         return {"decision": "allow"}
@@ -569,6 +544,10 @@ def _plain_project_write(path: str, payload: dict) -> bool:
     return not any(pattern.search(relative) or pattern.search(str(target)) for _, pattern in _COMPILED[3:])
 
 
+def _folders(payload: dict) -> list[Path]:
+    return [Path(payload.get("cwd") or "."), *(Path(w) for w in payload.get("workspacePaths") or [] if isinstance(w, str))]
+
+
 def decide(payload: dict, *, state_dir: Path, agent_id: str, model: str) -> dict | None:
     """The hook's answer for one tool call of the Maestro; None to say nothing and let agy decide.
 
@@ -598,7 +577,8 @@ def decide(payload: dict, *, state_dir: Path, agent_id: str, model: str) -> dict
         return {"decision": "allow"}
     if name == "run_command":
         command = str(args.get("CommandLine") or "").strip()
-        if _ROUTINE.match(command) and not _CHAIN.search(command) and one_command(command, shell) and not launch:
+        if _ROUTINE.match(command) and not _CHAIN.search(command) and one_command(command, shell) and not launch \
+                and not writes(command, shell) and reads_git(command, shell, _folders(payload)):
             return {"decision": "allow"}
         request = {"tool_name": shell, "input": {"command": command}, "description": args.get("toolSummary") or ""}
     elif name in ("write_file", "edit_file"):
@@ -610,6 +590,8 @@ def decide(payload: dict, *, state_dir: Path, agent_id: str, model: str) -> dict
     else:
         request = {"tool_name": name, "input": {k: v for k, v in args.items() if k != "toolSummary"},
                    "description": args.get("toolSummary") or ""}
+    import asyncio
+
     from .mailbox import DecisionStore
 
     permissions = Permissions(state_dir, DecisionStore(state_dir / "decisions"))

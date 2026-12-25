@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import commit_on, git
 
 from orq import cli
 from orq.config import load_profile
@@ -28,14 +28,8 @@ def _new(repo: Path, capsys, *args: str, kind: str = "implement", title: str = "
 
 
 def _branch(repo: Path, name: str, *files: str) -> None:
-    """A branch with a commit that writes those files; the project folder goes back to main."""
-    git(repo, "checkout", "-q", "-b", name)
-    for file in files:
-        (repo / file).parent.mkdir(parents=True, exist_ok=True)
-        (repo / file).write_text(f"# {name}\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", name)
-    git(repo, "checkout", "-q", "main")
+    """A branch with a commit that writes those files; the project folder stays on main."""
+    commit_on(repo, name, {file: f"# {name}\n" for file in files}, name)
 
 
 def test_warns_of_a_file_both_name_and_suggests_to_go_after(repo, capsys):

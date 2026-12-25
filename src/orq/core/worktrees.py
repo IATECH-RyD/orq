@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -33,7 +34,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,6 +44,14 @@ _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 #: how long ``_git`` waits for git before it cuts it; who deletes a whole work folder is given longer
 GIT_TIMEOUT_S = 120.0
+#: the same for the questions about a clash (``unmerged_files``, ``came_in``): only a measure, not worth a longer wait
+CLASH_TIMEOUT_S = 20.0
+#: how many commits of the project's branch are looked at to say with whom a branch clashed
+CLASH_COMMITS = 100
+#: how much of git's own error is told to the person
+WHY_LIMIT = 200
+#: the first git whose ``merge-tree`` writes the merged tree (``--write-tree``)
+MERGE_TREE_SINCE = (2, 38)
 GIT_FOLDER_TIMEOUT_S = 600.0
 
 #: a ticket in one of these is closed: nothing works it again (a failed one may go back to the queue)
@@ -253,8 +262,8 @@ def size_text(size: int) -> str:
     return ""                               # pragma: no cover
 
 
-#: a size kept is good for this long; then whoever may measures again: the open session (``measure``), whole and in a
-#: thread, or ``orq status`` in the seconds it has
+#: a size kept is good for at least this long; then whoever may (the open session, ``measure``, whole and in a thread,
+#: or ``orq status`` in the seconds it has) measures it again, but only if the folder had activity (``_to_measure``)
 MEASURE_AGAIN_S = 30 * 60
 #: what ``orq status`` may spend measuring the work folders: hundreds of thousands of files take minutes
 STATUS_SECONDS = 1.5
@@ -298,13 +307,64 @@ def _keep_sizes(state_dir: Path, measured: dict[str, tuple[float, int]]) -> None
         atomic_write_text(_sizes_file(state_dir), json.dumps(kept))
 
 
+def _claimed(state_dir: Path) -> set[str]:
+    """The tickets a live orq is working now, this one included (``state/claims``). Nothing is cleared here."""
+    from .lock import pid_alive
+
+    out: set[str] = set()
+    for path in (state_dir / "claims").glob("*.json"):
+        data = _read_json(path)
+        pid, ids = data.get("pid"), data.get("ids")
+        if isinstance(pid, int) and isinstance(ids, list) and pid and pid_alive(pid):
+            out.update(str(i) for i in ids)
+    return out
+
+
+def _to_measure(state_dir: Path, found: list[Path], kept: dict[str, tuple[float, int]], now: float) -> list[Path]:
+    """The folders of ``found`` worth walking: those never measured, and of those whose size is older than
+    ``MEASURE_AGAIN_S`` the ones that had activity since. The rest keep their size, with its age.
+
+    Activity is told without walking: an agent or a gate is working in the folder's ticket (a claim), the ticket was
+    saved since (every launch, gate and end of work saves it), or the folder's own modification time moved. A change
+    deep inside a folder made by hand, outside any ticket, is not seen. What is no work folder (the logs, which grow
+    inside their files) goes by age alone."""
+    claimed: set[str] | None = None
+    out = []
+    for folder in found:
+        entry = kept.get(str(folder))
+        if entry is None:
+            out.append(folder)
+            continue
+        at = entry[0]
+        if now - at < MEASURE_AGAIN_S:
+            continue
+        if folder == state_dir / "logs":
+            out.append(folder)
+            continue
+        # ``T-001``, and ``T-001-rescate`` or ``T-001-integra``, which are its ticket's too
+        names = {folder.name, folder.name.rsplit("-", 1)[0]}
+        if claimed is None:
+            claimed = _claimed(state_dir)
+        if names & claimed or any(_touched(path, at) for path in
+                                  (folder, *(state_dir / "mailbox" / f"{name}.json" for name in names))):
+            out.append(folder)
+    return out
+
+
+def _touched(path: Path, since: float) -> bool:
+    try:
+        return os.stat(extended(path)).st_mtime >= since
+    except OSError:
+        return False
+
+
 def sizes(state_dir: Path, found: list[Path], seconds: float = STATUS_SECONDS) -> Sizes:
     """What ``found`` take, answered in about ``seconds``: from what is kept, measuring first what has no size yet and
-    then what is old. What does not fit in that time keeps its old size (``oldest`` says from when) or, without
-    one, what was counted of it (``whole`` is False)."""
+    then what is old and had activity (``_to_measure``). What does not fit in that time keeps its old size (``oldest``
+    says from when) or, without one, what was counted of it (``whole`` is False)."""
     deadline, now = time.monotonic() + seconds, time.time()
     kept, measured, out = _sizes_kept(state_dir), {}, Sizes()
-    due = [f for f in found if str(f) not in kept or now - kept[str(f)][0] >= MEASURE_AGAIN_S]
+    due = _to_measure(state_dir, found, kept, now)
     for folder in sorted(due, key=lambda f: kept.get(str(f), (0.0, 0))[0]):
         size, whole = size_within(folder, deadline)
         if whole:
@@ -321,14 +381,15 @@ def sizes(state_dir: Path, found: list[Path], seconds: float = STATUS_SECONDS) -
 
 
 def measure(state_dir: Path, found: list[Path]) -> None:
-    """Measure whole the folders whose size is not known or is old, one after another, and keep each as it ends: the
-    open session does it in a thread (``Scheduler._measure``), so that ``orq status`` only has to read."""
+    """Measure whole the folders whose size is not known, or is old and had activity (``_to_measure``), one after
+    another, and keep each as it ends: the open session does it in a thread (``Scheduler._measure``), so that
+    ``orq status`` only has to read."""
     with _cleaning(state_dir, "medidas") as mine:           # one orq per project at a time
-        for folder in found if mine else []:
-            at = _sizes_kept(state_dir).get(str(folder), (0.0, 0))[0]
-            if time.time() - at >= MEASURE_AGAIN_S and folder.is_dir():
+        for folder in _to_measure(state_dir, found, _sizes_kept(state_dir), time.time()) if mine else []:
+            if folder.is_dir():
+                started = time.time()       # what changes while it is walked is looked at again next time
                 size = size_bytes(folder)
-                _keep_sizes(state_dir, {str(folder): (time.time(), size)})
+                _keep_sizes(state_dir, {str(folder): (started, size)})
 
 
 def disk_line(profile) -> str:
@@ -765,21 +826,26 @@ def sweep(profile, box, busy: set[str], later: dict[str, float] | None = None, a
     return out
 
 
-def _git(root: Path, *args: str, timeout: float | None = None) -> tuple[int, str]:
+def _git(root: Path, *args: str, timeout: float | None = None, errors: bool = False) -> tuple[int, str]:
     """git's exit code and what it printed. One that does not end within ``timeout`` seconds (``GIT_TIMEOUT_S``; a
-    lock left behind, a network disk) is cut with what it started, and answers 124 and a text that says so."""
+    lock left behind, a network disk) is cut with what it started, and answers 124 and a text that says so.
+    ``errors``: one that fails (any code but 0 and 1) answers its error output instead. With ``-z`` what it printed
+    comes as it is: a blank at the start is part of the first name."""
     limit = timeout or GIT_TIMEOUT_S
     # to a file, not a pipe: a hook or a helper that outlived git would keep a pipe open past the limit
-    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
-        proc = subprocess.Popen(["git", *args], cwd=root, stdout=out, stderr=subprocess.DEVNULL,
+    with (tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out,
+          tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") if errors else nullcontext() as err):
+        proc = subprocess.Popen(["git", *args], cwd=root, stdout=out, stderr=err or subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)    # never a question nobody sees
         try:
             code = proc.wait(limit)
         except subprocess.TimeoutExpired:
             _cut(proc)
             return 124, f"git {args[0]} no acabó en {limit:g} s: orq lo cortó"
-        out.seek(0)
-        return code, out.read().strip()
+        said = err if err is not None and code not in (0, 1) else out
+        said.seek(0)
+        text = said.read()
+        return code, text if "-z" in args and said is out else text.strip()
 
 
 def _cut(proc: subprocess.Popen) -> None:
@@ -795,11 +861,28 @@ def _cut(proc: subprocess.Popen) -> None:
         proc.wait(5)
 
 
+def _asked(root: Path, *args: str) -> tuple[int, str, str]:
+    """``_git``, and why it could not answer: empty with codes 0 and 1 (git's yes and no), else its error, cut short."""
+    code, out = _git(root, *args, errors=True)
+    if code in (0, 1):
+        return code, out, ""
+    said = " ".join(out.split())
+    said = said if len(said) <= WHY_LIMIT else said[:WHY_LIMIT - 1] + "…"
+    if code == 124 and said:
+        return code, out, said                  # it already says which git was cut, and when
+    return code, out, f"git {args[0]} salió con código {code}" + (f": {said}" if said else "")
+
+
+def check_branch(root: Path, branch: str) -> tuple[bool | None, str]:
+    """``branch_exists``, with why it is not known (empty when it is)."""
+    code, _, why = _asked(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    return (True if code == 0 else False if code == 1 else None), why
+
+
 def branch_exists(root: Path, branch: str) -> bool | None:
     """Whether the local branch exists. Only git's exit code 1 says it does not: with any other than 0 (a git cut at
     its limit, a lock left behind, the disk) it is None, not known, and the caller must not delete or close on it."""
-    code, _ = _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-    return True if code == 0 else False if code == 1 else None
+    return check_branch(root, branch)[0]
 
 
 def current_branch(root: Path) -> str | None:
@@ -807,40 +890,106 @@ def current_branch(root: Path) -> str | None:
     return out if code == 0 and out else None
 
 
+def check_ancestor(root: Path, commit: str, target: str) -> tuple[bool | None, str]:
+    """Whether ``target`` holds ``commit``; None, and why, when git could not say. A commit that is no longer in the
+    repository is not in the branch either."""
+    code, _, why = _asked(root, "merge-base", "--is-ancestor", commit, target)
+    if code in (0, 1):
+        return code == 0, ""
+    return (False, "") if _git(root, "cat-file", "-e", commit)[0] == 1 else (None, why)
+
+
+def unmerged_files(folder: Path) -> list[str]:
+    """The files a merge or a rebase stopped half way left in conflict in ``folder``; empty if it cannot be known. It
+    never raises: it is asked in the middle of putting a branch up to date."""
+    try:
+        code, out = _git(folder, "diff", "--name-only", "--diff-filter=U", "-z", timeout=CLASH_TIMEOUT_S)
+    except OSError:
+        return []
+    return [name for name in out.split("\0") if name] if code == 0 else []
+
+
+def unquoted(name: str) -> str:
+    """A path as it is on disk from what git printed without ``-z``: one with accents comes between quotes with its
+    bytes in octal (``"a\\303\\261o.md"``), or with its backslashes already turned round (``lote._names``)."""
+    if len(name) < 2 or not (name[0] == name[-1] == '"'):
+        return name
+    raw = re.sub(rb"[\\/]([0-3][0-7]{2})", lambda m: bytes([int(m[1], 8)]), name[1:-1].encode("utf-8"))
+    return raw.decode("utf-8", errors="replace")
+
+
+def came_in(root: Path, ours: str, theirs: str, files: list[str]) -> list[tuple[str, str]]:
+    """``(commit, subject)`` of what ``theirs`` has and ``ours`` does not, newest first; only what touches ``files``
+    when there are any. Empty when git does not say in ``CLASH_TIMEOUT_S``."""
+    code, out = _git(root, "--literal-pathspecs", "log", "-n", str(CLASH_COMMITS), "--format=%H %s", f"{ours}..{theirs}",
+                     "--", *files, timeout=CLASH_TIMEOUT_S)
+    found = (line.partition(" ") for line in out.splitlines()) if code == 0 else ()
+    return [(sha, subject) for sha, _, subject in found if sha]
+
+
 def is_merged(root: Path, branch: str, target: str) -> bool:
     """Whether merging ``branch`` into ``target`` would change nothing. True for a branch that was merged,
     fast-forwarded or squashed (a squash leaves no trace in the history: only the content tells).
-    When in doubt (a conflict, an old git) it says no: the caller deletes on a yes."""
+    A no may be a doubt (a git that failed): whoever deletes, closes or says something on the answer asks
+    ``merged_state`` or ``check_merged``, which keep the doubt apart."""
     return merged_state(root, branch, target) is True
 
 
 def merged_state(root: Path, branch: str, target: str) -> bool | None:
     """``is_merged`` with the doubt apart: None when it cannot say yes only because git failed or was cut, for whoever
     would conclude something from a no."""
+    return check_merged(root, branch, target)[0]
+
+
+def check_merged(root: Path, branch: str, target: str) -> tuple[bool | None, str]:
+    """``merged_state``, with why it is not known (empty when it is)."""
     if _git(root, "merge-base", "--is-ancestor", branch, target)[0] == 0:
-        return True
-    code, out = _git(root, "merge-tree", "--write-tree", target, branch)
+        return True, ""
+    code, out, doubt = _asked(root, "merge-tree", "--write-tree", target, branch)
     if code == 0 and out:
-        tree_code, tree = _git(root, "rev-parse", f"{target}^{{tree}}")
-        return out.splitlines()[0].strip() == tree if tree_code == 0 else None
+        tree_code, tree, why = _asked(root, "rev-parse", f"{target}^{{tree}}")
+        if tree_code != 0:
+            return None, why or f"git rev-parse no dio el contenido de {target}"
+        return out.splitlines()[0].strip() == tree, ""
+    if code == 1 and out:
+        return False, ""            # it would conflict: it is not there (without a tree, git could not even try)
+    # compare the files the branch touched. With a git that has no such merge-tree a difference is a no; after one
+    # that failed or was cut only a yes counts: the files may differ just because the target changed them later
+    sure = code != 124 and _before_merge_tree(root)
+    doubt = doubt or "git merge-tree no dio ningún resultado"
+    code, base, why = _asked(root, "merge-base", target, branch)
     if code == 1:
-        return False                # it would conflict: it is not there
-    # git older than 2.38: compare the files the branch touched. After a merge-tree that was cut only a yes counts:
-    # the files may differ just because the target changed them later
-    no = None if code == 124 else False
-    code, base = _git(root, "merge-base", target, branch)
-    if code == 1:
-        return no                   # no history in common
+        return False, ""            # no history in common
     if code != 0 or not base:
-        return None
-    code, names = _git(root, "diff", "--name-only", base, branch)
-    files = [n for n in names.splitlines() if n.strip()]
-    if code != 0:
-        return None
+        return None, why or "git merge-base no dio ningún resultado"
+    files, why = _changed(root, base, branch)
+    if files is None:
+        return None, why
     if not files:
-        return True
-    code = _git(root, "diff", "--quiet", target, branch, "--", *files)[0]
-    return True if code == 0 else no if code == 1 else None
+        return True, ""
+    differ, why = _changed(root, target, branch)
+    if differ is None:
+        return None, why
+    if not files & differ:
+        return True, ""
+    return (False, "") if sure else (None, doubt)
+
+
+def _changed(root: Path, one: str, other: str) -> tuple[set[str] | None, str]:
+    """The files that differ between two commits; None, and why, when git could not say. For comparing with another such
+    list, never for giving the names back to git: there they would be patterns (``[a].md``), not fit in a command line
+    or, badly read, match nothing, which git takes for «no difference». Both sides of a rename are in it."""
+    code, names, why = _asked(root, "diff", "--name-only", "--no-renames", "-z", one, other)
+    if code != 0:
+        return None, why or "git diff no dio los archivos que cambia"
+    return {name for name in names.split("\0") if name}, ""
+
+
+def _before_merge_tree(root: Path) -> bool:
+    """Whether this git is known to be older than ``merge-tree --write-tree``."""
+    code, out = _git(root, "version")
+    found = re.search(r"(\d+)\.(\d+)", out) if code == 0 else None
+    return found is not None and (int(found[1]), int(found[2])) < MERGE_TREE_SINCE
 
 
 def is_clean(worktree: Path) -> bool:

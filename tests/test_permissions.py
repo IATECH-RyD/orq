@@ -518,7 +518,7 @@ def test_the_usual_commands_of_an_author_are_still_allowed(tmp_path):
             "git status --short", "git diff HEAD~1 -- src/x.py | head -40", 'git commit -m "fix(x): it\'s ${ya} $5 (T-001)"',
             "uv run python -m pytest -q -n 8 tests/test_x.py 2>&1 | tail -5", "npm test && npm run build", "git add a.py\ngit status",
             f'cd "{tmp_path.as_posix()}" && git log --oneline -3', "grep -nE 'a$|<(b)|\\d+' src/x.py", "uv run pytest -k 'a and not b'",
-            "git show HEAD:src/x.py", "git diff > /dev/null", "npm test\r\nnpm run build")),
+            "git show HEAD:src/x.py", f"git diff > {'/dev/null' if t == 'Bash' else '$null'}", "npm test\r\nnpm run build")),
         ("Bash", "git commit -F - <<'EOF'\nfeat: it's $x\n\n<(a) & más\nEOF"), ("Bash", "git commit -F - <<EOF\nuno\nEOF\n"),
         ("Bash", "uv run pytest \\\n  -q \\\n  tests"), ("Bash", 'grep "${PATRON}" ${x%.*}.py'),
         ("PowerShell", "git commit -m @'\nit's $x\n'@"), ("PowerShell", "git commit -m @'\nfeat(x): uno {y} (T-001)\n'@"),

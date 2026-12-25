@@ -3,7 +3,8 @@
 When a ticket ends (done, cancelled or failed) one line goes to ``state/<proyecto>/retro.jsonl`` with what orq
 already knows of it, gathered in one place: rounds and how the blocking findings evolved, the corrected cost
 and tokens per role, which corrections of its author started in a clean session, why it escalated, notes, minutes waiting for permissions, gates that failed and how long
-each took, and the models of each role. Nothing is asked of any model. A ticket that is reopened and closed
+each took, the models of each role, and the clashes of its branch with the project's (``Ticket.clashes``) with the
+corrections they cost. Nothing is asked of any model. A ticket that is reopened and closed
 again gets a new card.
 """
 
@@ -14,10 +15,92 @@ import re
 import time
 from pathlib import Path
 
+from . import worktrees
 from .models import TERMINAL_STATES, Ticket
 
 FILE = "retro.jsonl"
 _GATE_FAIL = re.compile(r"la compuerta «([^»]+)» falló")
+
+
+#: what a clash is: of text (git), or of behaviour (an integration gate that passed before joining both branches)
+TEXT, JOINED = "texto", "al juntar"
+#: how it ended: orq put both together by itself, it waits for whoever leads, or its author had to correct it
+BY_ORQ, ESCALATED, BY_AUTHOR = "orq", "escaló", "autor"
+_TICKET = re.compile(r"\bT-\d+\b")
+MAX_FILES = 50
+
+
+# -- clashes with the project's branch (``Ticket.clashes``) ------------------------------------------------
+
+def clash(box, ticket_id: str, root: Path, ours: str, theirs: str, *, where: str, outcome: str = ESCALATED,
+          files: list[str] | None = None, gate: str = "") -> str:
+    """Write down on the ticket that its branch (``ours``) clashed with the project's (``theirs``), and with which
+    tickets: those whose work, not in ``ours``, touches the same ``files``. ``gate``: no text clashed, but that
+    integration gate failed once joined; then, all that came in. Only a measure: it never raises, and returns why it
+    could not be written ("" when it was)."""
+    try:
+        files = [worktrees.unquoted(name) for name in files or []][:MAX_FILES]
+        kind = JOINED if gate else TEXT
+        still = _open(box.get(ticket_id))
+        if still and (still["kind"], still["files"], still["target"], still.get("gate", "")) == (kind, files, theirs, gate):
+            return ""                   # the same one, found again: nobody has solved it yet
+        with_, commits = _with(box, ticket_id, worktrees.came_in(root, ours, theirs, files))
+        item = {"at": time.time(), "kind": kind, "where": where, "files": files, "with": with_, "commits": commits,
+                "target": theirs, "outcome": outcome, "rounds": 0, "settled": 0.0}
+        if gate:
+            item["gate"] = gate
+        ticket = box.get(ticket_id)
+        if outcome == BY_ORQ:
+            item["settled"] = item["at"]
+        else:
+            settle(ticket)              # what there is to solve now is this one: a correction is counted once
+        ticket.clashes = [*(ticket.clashes or []), item]
+        box.save(ticket)
+        return ""
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+def _with(box, ticket_id: str, came: list[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """The tickets behind those commits (by the commit each became, else by the T-NNN in its subject), and the short
+    hashes of those that say none."""
+    merged = {t.merged_commit: t.id for t in box.list() if t.merged_commit} if came else {}
+    tickets: list[str] = []
+    commits: list[str] = []
+    for sha, subject in came:
+        named = _TICKET.search(subject)
+        who = merged.get(sha) or (named[0] if named else "")
+        if not who:
+            commits.append(sha[:9])
+        elif who != ticket_id and who not in tickets:
+            tickets.append(who)
+    return tickets[:10], commits[:5]
+
+
+def _open(ticket: Ticket) -> dict | None:
+    """The clash not solved yet, if there is one (never more: ``clash``)."""
+    return next((c for c in ticket.clashes or [] if not c.get("settled")), None)
+
+
+def author_turn(ticket: Ticket) -> None:
+    """Its author worked with a clash to solve: it went back to its author, and that turn is what it cost."""
+    item = _open(ticket)
+    if item is not None:
+        item["outcome"] = BY_AUTHOR
+        item["rounds"] = int(item.get("rounds") or 0) + 1
+
+
+def settle(ticket: Ticket) -> None:
+    """Both branches are together and the gates pass: the author's turns from now on are not for that clash."""
+    item = _open(ticket)
+    if item is not None:
+        item["settled"] = time.time()
+
+
+def joined(ticket: Ticket) -> None:
+    """orq put the ticket's branch together with the project's: from now on, no clash written means none."""
+    if ticket.clashes is None:
+        ticket.clashes = []
 
 
 def _permission_waits(state_dir: Path, ticket_id: str) -> tuple[int, float]:
@@ -98,6 +181,9 @@ def card(ticket: Ticket, state_dir: Path) -> dict:
         "escalations": escalations[-5:],
         "gate_failures": sorted({m for h in ticket.events for m in _GATE_FAIL.findall(h.note or "")}),
         "gates": _gates(ticket),
+        # None: not measured, which is not the same as none
+        "clashes": None if ticket.clashes is None else [dict(c) for c in ticket.clashes],
+        "clash_rounds": None if ticket.clashes is None else sum(int(c.get("rounds") or 0) for c in ticket.clashes),
         "notes": _notes(state_dir, ticket.id),
         "permission_requests": waits, "permission_wait_min": round(waited / 60, 1),
         "merge_steps": [{"step": s.get("key"), "state": s.get("state"),

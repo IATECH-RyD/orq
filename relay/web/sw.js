@@ -1,7 +1,7 @@
 // Service worker: keeps the app shell so the app opens without network, and turns the relay's
 // empty pushes into notices by asking the relay what is waiting (protocol §7).
 
-const VERSION = 'orq-shell-v29';
+const VERSION = 'orq-shell-v30';
 const SHELL = [
   './',
   'index.html',

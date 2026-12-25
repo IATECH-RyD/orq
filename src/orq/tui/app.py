@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import time
 from collections import deque
 from typing import Callable
@@ -25,7 +24,7 @@ from ..core.fleet import fmt_tokens
 from ..core.hub import Hub, LaunchRefused
 from ..core.labs import badge
 from ..core.maestro import INIT_PROMPT, MAESTRO_ID, MaestroSession
-from ..core.mailbox import MailboxError, atomic_write_text
+from ..core.mailbox import MailboxError
 from ..core.scheduler import Scheduler
 from . import render
 from .prompt import PromptBox, Suggestions
@@ -50,6 +49,11 @@ from .screens import (
     TicketScreen,
 )
 
+#: the light on the schema's lines is drawn every this many ms, four times a second
+PULSE_MS = 250
+#: how long one frame of the light lasts (``SchemaView.animate_links`` moves one): each drawing moves the frames that
+#: fit since the last one, so that it travels as fast as when every frame was drawn
+FRAME_MS = 90
 #: value of ``resume`` that means "show me the list and let me choose"
 PICK = "?"
 #: goes back to F3 from what was opened there; True: on that same item, since nothing was done with it
@@ -158,6 +162,8 @@ class OrqApp(App[int]):
         self._spend_cache: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._gpu_ticks = 0
         self._gpu_reading = False
+        #: ms of the light's movement not yet drawn (``_pulse_links``): a drawing is not a whole number of frames
+        self._pulse_ms = 0
         #: «Te toca» (core/pendientes.py): the file as the timer last saw it, so that it is read again only when it
         #: changes, and the note it was last told about (a corrupt file is said once, not every second)
         self._pendientes_stamp: object = False
@@ -221,7 +227,7 @@ class OrqApp(App[int]):
         if self._rc_spec is not None:
             self._start_remote()
         self.set_interval(1.0, self._refresh_fleet)
-        self.set_interval(0.09, self._pulse_links)
+        self.set_interval(PULSE_MS / 1000, self._pulse_links)
         self.set_interval(2.0, self._refresh_tickets)
         self.set_interval(1.0, self._refresh_pendientes)
         self.set_interval(1.5, self._tick)
@@ -457,9 +463,12 @@ class OrqApp(App[int]):
 
     @drawing
     def _pulse_links(self) -> None:
-        """Move the light along the lines of the schema, only while it is on screen and something is working."""
-        if self.orq_view == "schema" and len(self.screen_stack) == 1:
-            self._main(SchemaView).animate_links()
+        """Move the light along the lines of the schema, only while it is on screen and an agent is at work."""
+        if self.orq_view == "schema" and len(self.screen_stack) == 1 and self.hub.fleet.live():
+            schema = self._main(SchemaView)
+            frames, self._pulse_ms = divmod(self._pulse_ms + PULSE_MS, FRAME_MS)
+            schema._frame += frames - 1             # the last one is moved, and drawn, by ``animate_links``
+            schema.animate_links()
 
     def _sync_schema(self) -> None:
         talk = ""
@@ -496,10 +505,8 @@ class OrqApp(App[int]):
             "model": v.model + (f" {v.effort}" if v.effort else ""), "ticket": v.ticket_id,
             "state": v.shown_state(now, stall), "activity": shorten(v.shown_activity, 80),
         } for v in views if v.live or (v.ended and now - v.ended < 300) or v.conversation]
-        try:
-            atomic_write_text(self.hub.state_dir / "fleet.json", json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
-        except OSError:
-            pass
+        from ..rc.session import write_fleet
+        write_fleet(self.hub.state_dir, agents, now)
 
     @drawing
     def _refresh_tickets(self) -> None:

@@ -143,9 +143,10 @@ def test_locks_that_cannot_be_read_are_not_locks_let_go(repo, monkeypatch):
 
 def test_say_reaches_an_open_session_through_its_inbox(repo, monkeypatch, capsys):
     from orq import cli
+    from orq.ordenes import sesion
 
-    monkeypatch.setattr(cli, "_interface_open", lambda profile: True)
-    monkeypatch.setattr(cli, "_holder_kind", lambda profile: "rc")
+    monkeypatch.setattr(sesion, "_interface_open", lambda profile: True)
+    monkeypatch.setattr(sesion, "_holder_kind", lambda profile: "rc")
     assert cli.main(["say", "mira", "T-003", "-C", str(repo)]) == 0
     assert "buzón" in capsys.readouterr().out
     [letter] = eventos.take(load_profile(repo).state_dir)

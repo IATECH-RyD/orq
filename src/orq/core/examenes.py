@@ -265,7 +265,8 @@ def give(profile, box, reviewer: str, n: int = 1, exam_id: str | None = None) ->
                           brief="Audita este cambio como cualquier otro.", target=exam["commit"], base=exam["base"],
                           reviewed_model=reviewed, created_by="orq", exam=exam["id"],
                           reviews=[M.ReviewReq(engine=spec.engine, model=spec.model, effort=spec.effort,
-                                               role="auditor", mode="blind_audit")])
+                                               role="auditor", mode="blind_audit",
+                                               timeout_min=profile.limits.turn_timeout_min)])
         box.create(ticket)
         exam.setdefault("given", []).append({"reviewer": label, "ticket": ticket.id, "at": time.time()})
         save(profile.state_dir, exam)

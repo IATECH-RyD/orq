@@ -24,6 +24,7 @@ from orq.core.lock import InstanceLock, pid_alive
 from orq.core.maestro import MAESTRO_ID, MaestroSession, build_instructions
 from orq.core.models import AgentReq, ReviewReq, RunRecord, Ticket
 from orq.core.scheduler import Scheduler
+from orq.ordenes import comun, diagnostico, ticket_ver
 from orq.tui import render
 from orq.tui.app import OrqApp
 
@@ -245,11 +246,11 @@ async def test_usage_command_lists_each_run_with_its_tokens(repo, capsys):
     hub.mailbox.create(Ticket(id="T-001", kind="research", title="x", author=AgentReq(model="opus", effort="high", role="investigador")))
     await Scheduler(hub).run_ticket("T-001")
     await hub.stop_all()
-    assert cli.cmd_usage(cli.build_parser().parse_args(["usage", "-C", str(repo)])) == 0
+    assert diagnostico.cmd_usage(cli.build_parser().parse_args(["usage", "-C", str(repo)])) == 0
     out = capsys.readouterr().out
     assert "T-001" in out and "investigador" in out and "opus high" in out and "120/20" in out
     assert "Por modelo:" in out
-    assert cli.cmd_ticket(cli.build_parser().parse_args(["ticket", "show", "T-001", "-C", str(repo)])) == 0
+    assert ticket_ver.cmd_ticket_ver(cli.build_parser().parse_args(["ticket", "show", "T-001", "-C", str(repo)])) == 0
     shown = capsys.readouterr().out
     assert "ejecuciones" in shown and "120/20" in shown and "sesión " in shown
 
@@ -274,10 +275,10 @@ def test_the_project_is_the_same_wherever_the_maestro_runs_orq(repo, tmp_path, m
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     monkeypatch.setenv("ORQ_PROJECT", stamped["ORQ_PROJECT"])
-    assert cli._profile(cli.build_parser().parse_args(["status"])).root == repo.resolve()
+    assert comun._profile(cli.build_parser().parse_args(["status"])).root == repo.resolve()
     # -C wins over it, before or after the subcommand
     for argv in (["-C", str(elsewhere), "status"], ["status", "-C", str(elsewhere)]):
-        assert cli._profile(cli.build_parser().parse_args(argv)).root == elsewhere.resolve()
+        assert comun._profile(cli.build_parser().parse_args(argv)).root == elsewhere.resolve()
 
 
 def test_the_maestro_knows_a_preview_is_not_research(repo):

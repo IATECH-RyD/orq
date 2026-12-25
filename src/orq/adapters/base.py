@@ -43,8 +43,18 @@ PERSON_ONLY = ("ticket approve", "ticket close", "ticket cancel", "ticket integr
 AGENT_NEVER = ("pendientes", "ticket alcance", "ticket criterios", "ticket despues", "ticket tiempo", "publicar",
                "self-update", "update", "perfil", "permiso answer", "ticket resolve", "rsi")
 
+#: the lock of the phone connected over adb. An author that may have to wait for it runs ``orq telefono``
+#: (core/telefono.py) without asking: which tickets declared it, ``orq telefono`` itself looks at
+PHONE_LOCK = "phone"
+PHONE_RULES = ("Bash(orq telefono*)", "PowerShell(orq telefono*)")
+
 #: built-in tools by what the agent is for (names as Claude Code spells them)
 READ_TOOLS = ("Read", "Grep", "Glob")
+#: what a research ticket created with ``--web`` adds to its reader: searching and opening pages, by engine and as
+#: each one names them. An engine that is not here has none that orq knows how to give: ``orq ticket new`` says so.
+#: agy 1.6.3 lists ``read_url_content`` when it starts but does not hand it to Gemini Neon in print mode (measured:
+#: only ``search_web``), so what is said of agy never promises that it opens pages
+WEB_TOOLS = {"claude": ("WebSearch", "WebFetch"), "agy": ("search_web", "read_url_content")}
 WRITE_TOOLS = ("Read", "Edit", "Write", "Grep", "Glob", "Bash", "PowerShell")
 #: the Maestro may hand a search to a native subagent so the reading does not fill its own context
 MAESTRO_TOOLS = ("Read", "Grep", "Glob", "Bash", "PowerShell", "Task", "TaskStop")
@@ -100,6 +110,8 @@ class RunSpec:
     autopilot: bool = False
     #: built-in tools to add to the short list this kind of agent gets
     extra_tools: list[str] = field(default_factory=list)
+    #: a reader that may also search the web and open pages (``orq ticket new --web``); nothing in any other mode
+    web: bool = False
     #: offer every built-in tool of the CLI instead of the short list (never for an agent that only reads)
     all_tools: bool = False
     #: MCP servers to load: "none", "project" (the working folder's .mcp.json) or "all" (the user's own too)
@@ -108,9 +120,19 @@ class RunSpec:
     #: a larger context is a derived model with its own name
     served_model: str | None = None
 
+    def __post_init__(self) -> None:
+        # ``lock_names``: only the run of a ticket has it (core/runner.py ``TicketSpec``)
+        names = {str(name).strip().lower() for name in getattr(self, "lock_names", None) or []}
+        if self.mode == MODE_AUTHOR and self.ticket_id and PHONE_LOCK in names:
+            self.allowed_tools = list(dict.fromkeys([*self.allowed_tools, *PHONE_RULES]))
+
     @property
     def lab(self) -> str:
         return lab_of(self.model)
+
+    def web_tools(self) -> list[str]:
+        """The engine's tools for the web, only for a reader whose ticket carries it."""
+        return list(WEB_TOOLS.get(self.engine, ())) if self.web and self.mode == MODE_READONLY else []
 
     def tools(self) -> list[str] | None:
         """Built-in tools for this run, or ``None`` for everything the CLI has.
@@ -121,7 +143,7 @@ class RunSpec:
         let it act behind the orchestrator's back.
         """
         if self.mode == MODE_READONLY:
-            return list(READ_TOOLS)
+            return [*READ_TOOLS, *self.web_tools()]
         if self.all_tools:
             return None
         if self.mode == MODE_MAESTRO:

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import fake_argv, git
+from conftest import commit_on, fake_argv, git
 
 from orq import cli
 from orq.config import load_profile
@@ -35,7 +35,7 @@ def told(monkeypatch):
 
 def _setup(repo: Path, toml: str = "") -> tuple[Hub, Scheduler]:
     """A list of twenty lines on main, so that two tickets may touch the same file far apart."""
-    (repo / "lista.txt").write_text(LINES, encoding="utf-8")
+    (repo / "lista.txt").write_text(LINES, encoding="utf-8", newline="\n")
     if toml:
         (repo / "orq.toml").write_text(toml, encoding="utf-8")
     git(repo, "add", "-A")
@@ -46,16 +46,7 @@ def _setup(repo: Path, toml: str = "") -> tuple[Hub, Scheduler]:
 
 def _branch(repo: Path, ticket_id: str, files: dict[str, str], base: str = "main") -> str:
     """The branch an author left for a ticket, made on ``base``; the project folder stays on main."""
-    name = f"orq/{ticket_id.lower()}"
-    git(repo, "checkout", "-q", "-b", name, base)
-    for path, text in files.items():
-        (repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (repo / path).write_text(text, encoding="utf-8")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", f"trabajo de {ticket_id}")
-    commit = git(repo, "rev-parse", "HEAD")
-    git(repo, "checkout", "-q", "main")
-    return commit
+    return commit_on(repo, f"orq/{ticket_id.lower()}", files, f"trabajo de {ticket_id}", base)
 
 
 def _line(n: int, text: str, source: str = LINES) -> str:

@@ -75,17 +75,45 @@ def find_blender() -> str | None:
     return None
 
 
-def other_requests_waiting(mailbox, except_id: str) -> bool:
+def other_requests_waiting(mailbox, except_id: str, profile=None, *, made: bool = False,
+                           blocked_too: bool = False) -> bool:
     """Whether another asset ticket still has to generate, so it is worth leaving the server up.
 
-    A ticket under review does not count: its review runs in the cloud and needs no card.
+    A ticket under review does not count: its review runs in the cloud and needs no card. Nor does one in the queue that
+    cannot generate yet because it waits for another ticket: the concept it starts from (``--image ticket:T-NNN``) or
+    what it goes after (``--despues-de``, looked at with ``profile``). ``made``: ``except_id`` has just generated, so
+    what starts from it can go on at once if nobody reviews it. ``blocked_too``: count the ones that wait as well.
     """
     from . import models as M
 
     generating = (M.QUEUED, M.PREPARING, M.AUTHORING)
     for ticket in mailbox.list():
         if ticket.id != except_id and ticket.kind == "asset" and ticket.state in generating:
+            if blocked_too or ticket.state != M.QUEUED or not _waits(mailbox, ticket, profile, except_id, made):
+                return True
+    return False
+
+
+def _waits(mailbox, ticket, profile, except_id: str, made: bool) -> bool:
+    """Whether a queued asset ticket cannot generate yet, as the scheduler would see it (it changes nothing)."""
+    from . import despues, models as M
+    from .mailbox import MailboxError
+
+    source_id = ticket.asset.source_ticket if ticket.asset else None
+    if source_id:
+        try:
+            source = mailbox.get(source_id)
+        except MailboxError:
             return True
+        if not (made and source_id == except_id and not source.reviews):
+            verdicts = [v for v in source.verdicts if v.get("mode") == "asset"]
+            if source.state not in (M.AWAITING_HUMAN, M.DONE) or (verdicts and verdicts[-1].get("verdict") != "APPROVE"):
+                return True
+    if ticket.after and profile is not None:
+        try:
+            return bool(despues.pending(profile, mailbox, ticket))
+        except OSError:                 # no git to ask: not known, it counts
+            return False
     return False
 
 

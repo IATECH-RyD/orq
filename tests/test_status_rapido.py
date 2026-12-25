@@ -16,6 +16,7 @@ from orq.core import despues, models as M, worktrees
 from orq.core.hub import Hub
 from orq.core.models import AgentReq, Ticket
 from orq.core.scheduler import Scheduler
+from orq.ordenes import estado
 
 MB = 1024 * 1024
 
@@ -148,7 +149,7 @@ def test_it_does_not_wait_for_a_git_that_takes_long(repo, monkeypatch, capsys):
     who = AgentReq(model="haiku", role="lector")
     box.create(Ticket(id="T-001", kind="research", title="x", author=who, state=M.ESCALATED))
     box.create(Ticket(id="T-002", kind="research", title="y", author=who, after=["T-001"]))
-    monkeypatch.setattr(cli, "WAITS_SECONDS", 0.2)
+    monkeypatch.setattr(estado, "WAITS_SECONDS", 0.2)
     monkeypatch.setattr(despues, "annotate", lambda *a: time.sleep(8))
     capsys.readouterr()
     started = time.monotonic()

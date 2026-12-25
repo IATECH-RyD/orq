@@ -7,7 +7,7 @@
 
 import { h, icon, clear, setText, fmtAgo } from '../dom.js';
 import { S, canOrder } from '../state.js';
-import { button, sheet, toast } from '../ui.js';
+import { button, sheet, toast, orderError, lateRefusal } from '../ui.js';
 import { route } from './esquema.js';
 
 const SEEN_KEY = 'orq.lote.visto';
@@ -150,7 +150,7 @@ export async function openBatchPlan(ctx) {
     go.disabled = true;
     setText(said, '');
     try {
-      const res = await ctx.net.order({ op: 'batch.run', shown: shownOf(plan) }, { timeout: 120000 });
+      const res = await ctx.net.order({ op: 'batch.run', shown: shownOf(plan) }, { timeout: 120000, late: lateRefusal('Integrar todos') });
       box.close();
       toast(res.text || 'Integración pedida.', { kind: res.stopped ? 'error' : 'ok', ms: 9000 });
     } catch (err) {
@@ -158,6 +158,12 @@ export async function openBatchPlan(ctx) {
       if (answer && answer.changed && answer.plan) {
         plan = answer.plan;
         draw(true);
+        return;
+      }
+      if (err && err.code === 'timeout') {
+        // it may still be going through them: no «try again» on a button that would ask for it twice
+        box.close();
+        orderError(err, 'los tickets');
         return;
       }
       setText(said, err.message);

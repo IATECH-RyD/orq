@@ -65,7 +65,8 @@ def _inside(path: str, root: Path) -> bool:
 
 
 def _adb_under_phone(command: str, shell: str) -> bool:
-    """Whether every adb of a command runs under ``orq lock run --name phone``, which takes the lock for it."""
+    """Whether every adb of a command runs under ``orq lock run --name phone``, which takes the lock for it. An
+    ``orq telefono`` that only names adb (in the text it writes) takes it by itself."""
     from . import lanzamiento
     from .permissions import split_chain
 
@@ -74,6 +75,8 @@ def _adb_under_phone(command: str, shell: str) -> bool:
         return False
     for part in parts:
         if not _ADB.search(part):
+            continue
+        if (lanzamiento.argv_of(part, shell) or [])[:2] == ["orq", "telefono"]:
             continue
         try:
             order = lanzamiento.order_of(part)

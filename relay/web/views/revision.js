@@ -209,6 +209,8 @@ export function reviewPanel(full, { reviewerOf, fileHref, onResolve = null, notI
         f.fix ? h('div', { class: 'rv-fix' }, h('b', { text: 'Propuesta' }), h('p', { text: f.fix })) : null,
         f.citation ? h('p', { class: 'rv-cit ' + (f.citation === 'ok' ? 'good' : 'warnish') },
           f.citation === 'ok' ? 'Cita verificada contra el código.' : 'Cita sin verificar: ' + f.citation) : null,
+        // orq found the quote somewhere else in the file: the line above is the real one (core/review.py)
+        f.line_given != null ? h('p', { class: 'rv-cit warnish', text: `Línea recolocada: el revisor dio la ${f.line_given}.` }) : null,
         settle));
   }
 

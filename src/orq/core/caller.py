@@ -22,6 +22,8 @@ from ..adapters.base import MODE_MAESTRO, PERSON_ONLY
 
 PERSON = "humano"
 MAESTRO = "maestro"
+#: ``ORQ_MODE`` of a gate whose orq has an identity (core/scheduler.py ``gate_environment``)
+GATE = "gate"
 
 #: of those, the ones the Maestro may run (when the person asks, or by the project's ``[integrate] by``); and
 #: switching full power off, when it deems the goal met (core/pleno.py)
@@ -112,6 +114,34 @@ def launched_by_agent() -> str:
         if mode and mode != MODE_MAESTRO:
             return env.get("ORQ_ROLE") or "agente"
     return ""
+
+
+def identity_above() -> str | None:
+    """Who orq launched above this process, an agent or the Maestro (its ``ORQ_ROLE``); "" when nobody, None when it
+    cannot be told. A gate's own processes (``ORQ_MODE=gate``) say nothing: that variable is the one an agent could put
+    on itself, and what orq gave to the process of an agent above it cannot be changed from below.
+
+    A process of the system at the top of the chain cannot be read and is nobody's; one that cannot be read with others
+    above it, or that is gone, might be an agent's. When none could be read, nothing is known."""
+    try:
+        import psutil
+
+        parents = psutil.Process().parents()
+        read = unread = False
+        for parent in parents:
+            try:
+                env = parent.environ()
+            except psutil.AccessDenied:
+                unread = True
+                continue
+            if unread:
+                return None
+            read = True
+            if (env.get("ORQ_MODE") or GATE) != GATE:
+                return env.get("ORQ_ROLE") or "agente"
+    except Exception:
+        return None
+    return "" if read else None
 
 
 def self_update_refusal(who: str) -> str | None:

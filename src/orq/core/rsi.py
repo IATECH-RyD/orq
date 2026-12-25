@@ -34,7 +34,9 @@ from . import models as M
 PERMISSION_REPEATS = 3
 #: a sentence in this many briefs or notes becomes a proposed author rule
 RULE_REPEATS = 3
+#: lessons one look proposes at most: in all, and from the reports of one ticket
 MAX_LESSONS = 6
+LESSONS_PER_REPORT = 3
 #: the first time lessons are looked for, only the tickets closed in this many days count
 FIRST_LESSON_DAYS = 14
 #: a gate or a test that passed only on the retry this many times becomes a proposal to look at it
@@ -50,9 +52,10 @@ REREAD_TURNS = 60
 REREAD_SAVING = 0.25
 AFTER_COMPACT_EXTRA = 20_000
 REREAD_KEY = "maestro.compact_reread_tokens"
-#: Claude's tariff relative to a token read without cache: read from cache, written to it, answered; and what the
-#: summary of a compaction takes to write
-CACHE_READ, CACHE_WRITE, ANSWERED = 0.1, 1.25, 5.0
+#: Claude's tariff relative to a token read without cache: read from cache, written to it, answered. Writing is that of
+#: the one-hour cache, the one Claude Code used in both calls measured (sondas/2026-11-19: their bills come out exact
+#: with these three); in the five-minute one it would be 1.25. And what the summary of a compaction takes to write
+CACHE_READ, CACHE_WRITE, ANSWERED = 0.1, 2.0, 5.0
 SUMMARY_TOKENS = 5_000
 
 
@@ -224,8 +227,8 @@ def _compact_by_reread(profile: Profile) -> list[Proposal]:
     an earlier version) the saving is not known, and nothing is proposed."""
     from .conversations import ConversationStore, _count, _usd
 
-    if profile.maestro_compact_reread_tokens:
-        return []
+    if profile.maestro_compact_reread_tokens or "maestro_compact_tokens" not in profile.model_fields_set:
+        return []               # orq's default by size is on, and naming another key would turn it off
     if any(p.kind == "compactar" and (p.state == "abierta" or p.change.get("key") == REREAD_KEY) for p in known(profile)):
         return []               # asked once, and not while the one by size waits for an answer
     folder = profile.state_dir / "conversations"
@@ -303,7 +306,7 @@ def _sentences(text: str) -> list[str]:
         if line.strip().startswith("#") or line.strip().endswith(":"):
             continue                        # a heading of the brief's template, not a rule
         line = line.strip().lstrip("-*•0123456789. ").strip()
-        for piece in re.split(r"(?<=[.;])\s+", line):
+        for piece in re.split(r"(?<=\.)\s+", line):      # not at a semicolon: what it joins is one rule
             piece = piece.strip()
             if 25 <= len(piece) <= 220:
                 out.append(piece)
@@ -409,16 +412,31 @@ def _lessons_mark(profile: Profile) -> Path:
 
 def lesson_proposals(profile: Profile) -> list[Proposal]:
     """The new lessons of the authors' reports of the tickets closed since the last look (the first time, in the last
-    ``FIRST_LESSON_DAYS`` days), the oldest first, that neither the memory nor the manuals have. Moves the mark of
-    that last look: up to now, or to the first ticket whose lessons did not fit, which waits for the next one."""
+    ``FIRST_LESSON_DAYS`` days) that were never proposed and that neither the memory nor the manuals have."""
+    return _new_lessons(profile)[0]
+
+
+def _lesson_key(proposal: Proposal) -> str:
+    """The text of a proposed lesson without its «Lección de T-n:», to compare it however it was written."""
+    return _flat(re.sub(r"^Lección de [^:]+:", "", proposal.memory))
+
+
+def _new_lessons(profile: Profile) -> tuple[list[Proposal], int]:
+    """What ``lesson_proposals`` gives and how many new lessons were left out: ``LESSONS_PER_REPORT`` per ticket and
+    ``MAX_LESSONS`` in all, one of each ticket before a second of any, the ticket closed last first. Moves the mark of
+    the last look up to now: a report is looked at once, and what was left out does not come back."""
     from . import memory
     from .mailbox import atomic_write_text
 
     started = time.time()
+    before = [p for p in known(profile) if p.kind == "leccion"]
     try:
         mark = float(json.loads(_lessons_mark(profile).read_text(encoding="utf-8"))["ts"])
     except (OSError, ValueError, KeyError, TypeError):
         mark = started - FIRST_LESSON_DAYS * 86400
+    # an earlier version left the mark at the first ticket whose lessons did not fit: the latest lesson it proposed
+    # says when it really looked
+    mark = max([mark, *(p.ts for p in before)])
     closed = _closed_tickets(profile)
     folder = profile.state_dir / "deliveries"
     reports: dict[str, list[Path]] = defaultdict(list)
@@ -426,30 +444,34 @@ def lesson_proposals(profile: Profile) -> list[Proposal]:
         ticket = path.name.split("-autor")[0]
         if closed.get(ticket, 0) > mark:
             reports[ticket].append(path)
-    kept = " ".join(_norm(e) for e in memory.entries(profile))
+    kept = " ".join(_flat(e) for e in memory.entries(profile))
     manuals = _flat(_manual_text(profile)) if reports else ""
-    seen = {p.id for p in known(profile)}
-    out: list[Proposal] = []
-    reached = started
-    for ticket in sorted(reports, key=lambda t: (closed[t], t)):
+    seen = {_lesson_key(p) for p in before}             # open, applied or set aside, whatever ticket it came from
+    found: list[tuple[int, float, str, str]] = []       # (place among its ticket's, -closed, ticket, lesson)
+    left = 0
+    for ticket in sorted(reports, key=lambda t: (-closed[t], t)):
+        taken = 0
         for lesson in _lessons_of(reports[ticket]):
-            if len(lesson) < 30 or _norm(lesson)[:60] in kept or _flat(lesson) in manuals:
+            key = _flat(lesson)
+            if len(lesson) < 30 or key in seen or key[:60] in kept or key in manuals:
                 continue
-            pid = _pid("leccion:" + _norm(lesson))
-            if pid in seen:
-                continue
-            if len(out) >= MAX_LESSONS:
-                reached = closed[ticket] - 0.001
-                break
-            seen.add(pid)
-            out.append(Proposal(pid, "leccion", f"A la memoria: «{lesson[:80]}»", f"lección del informe del autor de "
-                                f"{ticket}", memory=f"Lección de {ticket}: {lesson}"))
-        if reached != started:
-            break
+            seen.add(key)
+            if taken < LESSONS_PER_REPORT:
+                found.append((taken, -closed[ticket], ticket, lesson))
+                taken += 1
+            else:
+                left += 1
+    found.sort()
+    left += max(len(found) - MAX_LESSONS, 0)
+    out = [Proposal(_pid("leccion:" + _norm(lesson)), "leccion", f"A la memoria: «{lesson[:80]}»",
+                    f"lección del informe del autor de {ticket}", memory=f"Lección de {ticket}: {lesson}", ts=started)
+           for _, _, ticket, lesson in sorted(found[:MAX_LESSONS], key=lambda f: (-f[1], f[2], f[0]))]
+    if out and left:
+        out[0].title += f" (y {left} más sin proponer)"  # a title, for the notice to the Maestro to carry it
     path = _lessons_mark(profile)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps({"ts": reached}))
-    return out
+    atomic_write_text(path, json.dumps({"ts": max([started, *(closed[t] for t in reports)])}))
+    return out, left
 
 
 def _lessons_of(paths: list[Path]):
@@ -532,6 +554,34 @@ def reviewer_notes(profile: Profile) -> list[str]:
     return out
 
 
+# -- 7. clashes between tickets ------------------------------------------------------------------------------
+
+def clash_note(cards: list[dict]) -> str:
+    """How often the closed tickets clashed with what others had put in the project's branch; "" when none did. A card
+    without the measure (``clashes`` missing or None) is counted apart, never as a ticket without clashes."""
+    from .retro import BY_AUTHOR, JOINED, TEXT
+
+    last = {c.get("ticket"): c for c in cards}      # a ticket reopened and closed again has several cards
+    measured = [c["clashes"] for c in last.values() if isinstance(c.get("clashes"), list)]
+    if not any(measured):
+        return ""
+    text = [[k for k in clashes if k.get("kind") == TEXT] for clashes in measured]
+    clashed = [clashes for clashes in text if clashes]
+    # once per ticket: one that clashed twice in the same file does not make it a worse one for the rest
+    files = Counter(f for clashes in clashed for f in {f for k in clashes for f in k.get("files") or []})
+    top = sorted(files.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    back = sum(1 for clashes in clashed if any(k.get("outcome") == BY_AUTHOR for k in clashes))
+    apart = sum(1 for clashes in measured if any(k.get("kind") == JOINED for k in clashes))
+    line = f"choques: {len(clashed)} de {len(measured)} tickets cerrados con dato ({len(clashed) / len(measured):.0%})"
+    if top:
+        line += "; donde más: " + ", ".join(f"{name} ({n})" for name, n in top)
+    line += f"; {back} volvieron al autor" if back != 1 else "; 1 volvió al autor"
+    if apart:
+        line += f"; {apart} con una compuerta que falló solo al juntar"
+    unknown = len(last) - len(measured)
+    return line + (f". Sin dato: {unknown}" if unknown else "")
+
+
 # -- the whole pass ------------------------------------------------------------------------------------------
 
 def analyse(profile: Profile) -> tuple[list[Proposal], list[str]]:
@@ -540,15 +590,24 @@ def analyse(profile: Profile) -> tuple[list[Proposal], list[str]]:
     from .retro import cards as read_cards
 
     cards = read_cards(profile.state_dir)
-    found = (permission_proposals(profile) + rule_proposals(profile) + budget_proposals(profile, cards)
+    lessons, left = _new_lessons(profile)
+    # the notice to the Maestro names only the first proposals: the one that says how many lessons were left goes there
+    first = lessons[:1] if left else []
+    found = (first + permission_proposals(profile) + rule_proposals(profile) + budget_proposals(profile, cards)
              + compact_proposals(profile)
              # a default that keeps falling short for one kind and difficulty (core/presupuesto.py)
              + presupuesto.proposals(profile)
              + unstable_proposals(profile, cards)
-             + lesson_proposals(profile))
+             + lessons[len(first):])
     old = {p.id: p for p in known(profile)}
     fresh = [p for p in found if p.id not in old]
     notes = reviewer_notes(profile)
+    if left:
+        notes.append(f"{left} lección(es) quedaron sin proponer (como mucho {LESSONS_PER_REPORT} por informe y "
+                     f"{MAX_LESSONS} por búsqueda): siguen en los informes de sus tickets, que no se vuelven a mirar")
+    clashes = clash_note(cards)
+    if clashes:
+        notes.insert(0, clashes)
     if cards:
         waited = sum(c.get("permission_wait_min") or 0 for c in cards)
         notes.insert(0, f"{len(cards)} tickets cerrados con ficha; {waited:.0f} min esperando permisos en total")

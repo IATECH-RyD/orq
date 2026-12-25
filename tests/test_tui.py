@@ -17,7 +17,7 @@ from orq.core.maestro import MAESTRO_ID
 from orq.core.models import AgentReq, Decision, Ticket
 from orq.tui.app import OrqApp
 from orq.tui.prompt import PromptBox
-from orq.tui.schema import SchemaView
+from orq.tui.schema import Drop, SchemaView
 from orq.tui.screens import ConfirmScreen, DecisionScreen, InboxScreen, MaestroPicker, TicketScreen
 
 SIZE = (150, 44)
@@ -203,11 +203,64 @@ async def test_while_orq_stops_its_agents_the_screen_goes_on_drawing(repo, monke
         assert "deteniendo los agentes" in str(app.query_one("#header", Static).render())
         app._refresh_tickets()
         assert app.query_one("#tickets", DataTable).row_count == 1
+        app.hub.fleet.register("a", role="autor", engine="claude", model="opus", ticket_id="T-001")
         ran.clear()
         app._pulse_links()
         app.action_refresh_quota()
         app._tick()                              # leaving: nothing new is launched
         assert ran == ["links", "go"]
+
+
+async def test_the_links_move_at_most_four_times_a_second_and_only_when_seen_with_an_agent_at_work(repo, monkeypatch):
+    every: dict[str, float] = {}
+    real = OrqApp.set_interval
+
+    def set_interval(self, interval, callback=None, **kwargs):
+        every[getattr(callback, "__name__", "")] = interval
+        return real(self, interval, callback, **kwargs)
+
+    monkeypatch.setattr(OrqApp, "set_interval", set_interval)
+    app = make_app(repo, no_maestro=True, view="schema")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        assert every["_pulse_links"] >= 0.25
+        ran = record_work(app, monkeypatch)
+
+        def pulsed() -> bool:
+            ran.clear()                          # no await inside: the real timer cannot run into it
+            app._pulse_links()
+            return ran == ["links"]
+
+        assert not pulsed()                      # no agent at work
+        view = app.hub.fleet.register("a", role="autor", engine="claude", model="opus", ticket_id="T-001")
+        assert pulsed()
+        app.orq_view = "table"                   # the schema is not on screen
+        assert not pulsed()
+        app.orq_view = "schema"
+        app.push_screen(ConfirmScreen("título", "pregunta"))
+        await pilot.pause(0.2)
+        assert not pulsed()                      # something covers it
+        await app.pop_screen()
+        view.state = F.DELIVERED
+        assert not pulsed()
+
+
+async def test_the_light_travels_as_fast_as_it_did_with_fewer_drawings(repo, monkeypatch):
+    app = make_app(repo, no_maestro=True, view="schema")
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.2)
+        app.hub.fleet.register("a", role="autor", engine="claude", model="opus", ticket_id="T-001")
+        schema = app.query_one(SchemaView)
+        drawn: list[int] = []
+        monkeypatch.setattr(schema, "_draw_links", lambda: drawn.append(schema._frame))
+        # no await from here on: neither the timers nor the next sync get in between
+        schema._wiring = (80, 40, [Drop(10, "white", 1, "white")], False, False)
+        start, app._pulse_ms = schema._frame, 0
+        for _ in range(36):                      # nine seconds of drawings, one every 250 ms
+            app._pulse_links()
+        assert len(drawn) == 36                  # one drawing each time, not one per frame
+        assert schema._frame - start == 100      # and the light where nine seconds of 90 ms frames took it
+        assert {b - a for a, b in zip(drawn, drawn[1:])} == {2, 3}
 
 
 async def test_a_timer_still_lets_other_errors_through(repo, monkeypatch):

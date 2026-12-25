@@ -10,7 +10,8 @@ the trail of full power included) and, if one does not end integrated, does not 
    branch exists and with no integration asked for yet. What whoever asks could not integrate on its own (the
    Maestro with ``[integrate] by = "maestro"``: only what is approved and clean; a branch that moved after it was
    delivered...) is left out, named, with the same words ``request`` would say. So is, whoever asks, one whose
-   reviewer asks for changes with grave findings none of which has a verified citation: that is decided one by one.
+   reviewer asks for changes with grave findings none of which has a verified citation: that is decided one by one;
+   and one whose branch git could not check, with git's error: it is neither integrated nor pending until it can.
 2. **Order** (``arrange``, pure): first the real dependencies (a ticket whose branch shares work, not yet in the
    project's branch, with another goes after it; one that shares it with a ticket out of the plan stays out);
    then the one that came to wait for the person first, then the lower id.
@@ -47,11 +48,11 @@ from typing import Callable, Iterable
 
 from ..config import Profile
 from . import models as M, worktrees
-from .integrate import Stop, _unmet, branch_of, request
+from .integrate import Stop, _unmet, branch_of, check_left_out, request
 from .mailbox import Mailbox, MailboxError
 
 #: the first git whose ``merge-tree`` writes the merged tree (``--write-tree``)
-MERGE_TREE_SINCE = (2, 38)
+MERGE_TREE_SINCE = worktrees.MERGE_TREE_SINCE
 #: the first git whose ``merge-tree --write-tree`` takes the base of the merge (``--merge-base``)
 MERGE_BASE_SINCE = (2, 40)
 #: the longest one git command of the plan may take, in seconds
@@ -276,6 +277,8 @@ class Left:
     files: list[str] = field(default_factory=list)
     #: who it clashes with: the project's branch by name, or ticket ids of the plan
     clashes_with: list[str] = field(default_factory=list)
+    #: git could not say whether its branch is integrated
+    unsure: bool = False
 
 
 @dataclass
@@ -374,10 +377,16 @@ def _doubted(ticket: M.Ticket) -> str:
             f"ticket resolve {ticket.id} <n> --why \"…\" (o intégralo suelto); si aplican, devuélvelo a su autor")
 
 
+def _unchecked(ticket: M.Ticket, why: str) -> Left:
+    """A ticket whose branch git could not check: out of the batch, and not said to be pending."""
+    return Left(ticket.id, ticket.title, f"no se pudo comprobar su rama {branch_of(ticket)} ({why}): ni se integra ni se da "
+                                         f"por integrada; vuelve a pedir el plan", unsure=True)
+
+
 def candidates(profile: Profile, tickets: list[M.Ticket], *, caller: str = "humano",
                pleno=None) -> tuple[list[M.Ticket], list[Left]]:
     """The tickets the batch could take, and those that wait but stay out: whoever asks could not integrate them on
-    their own, or a review still has to be decided on (``_doubted``)."""
+    their own, a review still has to be decided on (``_doubted``), or git could not say where their branch is."""
     found: list[M.Ticket] = []
     left: list[Left] = []
     for ticket in tickets:
@@ -387,6 +396,9 @@ def candidates(profile: Profile, tickets: list[M.Ticket], *, caller: str = "huma
             continue
         tip = _commit(profile.root, f"refs/heads/{branch_of(ticket)}")
         if not tip:
+            exists, why = worktrees.check_branch(profile.root, branch_of(ticket))
+            if exists is not False:
+                left.append(_unchecked(ticket, why or "git no dijo en qué commit está"))
             continue
         why = _refused(profile, ticket, tip, caller, pleno) or _doubted(ticket)
         if why:
@@ -547,7 +559,18 @@ def plan(profile: Profile, tickets: list[M.Ticket], *, caller: str = "humano", p
 
 def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, base: str, caller: str, pleno) -> Plan:
     root = profile.root
-    found, out.left = candidates(profile, tickets, caller=caller, pleno=pleno)
+    waiting, out.left = candidates(profile, tickets, caller=caller, pleno=pleno)
+    found: list[M.Ticket] = []
+    inside: set[str] = set()            # what they bring is already in the project's branch: asking only closes them
+    for t in waiting:
+        pending, why = check_left_out(profile, t)
+        if pending is None:
+            out.left.append(_unchecked(t, why))
+            continue
+        found.append(t)
+        if not pending:
+            inside.add(t.id)
+    unsure = {item.id for item in out.left if item.unsure}
     found.sort(key=lambda t: (awaiting_since(t), number(t.id), t.id))
     order = [t.id for t in found]
     by_id = {t.id: t for t in found}
@@ -591,10 +614,12 @@ def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, bas
     ahead_ids = {t.id for t in ahead}
     outside: dict[str, str] = {}
     for t in tickets:
-        if t.id in by_id or t.merged_commit or t.kind not in ("implement", "spike"):
+        if t.id in by_id or (t.merged_commit and t.id not in unsure) or t.kind not in ("implement", "spike"):
             continue
         if t.id in ahead_ids:
             why = "ya pedido, aún sin integrar"
+        elif t.id in unsure:
+            why = "no se pudo comprobar"
         else:
             why = "no la puedes integrar en el lote" if t.id in left_ids else t.state_label().lower()
         if t.state in M.TERMINAL_STATES:
@@ -604,7 +629,10 @@ def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, bas
             commit = _work_of(root, t)
             if not commit or _no_work(root, t, commit, delivered):
                 continue
-            theirs = _own(root, commit, base)
+            try:
+                theirs = _own(root, commit, base)
+            except Stop as exc:         # nor, then, which of the others are built on it
+                raise Stop(f"{t.id}: {exc}") from None
             holders = [i for i in order if commit != commits[i] and commits[i] not in theirs and
                        (commit in own[i] or (_first(t, theirs, by_id[i], own[i]) and
                                              _shares(own[i], theirs, thirds(own[i], theirs, {commits[i], commit}))))]
@@ -645,7 +673,8 @@ def _plan(profile: Profile, tickets: list[M.Ticket], out: Plan, target: str, bas
             return None
     against = f"{target} con lo ya pedido ({', '.join(out.ahead)})" if out.ahead else target
     placed, left = arrange(order, deps, files, fits, target, outside, against)
-    out.places = [Place(i, by_id[i].title, why, commits[i]) for i, why in placed]
+    out.places = [Place(i, by_id[i].title, why + (f"; lo que trae ya está en {target}: solo falta cerrarlo"
+                                                  if i in inside else ""), commits[i]) for i, why in placed]
     for i, why, files_, whom in left:
         if i in losses and not (deps[i] - {p for p, _ in placed}):
             who, lost, went_in = losses[i]

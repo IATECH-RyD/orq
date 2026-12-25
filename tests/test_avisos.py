@@ -12,7 +12,7 @@ import pytest
 from conftest import deliver_notices, fake_argv, git
 
 from orq import cli
-from orq.config import MaestroSpec, load_profile
+from orq.config import PROFILE_TEMPLATE, MaestroSpec, load_profile
 from orq.core import avisos, deliveries, events as E, locks, maestro_permits, models as M, pleno, resultado
 from orq.core.events import Ev
 from orq.core.hub import Hub, LaunchRefused
@@ -87,6 +87,22 @@ def _received(log: Path) -> list[str]:
 def _order(text: str, *parts: str) -> bool:
     places = [text.index(part) for part in parts]
     return places == sorted(places)
+
+
+def test_urgent_waiting_counts_only_what_asks_to_act_and_has_not_gone_out(repo):
+    hub, _ = _hub(repo)
+    assert not hub.avisos.urgent_waiting()
+    hub.avisos.add("un cerrojo quedó libre", urgent=False)
+    assert not hub.avisos.urgent_waiting()
+    hub.avisos.add("T-001 te espera")
+    assert hub.avisos.urgent_waiting()
+    batch = hub.avisos.take()                   # on its way
+    assert not hub.avisos.urgent_waiting()
+    hub.avisos.give_back(batch)
+    assert hub.avisos.urgent_waiting()
+    for item in batch:                          # held after a quota cut: it wakes nobody
+        item["held"] = True
+    assert not hub.avisos.urgent_waiting()
 
 
 async def test_claude_takes_the_urgent_ones_into_the_turn_under_way_with_what_waited(repo, tmp_path, monkeypatch):
@@ -325,7 +341,198 @@ async def test_an_informative_notice_goes_alone_after_the_longest_wait(repo):
     hub.avisos.add("orq rsi tiene 1 propuesta", urgent=False)
     await deliver_notices(hub, after=LATE)
     assert maestro.sent == ["[aviso de orq] orq rsi tiene 1 propuesta"]
-    assert avisos.MAX_WAIT_S == 15 * 60
+    assert avisos.MAX_WAIT_S == 2 * 3600
+
+
+# -- with tickets at work ------------------------------------------------------------------------------------
+
+def _at_work(hub: Hub, *ids: str, state: str = M.AUTHORING) -> None:
+    for tid in ids:
+        _ticket(hub, state, tid)
+
+
+def _informative(hub: Hub, kind: str) -> None:
+    """One informative notice of each kind, as orq itself says it."""
+    if kind == "integrado":
+        hub.avisos.ticket_settled(_moved(hub, "T-001", *DONE, merged_commit=COMMIT))
+    elif kind == "aprobado":
+        hub.avisos.ticket_settled(_moved(hub, "T-001", *APPROVED))
+    elif kind == "cuota":
+        hub.avisos.ticket_settled(_ticket(hub, M.PAUSED_QUOTA))
+    else:                   # what the scheduler and the reassignment say: a lock, orq rsi, a suggestion
+        hub.avisos.add(kind, urgent=False)
+    assert not hub.avisos._items[-1]["urgent"]
+
+
+KINDS = ["integrado", "aprobado", "cuota", "el cerrojo «unity» quedó libre", "orq rsi tiene 1 propuesta",
+         "reasigna T-007"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_informative_notice_opens_no_turn_while_a_ticket_is_at_work(repo, kind):
+    hub, maestro = _hub(repo)
+    _informative(hub, kind)
+    for state in sorted(M.ACTIVE_STATES):           # between two agents (its gates, a correction) it is at work too
+        ticket = hub.mailbox.get("T-050") if "T-050" in hub.mailbox.ids() else _ticket(hub, state, "T-050")
+        ticket.state = state
+        hub.mailbox.save(ticket)
+        await deliver_notices(hub, after=50 * LATE)
+        assert maestro.sent == [], state
+    ticket.state = M.DONE
+    hub.mailbox.save(ticket)
+    await deliver_notices(hub, after=avisos.MAX_WAIT_S - 60)
+    assert maestro.sent == []                       # nobody at work: not before its time
+    await deliver_notices(hub, after=LATE)
+    assert len(maestro.sent) == 1                   # and then it is not forgotten
+
+
+async def test_an_agent_of_a_ticket_counts_as_work_and_the_maestro_does_not(repo):
+    hub, maestro = _hub(repo)
+    hub.avisos.add("un cerrojo quedó libre", urgent=False)
+    view = SimpleNamespace(live=True, ticket_id="T-001", parent_id=None)
+    hub.fleet.agents["autor-T-001"] = view
+    await deliver_notices(hub, after=LATE)
+    assert maestro.sent == []
+    view.ticket_id = None                           # the Maestro, or a query outside any ticket
+    await deliver_notices(hub, after=LATE)
+    assert len(maestro.sent) == 1
+
+
+async def test_with_tickets_at_work_it_travels_with_the_next_urgent_one(repo):
+    hub, maestro = _hub(repo)
+    _at_work(hub, "T-050")
+    hub.avisos.add("un cerrojo quedó libre", urgent=False)
+    await deliver_notices(hub, after=LATE)
+    assert maestro.sent == []
+    hub.avisos.add("Salud: algo")
+    await deliver_notices(hub)
+    assert maestro.sent == ["[aviso de orq]\nun cerrojo quedó libre\nSalud: algo"]
+
+
+async def test_with_tickets_at_work_it_travels_with_the_persons_message(repo, tmp_path, monkeypatch):
+    hub, session, log = _claude(repo, tmp_path, monkeypatch)
+    _at_work(hub, "T-050")
+    hub.avisos.add("un cerrojo quedó libre", urgent=False)
+    await deliver_notices(hub, after=LATE)
+    assert not log.exists()
+    await session.send("hola")
+    await session.run.wait_turn()
+    [text] = _received(log)
+    assert _order(text, "un cerrojo quedó libre", "hola")
+    await session.close()
+
+
+async def test_the_longest_wait_is_the_profiles_and_has_an_end(repo):
+    own = repo / "orq.toml"
+    own.write_text("[maestro]\nnotice_max_wait_min = 30\n", encoding="utf-8")
+    hub, maestro = _hub(repo)
+    hub.avisos.add("un cerrojo quedó libre", urgent=False)
+    await deliver_notices(hub, after=29 * 60)
+    assert maestro.sent == []
+    await deliver_notices(hub, after=31 * 60)
+    assert len(maestro.sent) == 1
+    for wrong in ("0", "inf", "100000"):
+        own.write_text(f"[maestro]\nnotice_max_wait_min = {wrong}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="maestro_notice_max_wait_min"):
+            load_profile(repo)
+    assert "# notice_max_wait_min = 120 " in PROFILE_TEMPLATE
+
+
+async def test_reopening_orq_does_not_start_the_wait_again(repo):
+    now = time.time()
+    first, _ = _hub(repo)
+    first.avisos.add("de hace tres horas", urgent=False, now=now - 3 * 3600)
+    first.avisos.add("de hace una hora", urgent=False, now=now - 3600)
+    hub, maestro = _hub(repo)
+    assert not hub.avisos.urgent_waiting()                      # read from disk now
+    await deliver_notices(hub, after=avisos.RETRY_S - 60)       # the person may speak first
+    assert maestro.sent == []
+    old, recent = hub.avisos._items
+    assert old["due"] == pytest.approx(now + avisos.RETRY_S, abs=30)
+    assert recent["due"] == pytest.approx(now + 3600, abs=30)
+    await deliver_notices(hub, after=avisos.RETRY_S + 60)
+    assert len(maestro.sent) == 1
+
+
+def _good_news(hub: Hub, tid: str) -> None:
+    """A ticket approved that the Maestro is to integrate: urgent, and it can wait for others."""
+    hub.avisos.ticket_settled(_moved(hub, tid, *APPROVED))
+    assert hub.avisos._items[-1]["urgent"] and hub.avisos._items[-1]["gathers"]
+
+
+async def test_good_news_gather_in_one_turn_while_tickets_are_at_work(repo):
+    hub, maestro = _hub(repo)
+    hub.profile.integrate.by = "maestro"
+    _at_work(hub, "T-050", "T-051")
+    window = avisos.gather_window(avisos.WINDOW_S, 2)
+    _good_news(hub, "T-001")
+    await deliver_notices(hub, after=window - 10)
+    assert maestro.sent == []
+    _good_news(hub, "T-002")
+    await deliver_notices(hub, after=window + 5)
+    [text] = maestro.sent
+    assert _order(text, "T-001", "T-002")
+
+
+async def test_good_news_go_as_always_once_nobody_is_at_work(repo):
+    hub, maestro = _hub(repo)
+    hub.profile.integrate.by = "maestro"
+    _at_work(hub, "T-050")
+    _good_news(hub, "T-001")
+    await deliver_notices(hub, after=avisos.WINDOW_S + 1)
+    assert maestro.sent == []
+    ticket = hub.mailbox.get("T-050")
+    ticket.state = M.CANCELLED
+    hub.mailbox.save(ticket)
+    await deliver_notices(hub, after=avisos.WINDOW_S + 1)
+    assert len(maestro.sent) == 1
+
+
+async def test_good_news_enter_a_turn_under_way_without_the_longer_window(repo):
+    hub, maestro = _hub(repo)
+    hub.profile.integrate.by = "maestro"
+    _at_work(hub, "T-050", "T-051")
+    maestro.busy = True                             # its CLI folds it into the turn: it costs none
+    _good_news(hub, "T-001")
+    await deliver_notices(hub, after=avisos.WINDOW_S + 1)
+    assert len(maestro.sent) == 1
+
+
+def test_the_window_grows_with_the_tickets_at_work_up_to_a_top():
+    for base in (avisos.WINDOW_S, avisos.LONG_WINDOW_S):
+        windows = [avisos.gather_window(base, n) for n in range(40)]
+        assert windows[0] == base and windows == sorted(windows) and windows[1] < windows[2] < windows[3]
+        assert windows[-1] == avisos.GATHER_MAX_S == 300
+
+
+@pytest.mark.parametrize("kind", ["escalado", "fallo", "no se integró", "sin publicar", "decisión", "salud"])
+async def test_what_somebody_waits_for_does_not_gather(repo, kind):
+    hub, maestro = _hub(repo)
+    _at_work(hub, *(f"T-05{n}" for n in range(6)))
+    if kind == "decisión":
+        hub.avisos.decision_answered(Decision(id="D-001", question="¿Sigo?"), "sí")
+    elif kind == "salud":
+        hub.avisos.add("Salud: algo")
+    else:
+        moves = {"escalado": ((M.REVIEW, ""), (M.ESCALATED, "tres rondas")),
+                 "fallo": ((M.AUTHORING, ""), (M.FAILED, "no arrancó")),
+                 "no se integró": ((M.MERGING, ""), (M.AWAITING_HUMAN, "no se integró: conflicto")),
+                 "sin publicar": ((M.MERGING, ""), (M.DONE, "integrado en main como abc1234. NO se publicó"))}
+        hub.avisos.ticket_settled(_moved(hub, "T-001", *moves[kind]))
+    await deliver_notices(hub, after=avisos.WINDOW_S + 1)
+    assert len(maestro.sent) == 1
+
+
+async def test_what_gathers_still_does_after_reopening_and_still_goes(repo):
+    first, _ = _hub(repo)
+    first.profile.integrate.by = "maestro"
+    _at_work(first, "T-050")
+    _good_news(first, "T-001")
+    hub, maestro = _hub(repo)
+    await deliver_notices(hub, after=avisos.WINDOW_S + 1)
+    assert maestro.sent == [] and hub.avisos._items[0]["gathers"]
+    await deliver_notices(hub, after=avisos.GATHER_MAX_S + 1)
+    assert len(maestro.sent) == 1
 
 
 async def test_an_informative_notice_goes_with_the_persons_next_message(repo, tmp_path, monkeypatch):

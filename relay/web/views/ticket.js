@@ -6,7 +6,7 @@ import { h, icon, clear, fmtMoney, fmtWhen, fmtBytes, fmtTokens, shorten, plainW
 import { S, canOrder, ticketById, agentsOf, keepFull, mergeNow } from '../state.js';
 import { ticketTone, labOf, modelTag } from '../labs.js';
 import { markdown } from '../md.js';
-import { labBadge, engineEl, modelEl, reqEl, reqEngine, whoFlow, authorVerb, agentPill, ticketPill, kindLabel, button, sheet, confirm, toast, emptyState, ageEl } from '../ui.js';
+import { labBadge, engineEl, modelEl, reqEl, reqEngine, whoFlow, authorVerb, agentPill, ticketPill, kindLabel, button, sheet, confirm, toast, emptyState, ageEl, orderError, lateRefusal } from '../ui.js';
 import { fileKind } from '../net.js';
 import { micButton } from '../voice.js';
 import { route } from './esquema.js';
@@ -53,7 +53,7 @@ const ACTIONS = {
 // How each one reads in the «⋯» menu, where there is room to say what it does.
 const MORE = {
   integrate: ['Integrar tal como está', 'Lo llevas a la rama del proyecto en un solo commit, con sus compuertas'],
-  approve: ['Aprobar sin integrar', 'Lo das por bueno sin llevarlo a la rama del proyecto'],
+  approve: ['Aprobar', 'Se cierra si no le queda trabajo sin integrar; si lo tiene, queda esperando para integrarlo'],
   requeue: ['Devolver al autor', 'Vuelve a la cola, con una nota tuya si quieres'],
   reassign: ['Reasignar a otro motor', 'Lo sigue otro motor o modelo; si ya tenía rama, continúa sobre ella'],
   maestro: ['Pasar al Maestro', 'Le dices o le dictas qué hacer y él se encarga: devolverlo, rehacerlo, partirlo'],
@@ -68,7 +68,7 @@ const MAIN_OF = { integrate: 'integrate', approve: 'approve', decide: 'maestro',
 export async function runAction(ctx, ticket, action) {
   const id = ticket.id;
   const send = async (body, fallback) => {
-    const res = await ctx.net.order(body);
+    const res = await ctx.net.order(body, { late: lateRefusal(id) });
     toast(res.text || fallback, { kind: 'ok' });
     return true;
   };
@@ -126,7 +126,7 @@ export async function runAction(ctx, ticket, action) {
       await ctx.net.order({
         op: 'say',
         text: `Te paso el ticket ${id} («${ticket.title}»)${state}. Mira su detalle con \`orq ticket show ${id}\` y encárgate:\n\n${ok.value}`,
-      });
+      }, { late: lateRefusal(id) });
       toast(`${id} pasado al Maestro.`, { kind: 'ok' });
       location.hash = route('conversacion');
       return true;
@@ -161,7 +161,7 @@ export async function runAction(ctx, ticket, action) {
       return await send({ op: 'ticket.cancel', id }, `${id} cancelado.`);
     }
   } catch (err) {
-    toast(err.message, { kind: 'error' });
+    orderError(err, id);       // integrating may take longer than the app waits (a slow commit hook): not a failure
   }
   return false;
 }
@@ -191,8 +191,8 @@ function moreButton(ctx, ticket, names, after, able) {
 
 /**
  * The actions of a ticket (the PC's `actions`) as a row: the one that decides it in front, in green;
- * returning it next to it; and what is secondary or cannot be undone (approving without integrating,
- * cancelling) behind «⋯». With `detail` (a route), a card offers «Ver detalle» in the second place.
+ * returning it next to it; and what is secondary or cannot be undone (approving when integrating is in
+ * front, cancelling) behind «⋯». With `detail` (a route), a card offers «Ver detalle» in the second place.
  */
 export function actionButtons(ctx, ticket, actions, after, { detail = '' } = {}) {
   const able = canOrder();
@@ -321,6 +321,11 @@ export function waitOf(t) {
 }
 
 export const sinceText = (since) => (since ? `desde ${fmtWhen(since)}` : '');
+/** The same in one line, for a card: what holds it · since when. '' when nothing does. */
+export function waitLine(t) {
+  const holds = waitOf(t);
+  return holds ? [holds.text, sinceText(holds.since)].filter(Boolean).join(' · ') : '';
+}
 const sentence = (text) => String(text).replace(/\.?$/, '.');
 
 export function standing(t, verdicts = []) {

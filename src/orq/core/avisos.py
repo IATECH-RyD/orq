@@ -7,12 +7,14 @@ sends it an ``internal="aviso"`` message.
 - **Urgent** (the default): a ticket the Maestro created waits for the person, escalated, failed or is done; the
   person answered a decision; a permission request; a ticket near its budget; orq's health; a message from
   another session; quota is back. An idle Maestro gets it after ``WINDOW_S``, which gathers what arrives together
-  (``LONG_WINDOW_S`` once its last call read more than ``LONG_WINDOW_FROM`` tokens).
+  (``LONG_WINDOW_S`` once its last call read more than ``LONG_WINDOW_FROM`` tokens). The news of a ticket that went
+  well (``_can_gather``) waits longer while tickets are at work, for the next ones to join it (``gather_window``).
 - **Informative**: new proposals of ``orq rsi``, a lock set free, a ticket paused for quota, a suggestion to
   reassign one, and the two states of a ticket that leave the Maestro nothing to do: approved with no finding open
   when integrating it is the person's (no full power either), and integrated with no other ticket waiting for it.
-  Anything not known for sure is urgent. It never sends anything by itself before ``MAX_WAIT_S``: it goes with the next urgent notice or
-  the person's next message.
+  Anything not known for sure is urgent. It goes with the next urgent notice or the person's next message, and never
+  opens a turn while a ticket is at work (``_working``). With none, it goes by itself once it is
+  ``[maestro] notice_max_wait_min`` old (``MAX_WAIT_S`` by default), so that nothing is forgotten.
 
 While the Maestro works it depends on its CLI. One that takes a message into the turn under way (Claude Code)
 gets the urgent ones inside it, with whatever else waits: no extra turn. One that would open a turn for each
@@ -35,6 +37,7 @@ import asyncio
 import json
 import time
 
+from ..config import NOTICE_MAX_WAIT_MIN
 from . import models as M, pleno, resultado, review
 from .events import shorten
 
@@ -47,13 +50,18 @@ WINDOW_S = 3.0
 #: costs that much again, so it is worth gathering for longer
 LONG_WINDOW_S = 60.0
 LONG_WINDOW_FROM = 100_000
-#: the longest an informative notice waits for company; also how long a failed delivery waits to be tried again
-MAX_WAIT_S = 15 * 60
+#: what each ticket at work adds to the window of a notice that gathers, and the longest that window gets
+GATHER_STEP_S = 60.0
+GATHER_MAX_S = 5 * 60.0
+#: the longest an informative notice waits for company with no ticket at work, unless the profile says another
+MAX_WAIT_S = NOTICE_MAX_WAIT_MIN * 60
+#: how long a failed delivery waits to be tried again; also the least an informative notice waits once orq is reopened
+RETRY_S = 15 * 60
 #: what the note of an integration (core/integrate.py) says when something of it is still to be done by someone
 LEFT_TO_DO = ("NO se publicó", "NO se pudo publicar", "el agente de cierre no", ". Aviso: ")
 FILE = "avisos.json"
 #: what of a notice is written to disk
-KEPT = ("ts", "text", "urgent", "at_once", "unless_person", "decision", "problem", "held", "resume", "owed")
+KEPT = ("ts", "text", "urgent", "gathers", "at_once", "unless_person", "decision", "problem", "held", "resume", "owed")
 
 
 def compose(texts: list[str]) -> str:
@@ -84,13 +92,31 @@ def occupied(session) -> bool:
     return bool(getattr(session, "occupied", getattr(session, "busy", False)))
 
 
+def gather_window(base: float, working: int) -> float:
+    """How long the news of a ticket that went well waits for others, with ``working`` tickets that may bring them."""
+    return max(base, min(base + GATHER_STEP_S * working, GATHER_MAX_S))
+
+
+def _came_from(ticket: M.Ticket) -> str:
+    """The state the ticket was in before the one it is in."""
+    return next((h.state for h in reversed(ticket.events) if h.state != ticket.state), "")
+
+
+def _can_gather(ticket: M.Ticket) -> bool:
+    """Whether an urgent news of this ticket may wait some minutes for the next ones: it went well, and nobody is
+    stopped until the Maestro reads it. Not one that escalated or failed, nor an integration that did not go in or
+    left something to do."""
+    if ticket.state == M.AWAITING_HUMAN:
+        return _came_from(ticket) in (M.AUTHORING, M.GATE, M.REVIEW)
+    return ticket.state == M.DONE and not any(said in ticket.last_note for said in LEFT_TO_DO)
+
+
 def _approved_clean(ticket: M.Ticket) -> bool:
     """Whether the ticket has just been approved by each of its reviewers, this round and on the commit handed over,
     with no finding left open. An integration that failed or was cut leaves it waiting too, and is not this."""
     if ticket.kind != "implement" or ticket.merged_commit or ticket.merge_requested or not ticket.delivered_commit:
         return False
-    came_from = next((h.state for h in reversed(ticket.events) if h.state != ticket.state), "")
-    if came_from not in (M.REVIEW, M.GATE):     # GATE: only its gates were repeated (orq ticket compuertas)
+    if _came_from(ticket) not in (M.REVIEW, M.GATE):     # GATE: only its gates were repeated (orq ticket compuertas)
         return False
     final = {str(v.get("reviewer")): v for v in resultado.last_verdicts(ticket)}
     wanted = {r.label() for r in ticket.reviews} | set(final)
@@ -117,13 +143,14 @@ class Avisos:
 
     def add(self, text: str, *, urgent: bool = True, at_once: bool = False, unless_person: bool = False,
             decision: str = "", problem: str = "", resume: int = 0, owed: bool = False,
-            now: float | None = None) -> None:
+            gathers: bool = False, now: float | None = None) -> None:
         """Queue a notice for the Maestro. Without a Maestro nobody is waiting for it: nothing is kept.
 
         ``at_once``: no window, and it does not wait for the turn to end (a permission request). ``unless_person``:
         no window, and dropped if the person speaks before it goes. ``decision``: dropped once that one is answered.
         ``problem``: the key of a ``salud.Problem``, dropped once orq no longer finds it. ``resume``, ``owed``: of a
-        resumption after a quota cut, which attempt it is and whether it resumes work owed to someone.
+        resumption after a quota cut, which attempt it is and whether it resumes work owed to someone. ``gathers``: an
+        urgent one that can wait some minutes for others while tickets are at work (``gather_window``).
         """
         if getattr(self.hub, "maestro_session", None) is None:
             return
@@ -133,8 +160,24 @@ class Avisos:
         if unless_person:           # saying it again does not say it twice
             items[:] = [i for i in items if not (i["unless_person"] and i["state"] is None and i["text"] == text)]
         items.append(_notice(text, now, now, urgent=urgent, at_once=at_once, unless_person=unless_person,
-                             decision=decision, window=self._window(), problem=problem, resume=resume, owed=owed))
+                             decision=decision, window=self._window(), longest=self._longest(), problem=problem,
+                             resume=resume, owed=owed, gathers=gathers))
         self._save()
+
+    def _longest(self) -> float:
+        """How long an informative notice may wait with no ticket at work, in seconds."""
+        minutes = getattr(getattr(self.hub, "profile", None), "maestro_notice_max_wait_min", NOTICE_MAX_WAIT_MIN)
+        return minutes * 60
+
+    def _working(self) -> int:
+        """How many tickets are at work. One between two agents (its gates run, its reviewer is about to start) counts:
+        what it brings next is worth waiting for. An agent of a ticket counts too, whatever its ticket says."""
+        try:
+            tickets = {t.id for t in self.hub.mailbox.list() if t.state in M.ACTIVE_STATES}
+            agents = [v for v in self.hub.fleet.agents.values() if v.live and v.ticket_id and not v.parent_id]
+        except Exception:
+            return 0                        # not known: better a turn too many than a notice forgotten
+        return max(len(tickets), len(agents))
 
     def _window(self) -> float:
         """How long an urgent notice gathers company, by what the Maestro's last call read (unknown: short)."""
@@ -156,7 +199,8 @@ class Avisos:
             except Exception:       # a ticket written by hand, a file gone: told in short, never lost
                 note = [resultado.quoted(ticket.last_note, 280), resultado.CITED] if ticket.last_note else []
                 text = "\n".join([head, *note, f"Consulta el detalle con `orq ticket show {ticket.id}`."])
-        self.add(text, urgent=ticket.state != M.PAUSED_QUOTA and not self._asks_nothing(ticket))
+        self.add(text, urgent=ticket.state != M.PAUSED_QUOTA and not self._asks_nothing(ticket),
+                 gathers=_can_gather(ticket))
 
     def _asks_nothing(self, ticket: M.Ticket) -> bool:
         """Whether the news of this ticket leaves the Maestro nothing to do, so that it can wait for company. When that
@@ -199,6 +243,11 @@ class Avisos:
             self._items = kept
             self._save()
 
+    def urgent_waiting(self, now: float | None = None) -> bool:
+        """Whether a notice that asks to act waits to go out. One on its way, an informative one and one held after a
+        quota cut do not count."""
+        return any(i["state"] is None and i["urgent"] and not i["held"] for i in self._load(now or time.time()))
+
     # -- what goes out -------------------------------------------------------
 
     def tick(self, now: float | None = None) -> None:
@@ -223,6 +272,7 @@ class Avisos:
         waiting = [i for i in self._items or [] if i["state"] is None]
         ready = [i for i in waiting if not i["held"] and i["due"] <= now]
         if not occupied(session):
+            ready = self._worth_a_turn(ready, now)
             if any(i["held"] for i in waiting):     # only what asks to act wakes it, and takes the held ones along
                 return any(i["urgent"] for i in ready)
             return bool(ready)
@@ -231,6 +281,15 @@ class Avisos:
         if getattr(session, "folds_mid_turn", False):
             return bool(ready)              # it costs no turn (an informative one is ready only after its wait)
         return any(i["at_once"] for i in ready)
+
+    def _worth_a_turn(self, ready: list[dict], now: float) -> list[dict]:
+        """Of what is due, what may open a turn by itself now: while tickets are at work, nothing informative, and the
+        news that can gather only past their longer window. What stays goes with the first one that does."""
+        working = self._working() if ready else 0
+        if not working:
+            return ready
+        window = gather_window(self._window(), working)
+        return [i for i in ready if i["urgent"] and (not i["gathers"] or i["since"] + window <= now)]
 
     async def _deliver(self, session, now: float) -> None:
         # looked at again: the person may have spoken, or changed the Maestro, since ``tick``
@@ -361,7 +420,7 @@ class Avisos:
 
     def retry(self) -> None:
         """What kept the Maestro from hearing them is solved (a session that was gone, replaced by a new one): the
-        notices whose delivery failed go now, not after ``MAX_WAIT_S``."""
+        notices whose delivery failed go now, not after ``RETRY_S``."""
         now = time.time()
         for item in self._items or []:
             if item["state"] is None and item["told"]:
@@ -424,10 +483,10 @@ class Avisos:
     def _postpone(self, batch: list[dict]) -> None:
         """A delivery that just failed is not tried again at once, or a Maestro that cannot start would be
         launched every second: a new urgent notice or the person's message brings it forward."""
-        later = time.time() + MAX_WAIT_S
+        later = time.time() + RETRY_S
         for item in self._items or []:
             if not item["urgent"] or any(item is failed for failed in batch):
-                item["due"] = later
+                item["due"] = max(item["due"], later)
 
     def _load(self, now: float) -> list[dict]:
         if self._items is not None:
@@ -442,10 +501,13 @@ class Avisos:
                 if entry.get("unless_person"):      # saved twice (one was on its way): still said once
                     self._items = [i for i in self._items
                                    if not (i["unless_person"] and i["text"] == entry["text"])]
+                ts = entry.get("ts")
+                ts = min(ts, now) if isinstance(ts, (int, float)) and ts else now
                 self._items.append(_notice(
-                    entry["text"], entry.get("ts") or now, now, urgent=bool(entry.get("urgent", True)),
+                    entry["text"], ts, now, urgent=bool(entry.get("urgent", True)),
                     at_once=bool(entry.get("at_once")), unless_person=bool(entry.get("unless_person")),
                     decision=str(entry.get("decision") or ""), window=self._window(),
+                    longest=self._longest(), gathers=bool(entry.get("gathers")),
                     problem=str(entry.get("problem") or ""), held=bool(entry.get("held")),
                     resume=int(entry.get("resume") or 0), owed=bool(entry.get("owed"))))
         if self._items:
@@ -467,12 +529,18 @@ class Avisos:
 
 
 def _notice(text: str, ts: float, now: float, *, urgent: bool, at_once: bool, unless_person: bool,
-            decision: str, window: float, problem: str = "", held: bool = False, resume: int = 0,
-            owed: bool = False) -> dict:
-    wait = 0 if at_once or unless_person else (window if urgent else MAX_WAIT_S)
+            decision: str, window: float, longest: float, problem: str = "", held: bool = False, resume: int = 0,
+            owed: bool = False, gathers: bool = False) -> dict:
+    """``ts``: when it was said; ``now``: when this orq queued it, or read it from disk."""
+    if at_once or unless_person:
+        due = now
+    elif urgent:
+        due = now + window
+    else:           # reopening orq does not start its wait again, but leaves the person time to speak first
+        due = max(ts + longest, now + min(RETRY_S, longest))
     return {"ts": ts, "text": text, "urgent": urgent, "at_once": at_once, "unless_person": unless_person,
             "decision": decision, "problem": problem, "held": held, "resume": resume, "owed": owed, "cut": False,
-            "due": now + wait, "state": None, "told": False, "run": None, "ahead": 0}
+            "gathers": gathers, "since": now, "due": due, "state": None, "told": False, "run": None, "ahead": 0}
 
 
 def _listed(items: list[dict]) -> str:

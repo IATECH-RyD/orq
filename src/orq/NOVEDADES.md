@@ -4,6 +4,51 @@ Lo que cambia para un Maestro en cada versión, de la más nueva a la más antig
 Maestro que ya estaba trabajando cuando se actualizó. Cada entrada dice qué puede hacer ahora y con qué orden,
 qué dejó de pasar y qué costumbre sobra.
 
+## 0.16.0 (2026-12-25)
+- **Al actualizar.** Reinicia las sesiones de orq abiertas. Lo de la app llega con el APK 0.10.0 y el relé
+  desplegado.
+- **Teléfono.** `orq telefono <estado|captura|toca|desliza|escribe|tecla|instala|abre|registro|grabar>` prueba una
+  app en un Android por USB, de uno en uno con el cerrojo `phone`. Un autor lo usa si su ticket lleva
+  `--lock phone`; a ti orq te pregunta a la persona salvo que una regla permita adb. Una compuerta lo usa si la
+  lanzó la sesión de la persona, no un `orq run` tuyo. **Costumbre que sobra:** pedir adb a mano con `orq lock run`.
+- **Investigar con internet.** `orq ticket new --kind research --web`: el agente también busca y abre páginas
+  (con agy, de momento solo busca). Solo al crear el ticket; no se añade después. **Costumbre que sobra:** un
+  `spike` solo para poder buscar.
+- **Compuertas pesadas.** Como mucho `[limits] max_heavy_gates` (2) a la vez en todo el ordenador, entre todos los
+  proyectos, con prioridad baja (`gate_low_priority`); es pesada la que se marca con `[gates.<nombre>] heavy = true`
+  o dura más de `heavy_gate_min` minutos. La que espera dice por qué. Las compuertas usan el git real, sin tapar
+  lo que va antes en el PATH.
+- **Cada autor lee su parte.** El perfil admite `ruta#sección` en sus listas de lectura y `[context] maps`: del
+  mapa de arquitectura, cada autor recibe solo las filas de los archivos que su ticket nombra.
+- **Reparto del trabajo.** Un autor por defecto. Se reparte entre varios solo con zonas distintas: primero un
+  ticket con el contrato, luego los autores en paralelo y al final un ticket de documentación. `orq rsi` y la
+  ficha de cada ticket dicen cuántos tickets chocaron al integrarse. **Costumbre que sobra:** pedir a cada autor
+  que toque README y novedades.
+- **Te despiertas menos.** Lo que no te pide nada ya no abre un turno mientras haya tickets en marcha, y las
+  buenas noticias viajan juntas. Tu conversación se compacta sola al pasar de 120.000 tokens
+  (`[maestro] compact_tokens = 0` lo apaga), y `orq status` cuenta la caché a su tarifa real.
+- **Cuota del revisor.** Un ticket pausado porque su revisor se quedó sin cuota retoma la revisión donde estaba,
+  sin repetir el turno del autor ni las compuertas, si la rama no cambió.
+- **`orq rsi`.** Mira cada informe una vez, propone como mucho 3 lecciones por informe y no parte una regla por un
+  punto y coma.
+- **Permisos más estrictos.** Una regla de lectura de git ya no cubre lo que escribe o muta: `git status > x.txt`,
+  `--output` y sus formas abreviadas, borrar o crear ramas con `git branch`, `--no-index`, `--ext-diff`,
+  `--textconv`, ni una orden con variables, llaves o comodines que la consola vaya a expandir. Dar valor a una
+  variable `GIT_…`, a `IFS` o a las que cargan código deja de contar como inofensivo. En PowerShell, `> /dev/null`
+  es un archivo. Lo que antes pasaba solo ahora se pregunta: escribe las órdenes de git con sus valores a la vista.
+- **Lectores de Gemini.** Un lector de agy solo tiene herramientas de lectura (lista cerrada: lo desconocido se
+  deniega), sin `--web` no busca en internet, y si orq no puede instalarle su gancho no arranca: el ticket escala
+  diciendo qué archivo falló.
+- **Deja de pasar.** Una rama con tildes, eñes o corchetes en sus archivos ya no puede darse por integrada sin
+  estarlo; un fallo de git al preguntarlo ya no parece trabajo sin integrar; una compuerta pesada con cerrojos ya
+  no espera sin límite; reasignar conserva los minutos por turno.
+- **Menos consumo.** orq en reposo trabaja menos, el buzón se lee una vez por tic y no rehace los tickets
+  cerrados, y el gancho de los agentes de Gemini gasta un tercio de la CPU por llamada.
+- **App y web.** El motivo de espera sale también en Actividad y Espacio, el agente que da vueltas va marcado, y
+  se avisa de una línea recolocada, de un plan caducado y de una orden que tarda.
+- **Por dentro.** Cada familia de órdenes vive en su archivo de `src/orq/ordenes/` (`cli.py` solo arranca), y las
+  pruebas lanzan menos procesos de git.
+
 ## 0.15.0 (2026-12-24)
 - **Al actualizar.** Reinicia las sesiones de orq abiertas. Para ver lo nuevo en el teléfono hacen falta el relé
   desplegado y un APK nuevo.

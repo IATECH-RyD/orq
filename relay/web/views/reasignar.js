@@ -3,7 +3,7 @@
 
 import { h, clear } from '../dom.js';
 import { S } from '../state.js';
-import { labBadge, engineEl, modelEl, sheet, confirm, toast } from '../ui.js';
+import { labBadge, engineEl, modelEl, sheet, confirm, toast, orderError, lateRefusal } from '../ui.js';
 
 function loading(text) {
   return h('div', { class: 'loading' }, h('i', { class: 'spin' }), h('span', { text }));
@@ -38,11 +38,11 @@ async function sendReassign(ctx, ticket, agent, motivo, needsConfirm, { review =
   else body.agent = agent;
   if (motivo) body.motivo = motivo;
   try {
-    const res = await ctx.net.order(body);
+    const res = await ctx.net.order(body, { late: lateRefusal(ticket.id) });
     toast(res.text || `${ticket.id} reasignado a ${chosen}.`, { kind: 'ok' });
     return true;
   } catch (err) {
-    toast(err.message, { kind: 'error' });
+    orderError(err, ticket.id);
     return false;
   }
 }

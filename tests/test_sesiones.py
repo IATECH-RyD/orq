@@ -18,6 +18,7 @@ from orq.config import load_profile
 from orq.core import catalog, models as M
 from orq.core.mailbox import Mailbox
 from orq.core.models import AgentReq, ReviewReq, Ticket
+from orq.ordenes import ticket_crear
 
 #: a stand-in for ``codex login status`` and ``claude auth status``: it says what ``<name>.mode`` tells it to
 FAKE = r'''
@@ -206,7 +207,7 @@ def test_ticket_new_says_nothing_when_the_check_fails(repo, clis, capsys):
 @pytest.fixture
 def two_labs(monkeypatch):
     """This computer has Claude Code and Codex, no agy: the only reviewer for Claude's work is Codex."""
-    monkeypatch.setattr(cli, "_engine_installed", lambda engine: engine in ("claude", "codex"))
+    monkeypatch.setattr(ticket_crear, "_engine_installed", lambda engine: engine in ("claude", "codex"))
     monkeypatch.setattr(catalog, "installed_quota_engines", lambda max_age_s=300: ["claude", "codex"])
     monkeypatch.setattr(catalog, "model_problem", lambda engine, model: None)
 
@@ -216,7 +217,7 @@ def ticket_of(repo, ticket_id: str = "T-001") -> Ticket:
 
 
 def test_the_default_reviewer_passes_on_to_the_next_engine_with_a_session(repo, clis, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_engine_installed", lambda engine: True)
+    monkeypatch.setattr(ticket_crear, "_engine_installed", lambda engine: True)
     monkeypatch.setattr(catalog, "model_problem", lambda engine, model: None)
     clis.says("codex", "in")
     assert new_ticket(repo, agent="agy:gemini-4-neon@high") == 0

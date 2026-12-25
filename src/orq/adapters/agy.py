@@ -60,6 +60,12 @@ READONLY_HOOK_SETTINGS = {"permissions": {"deny": ["write_file(*)", "edit_file(*
 # nothing (the * is literal, there is no prefix match); "command(regex:^git push.*)" stops it, and wins over a
 # PreToolUse hook that allows. So every narrow rule is written as a regex (core/kit.py agy_command_rule).
 
+# Measured on agy 1.6.3, print mode, Gemini Neon: ``search_web`` runs for a reader with the settings above and
+# without this rule; a ``search_web(*)`` deny does not stop it; ``read_url_content`` is not handed to the model.
+# The rule is there for when agy does hand it over; it opens neither commands nor writes.
+# What closes both tools for a reader whose ticket has no --web is orq's hook (core/agy_hook.decide_reader).
+WEB_ALLOW = ("read_url(*)",)
+
 AUTHOR_GIT_DENY = ("git push*", "git merge*", "git rebase*", "git reset --hard*")
 MAESTRO_GIT_DENY = ("git push*", "git reset --hard*")
 AUTHOR_DENY = [agy_command_rule(c) for c in AUTHOR_GIT_DENY] + ORQ_DENY
@@ -93,7 +99,10 @@ class AgyAdapter:
             deny = command_rules(spec.denied_tools) + [d for d in AUTHOR_DENY]
             argv += ["--settings", json.dumps({"permissions": {"allow": allow, "deny": list(dict.fromkeys(deny))}})]
         elif spec.mode == MODE_READONLY:
-            argv += ["--settings", json.dumps(READONLY_HOOK_SETTINGS if spec.read_hook else READONLY_SETTINGS)]
+            closed = READONLY_HOOK_SETTINGS if spec.read_hook else READONLY_SETTINGS
+            if spec.web_tools():
+                closed = {"permissions": {"allow": list(WEB_ALLOW), **closed["permissions"]}}
+            argv += ["--settings", json.dumps(closed)]
         elif spec.mode == MODE_MAESTRO:
             argv += ["--settings", json.dumps(MAESTRO_ASK_SETTINGS if spec.ask_host else MAESTRO_SETTINGS)]
         if spec.native_agent:

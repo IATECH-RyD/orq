@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import git
+from conftest import commit_on, git
 
 from orq import cli
 from orq.config import load_profile
@@ -29,11 +29,7 @@ def _failing(monkeypatch, *start: str) -> None:
 
 def _branch(repo: Path, name: str, folder: Path | None = None) -> None:
     """A branch with one commit that main does not have, optionally checked out in ``folder``."""
-    git(repo, "checkout", "-q", "-b", name)
-    (repo / "propio.txt").write_text("trabajo sin integrar\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "propio")
-    git(repo, "checkout", "-q", "main")
+    commit_on(repo, name, {"propio.txt": "trabajo sin integrar\n"}, "propio")
     if folder is not None:
         git(repo, "worktree", "add", "-q", str(folder), name)
 

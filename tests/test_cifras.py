@@ -17,6 +17,7 @@ from orq.core.conversations import ConversationStore, Stretch
 from orq.core.events import Ev
 from orq.core.hub import Hub
 from orq.core.models import Decision, Ticket
+from orq.ordenes import cerrojos, grafica
 
 README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
 OTHER_README = "este README no trae ese apartado (el de la copia pública es otro documento)"
@@ -103,7 +104,8 @@ def test_waiting_for_a_lock_or_the_card_gives_up_after_an_hour_and_a_half(repo, 
         argv = ["gpu", "reserve", "--by", "yo", "--wait"]
     clock = Clock()
     started = clock.now
-    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cerrojos, "time", clock)
+    monkeypatch.setattr(grafica, "time", clock)
     assert cli.main([*argv, "-C", str(repo)]) == 2
     assert 90 * 60 < clock.now - started <= 92 * 60
     assert "Tiempo de espera agotado" in capsys.readouterr().err
@@ -188,7 +190,7 @@ def test_a_turn_is_heavy_by_what_the_stretch_read_on_starting():
 
 
 def test_rsi_proposes_compacting_where_the_maestro_of_this_project_gets_heavy(repo):
-    (repo / "orq.toml").write_text('[project]\nname = "juego"\n', encoding="utf-8")
+    (repo / "orq.toml").write_text('[project]\nname = "juego"\n[maestro]\ncompact_tokens = 0\n', encoding="utf-8")
     profile = load_profile(repo)
     store = ConversationStore(profile.state_dir / "conversations")
     conversation = store.new("claude", "opus", "high")

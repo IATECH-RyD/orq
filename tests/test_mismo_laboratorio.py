@@ -22,6 +22,7 @@ from orq.core.models import AgentReq, HistoryItem, ReviewReq, RunRecord, Ticket
 from orq.core.quota import POOL_ANTHROPIC, POOL_ARGON, POOL_GEMINI, Pool, Window, QuotaBoard
 from orq.core.review import NOT_INDEPENDENT, render_verdict, same_lab_independence
 from orq.core.scheduler import Scheduler
+from orq.ordenes import ticket_crear
 from orq.rc.bridge import ticket_full, ticket_summary
 from orq.tui.render import ticket_card
 from orq.tui.schema import column_foot, column_head
@@ -385,7 +386,7 @@ def test_1c_the_readme_does_not_say_the_app_shows_the_mark():
 
 
 def _labs(monkeypatch, installed: set[str], no_session: set[str] = frozenset()) -> None:
-    monkeypatch.setattr(cli, "_engine_installed", lambda engine: engine in installed)
+    monkeypatch.setattr(ticket_crear, "_engine_installed", lambda engine: engine in installed)
     monkeypatch.setattr(catalog, "model_problem", lambda engine, model: None)
     monkeypatch.setattr(catalog, "signed_out", lambda engines: set(no_session))
 

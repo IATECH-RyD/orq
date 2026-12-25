@@ -57,7 +57,7 @@ ALLOWED_STATES = frozenset({
     M.AWAITING_HUMAN,
 })
 
-#: engines with a quota not listed in default ladders, tried last (matches cli.FALLBACK_REVIEWERS)
+#: engines with a quota not listed in default ladders, tried last (matches ordenes.ticket_crear.FALLBACK_REVIEWERS)
 FALLBACK_REVIEWERS = ("codex:codex@high",)
 
 #: minimum time a ticket must sit in PAUSED_QUOTA before suggesting reassignment to another lab (days)
@@ -227,7 +227,9 @@ def working_now(ticket: Ticket, state_dir: Path, *, hub=None, scheduler=None) ->
     return None
 
 
-def _parse_agent(text: str, role: str, *, base: AgentReq | None = None) -> AgentReq:
+def _parse_agent(text: str, role: str, *, base: AgentReq | None = None, turn_min: float | None = None) -> AgentReq:
+    """``base``: the agent it replaces, whose settings it keeps. ``turn_min``: without one, the ticket's minutes per
+    turn (``orq ticket tiempo``, ``--timeout-min``), so that a new agent does not fall back to the default."""
     try:
         spec = MaestroSpec.parse(text)
     except ValueError as exc:
@@ -237,7 +239,7 @@ def _parse_agent(text: str, role: str, *, base: AgentReq | None = None) -> Agent
     problem = catalog.model_problem(spec.engine, spec.model)
     if problem:
         raise ReassignError(problem)
-    extra: dict = {}
+    extra: dict = {} if turn_min is None else {"timeout_min": turn_min}
     if base is not None:
         extra = {
             "native_agent": base.native_agent,
@@ -468,6 +470,8 @@ def reassign(
     drop_explored = False
     new_author = ticket.author
     new_reviews = list(ticket.reviews)
+    # its minutes per turn, the same for all of them (scheduler.turn_agents): a reviewer's, else the author's
+    turn_min = next((a.timeout_min for a in (*ticket.reviews, ticket.author) if a is not None), None)
 
     if ticket.kind in ("audit_only", "spec_review"):
         if agent_text and reviews_in:
@@ -500,7 +504,7 @@ def reassign(
 
         if agent_text:
             role = current.role if current else ("investigador" if ticket.kind == "research" else "autor")
-            new_author = _parse_agent(agent_text, role, base=current)
+            new_author = _parse_agent(agent_text, role, base=current, turn_min=turn_min)
             author_changed = new_author.label() != (current.label() if current else "")
         else:
             new_author = current
@@ -513,7 +517,7 @@ def reassign(
             default_mode = ticket.reviews[0].mode if ticket.reviews else "blind_audit"
             default_role = ticket.reviews[0].role if ticket.reviews else "auditor"
             for text in reviews_in:
-                rev_req = _parse_agent(text, default_role)
+                rev_req = _parse_agent(text, default_role, turn_min=turn_min)
                 problem = review_lab_conflict(author_model, rev_req.model, prior_models, signed)
                 if problem:
                     raise ReassignError(problem)
@@ -537,7 +541,7 @@ def reassign(
                     raise ReassignError(
                         f"{conflict} Indica un revisor de otro laboratorio con --review <motor:modelo@esfuerzo>."
                     )
-                rev_req = _parse_agent(chosen, ticket.reviews[0].role or "auditor")
+                rev_req = _parse_agent(chosen, ticket.reviews[0].role or "auditor", turn_min=turn_min)
                 new_reviews = [ReviewReq(**{**rev_req.model_dump(), "mode": ticket.reviews[0].mode})]
                 reviews_changed = True
                 auto_review_label = chosen
@@ -834,43 +838,19 @@ def has_margin(board: QuotaBoard, profile: Profile, engine: str, model: str, *, 
     return ok
 
 
-def _state_before_pause(ticket: Ticket) -> str | None:
-    """History state immediately preceding the trailing PAUSED_QUOTA stretch, or None."""
-    seen_pause = False
-    for item in reversed(ticket.history):
-        if item.state == M.PAUSED_QUOTA:
-            seen_pause = True
-        elif seen_pause:
-            return item.state
-    return None
-
-
-def paused_agent(ticket: Ticket) -> tuple[AgentReq | None, str]:
-    """``(agent, target)`` that caused ``ticket``'s current PAUSED_QUOTA, where ``target`` is ``author`` or ``review``."""
+def paused_agent(ticket: Ticket, board: QuotaBoard, profile: Profile) -> tuple[AgentReq | None, str]:
+    """Whose quota a paused ticket waits for, as ``(agent, "author"|"review")``: the scheduler resumes it by this and
+    the suggestion to reassign it names it. Its reviewer's if it stopped in its review (one without quota, if it has
+    several). By its author's it would go back to the queue at once, spend a turn of the author and its gates, and stop
+    again at the same reviewer."""
     if ticket.kind in ("audit_only", "spec_review"):
-        return (ticket.reviews[0] if ticket.reviews else ticket.author), "review"
-    review_roles = {r.role for r in ticket.reviews} | {"revisor", "auditor"}
-    author_role = ticket.author.role if ticket.author else "autor"
-    review_roles.discard(author_role)
-    review_roles.discard("autor")
-    own_runs = [r for r in ticket.runs if r.role not in ("sombra", "integrador")]
-    if own_runs and own_runs[-1].ok is False:
-        last = own_runs[-1]
-        if last.role in review_roles:
-            matched = next(
-                (r for r in ticket.reviews if r.engine == last.engine and r.model == last.model),
-                next((r for r in ticket.reviews if r.role == last.role), None),
-            )
-            if matched is None:
-                matched = AgentReq(engine=last.engine, model=last.model, effort=last.effort, role=last.role)
-            return matched, "review"
-        return (
-            ticket.author or AgentReq(engine=last.engine, model=last.model, effort=last.effort, role=last.role),
-            "author",
-        )
-    if _state_before_pause(ticket) == M.REVIEW and ticket.reviews:
-        return ticket.reviews[0], "review"
-    return first_agent(ticket), "author"
+        return first_agent(ticket), "review"
+    before = next((h.state for h in reversed(ticket.events) if h.state != M.PAUSED_QUOTA), None)
+    if before != M.REVIEW or not ticket.reviews:
+        return first_agent(ticket), "author"
+    lacking = next((r for r in ticket.reviews
+                    if not board.can_dispatch(r.engine, r.model, profile.stop_for(r.engine))[0]), ticket.reviews[0])
+    return lacking, "review"
 
 
 def _reviewable_after(profile: Profile, ticket: Ticket, new_author: str, prior: list[str], signed: dict[str, str],
@@ -901,7 +881,7 @@ def quota_suggestion(
     since = paused_since(ticket)
     if since is None or (now_ts - since) < min_days * 86400:
         return None
-    req, target = paused_agent(ticket)
+    req, target = paused_agent(ticket, board, profile)
     if req is None:
         return None
     # With auto-resume off, a ticket can stay in PAUSED_QUOTA after its own lab's window has reset: no need to reassign.
@@ -982,7 +962,7 @@ class QuotaReassignWatch:
     def tick(self, *, installed_engines: set[str] | list[str] | None = None, now: float | None = None) -> list[QuotaSuggestion]:
         from .autopilot import autopilot
 
-        tickets = self.hub.mailbox.list()
+        tickets = self.hub.mailbox.this_tick()
         paused_ids = {t.id for t in tickets if t.state == M.PAUSED_QUOTA}
         for tid in list(self.told):
             if tid not in paused_ids:

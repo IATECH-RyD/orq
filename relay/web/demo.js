@@ -546,7 +546,7 @@ export function createDemo(variant) {
           { criterion: 'Hay pruebas de la concurrencia', status: 'PASS', evidence: 'crear.test.ts lanza 20 reservas a la vez y comprueba que solo una se confirma.' },
         ],
         findings: [
-          { n: 1, severity: 'minor', file: 'src/calendario.ts', line: 12, problem: 'La zona del negocio está escrita en el código («Europe/Madrid») en vez de venir de la configuración.', quote: "const ZONA = 'Europe/Madrid'", fix: 'Leerla de la configuración del negocio.', citation: 'ok' },
+          { n: 1, severity: 'minor', file: 'src/calendario.ts', line: 12, line_given: 9, problem: 'La zona del negocio está escrita en el código («Europe/Madrid») en vez de venir de la configuración.', quote: "const ZONA = 'Europe/Madrid'", fix: 'Leerla de la configuración del negocio.', citation: 'ok' },
         ], not_checked: [] },
     ],
     runs: [

@@ -27,6 +27,7 @@ from orq.core.mailbox import DecisionStore
 from orq.core.models import AgentReq, Ticket
 from orq.core.runner import AgentRun
 from orq.core.scheduler import Scheduler
+from orq.ordenes import remoto
 
 #: the rules of an agent that may run Python, as orq gives them to its process
 MAY_PYTHON = json.dumps({"deny": [], "allow": [f"Bash({sys.executable})", f"Bash({sys.executable}*)"]})
@@ -562,7 +563,7 @@ def test_the_session_of_a_phone_carries_its_rules_too(repo, tmp_path, monkeypatc
     from orq.core.maestro import MaestroSpec
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "casa")
-    env = cli.remote_env(load_profile(repo), MaestroSpec.parse(maestro))
+    env = remoto.remote_env(load_profile(repo), MaestroSpec.parse(maestro))
     assert env["ORQ_MODE"] == mode
     assert _launch(repo, monkeypatch, ["powershell", "-File", "x.ps1"], None, env["ORQ_RUN_RULES"], mode) == (126, False)
     assert _launch(repo, monkeypatch, ["orq", "status"], None, env["ORQ_RUN_RULES"], mode) == (0, True)

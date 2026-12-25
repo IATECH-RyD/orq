@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+from conftest import QUIET, settle
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("exportar", ROOT / "tools" / "publico" / "exportar.py")
@@ -57,12 +59,19 @@ def own_temp(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporal"))
 
 
-@pytest.fixture
-def private(tmp_path: Path) -> Path:
-    repo = tmp_path / "privado"
+def made(repo: Path, files: dict[str, str]) -> Path:
+    """A new repository with one commit."""
     repo.mkdir()
     git(repo, "init", "-q")
-    commit(repo, {
+    settle(repo, QUIET)
+    commit(repo, files)
+    return repo
+
+
+@pytest.fixture(scope="session")
+def private_template(tmp_path_factory) -> Path:
+    """The repository behind ``private``, made once per worker: a test gets a copy."""
+    return made(tmp_path_factory.mktemp("plantilla-exportar") / "privado", {
         "tools/publico/publico.allow": ALLOW,
         "README.md": "el README privado\n",
         "LICENSE": "no está en la lista de prueba\n",
@@ -78,7 +87,11 @@ def private(tmp_path: Path) -> Path:
         "publico/SECURITY.md": "seguridad\n",
         "publico/docs/uno.md": "uno, para el público\n",
     })
-    return repo
+
+
+@pytest.fixture
+def private(tmp_path: Path, private_template: Path) -> Path:
+    return shutil.copytree(private_template, tmp_path / "privado")
 
 
 @pytest.fixture
@@ -296,13 +309,15 @@ def test_a_destination_with_things_in_it_is_left_alone(private, terms, tmp_path)
     assert contents(tmp_path / "ocupada") == {"mio.txt": "mío\n"}
 
 
+@pytest.fixture(scope="session")
+def clone_template(tmp_path_factory) -> Path:
+    return made(tmp_path_factory.mktemp("plantilla-clon") / "publico-clone",
+                {"src/viejo.py": "ya no existe\n", "src/a.py": "antes\n", ".gitignore": "docs/\n"})
+
+
 @pytest.fixture
-def clone(tmp_path: Path) -> Path:
-    repo = tmp_path / "publico-clone"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    commit(repo, {"src/viejo.py": "ya no existe\n", "src/a.py": "antes\n", ".gitignore": "docs/\n"})
-    return repo
+def clone(tmp_path: Path, clone_template: Path) -> Path:
+    return shutil.copytree(clone_template, tmp_path / "publico-clone")
 
 
 def test_a_public_clone_is_synced_and_left_staged(private, terms, clone, capsys):
@@ -387,15 +402,18 @@ def fast_gates(monkeypatch):
     monkeypatch.setattr(exportar, "TESTS", (("falsas", [sys.executable, "-c", "pass"]),))
 
 
+@pytest.fixture(scope="session")
+def remote_template(tmp_path_factory) -> Path:
+    folder = tmp_path_factory.mktemp("plantilla-remoto")
+    made(folder / "publico-remoto-clone", {"src/viejo.py": "ya no existe\n", "src/a.py": "antes\n"})
+    git(folder, "init", "--bare", "-q", str(folder / "remoto.git"))
+    return folder
+
+
 @pytest.fixture
-def clone_and_remote(tmp_path: Path) -> tuple[Path, Path]:
-    bare = tmp_path / "remoto.git"
-    bare.mkdir()
-    git(bare, "init", "--bare", "-q")
-    repo = tmp_path / "publico-remoto-clone"
-    repo.mkdir()
-    git(repo, "init", "-q")
-    commit(repo, {"src/viejo.py": "ya no existe\n", "src/a.py": "antes\n"})
+def clone_and_remote(tmp_path: Path, remote_template: Path) -> tuple[Path, Path]:
+    bare = shutil.copytree(remote_template / "remoto.git", tmp_path / "remoto.git")
+    repo = shutil.copytree(remote_template / "publico-remoto-clone", tmp_path / "publico-remoto-clone")
     git(repo, "remote", "add", "origin", str(bare))
     return repo, bare
 

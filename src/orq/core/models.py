@@ -290,6 +290,9 @@ class Ticket(BaseModel):
     #: the blind audit's harness but the cross-lab rule is not applied, so it is NEVER independent. It is never
     #: taken off (not even by a reassignment), never counts as an approval and never scores (core/evaluacion.py)
     same_lab_audit: bool = False
+    #: a research whose agent may also search the web and open pages (``--web``), still without writing or running
+    #: anything. Set only when it is created, by the person or the Maestro; on any other kind it is dropped
+    web: bool = False
     max_rounds: int = 2
     #: a validator: the implement ticket whose tests it writes against the specification
     validates: str | None = None
@@ -332,6 +335,10 @@ class Ticket(BaseModel):
     #: every gate of this ticket that failed and passed when run again (``retry_cmd``, core/reintento.py): gate,
     #: tests that failed, where (the ticket's gates or the integration's) and when. Kept across passes
     unstable: list[dict] = Field(default_factory=list)
+    #: every time its branch clashed with the project's (core/retro.py ``clash``): a clash of text when it was put up
+    #: to date or integrated, or an integration gate that passed on the branch and failed once joined. ``[]``: orq
+    #: joined them and nothing clashed; None: not measured (tickets from before this field, or never joined)
+    clashes: list[dict] | None = None
     #: default gates this ticket does not run (a validator that writes tests before the code)
     skip_gates: list[str] = Field(default_factory=list)
     #: what the ticket may spend in all, in dollars (0: the profile's [limits] ticket_budget_usd)
@@ -377,6 +384,11 @@ class Ticket(BaseModel):
     #: good and before any wait; cleared once the message got to a session (``Scheduler._run_agent``). If orq closes, or
     #: the launch fails, in between, the next author turn still gets ``why``
     fresh_pending: dict | None = None
+    #: the review it left when the reviewer about to start had no quota (``Scheduler._wait_slot``), to go on from there:
+    #: ``{"commit", "base", "round", "author", "again", "gates", "verdicts", "at"}``, the commit its gates passed on,
+    #: with what they were, and how many verdicts there were before that review. The next pass takes it, and only
+    #: uses it if it all still holds (``Scheduler._review_void``)
+    review_left: dict | None = None
     #: the commit it became, once integrated
     merged_commit: str | None = None
     #: the steps of the integration running now (or the last one), for whoever watches it:
@@ -403,6 +415,13 @@ class Ticket(BaseModel):
         written by hand, a bug) it is dropped when the ticket is read, so it never takes a ticket out of the ranking."""
         if self.same_lab_audit and self.kind not in ("audit_only", "spec_review"):
             self.same_lab_audit = False
+        return self
+
+    @model_validator(mode="after")
+    def _web_only_on_research(self) -> "Ticket":
+        """The web goes only to a research: never to a blind audit, nor next to tools that write or run."""
+        if self.web and self.kind != "research":
+            self.web = False
         return self
 
     @property

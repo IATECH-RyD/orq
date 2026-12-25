@@ -1,3 +1,3 @@
 """orq: orquestador de terminal para agentes de varios laboratorios de IA."""
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"

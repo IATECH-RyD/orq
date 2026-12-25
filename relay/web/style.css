@@ -9,6 +9,7 @@
      --ok      approved, ready, done
      --bad     a failure
      --quota   held back by a quota
+     --loop    an agent that repeats the same call: a warning, only shown (the state of agents alone)
      --accent  at work, and links
    The brand's own tokens (the nova, the logotype) stay in nova.css. */
 :root, .home.is-space {
@@ -38,6 +39,7 @@
   --perm-bg: #1f1a36;
   --quota: #ff9d5c;
   --quota-bg: #2e1c10;
+  --loop: #efe05a;
   --live: var(--accent);
   --on-light: #0a0d13;
   --halo-ink: var(--halo);
@@ -81,6 +83,7 @@
     --perm-bg: #ece7fb;
     --quota: #a8480a;
     --quota-bg: #fdeadb;
+    --loop: #6b6400;
     --live: var(--accent);
     --on-light: #ffffff;
     --halo-ink: color-mix(in srgb, var(--halo) 62%, #000);
@@ -118,6 +121,7 @@
   --perm-bg: #ece7fb;
   --quota: #a8480a;
   --quota-bg: #fdeadb;
+  --loop: #6b6400;
   --live: var(--accent);
   --on-light: #ffffff;
   --halo-ink: color-mix(in srgb, var(--halo) 62%, #000);
@@ -471,11 +475,12 @@ body::after {
 .as-think, .as-tool, .as-sub { --st: var(--live); }
 .as-proc, .as-retry { --st: var(--warn); }
 .as-quota { --st: var(--quota); }
+.as-loop { --st: var(--loop); }
 .as-silent, .as-fail { --st: var(--bad); }
 .as-idle { --st: var(--text); }
 .as-done { --st: var(--text-2); }
 .as-stopped, .as-other { --st: var(--mute); }
-.as-start .dot, .as-think .dot, .as-tool .dot, .as-proc .dot, .as-sub .dot, .as-retry .dot { animation: beat 1.4s ease-in-out infinite; box-shadow: 0 0 6px currentColor; }
+.as-start .dot, .as-think .dot, .as-tool .dot, .as-proc .dot, .as-sub .dot, .as-retry .dot, .as-loop .dot { animation: beat 1.4s ease-in-out infinite; box-shadow: 0 0 6px currentColor; }
 .as-done .dot, .as-fail .dot, .as-stopped .dot { border-radius: 1.500px; }
 
 .tk-live, .ts-live { --st: var(--live); }
@@ -928,6 +933,11 @@ dialog.sheet::backdrop { background: rgba(8, 11, 16, .72); -webkit-backdrop-filt
 .ctk-title { margin-top: 7px; font: 500 15px/1.3 var(--display); color: var(--bright); overflow-wrap: anywhere; }
 .ctk-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 3px 0 8px; font-size: 12.500px; color: var(--mute); }
 .ctk.gone { opacity: .6; }
+/* what holds a ticket and since when, on its card in «Actividad» and on the one of «Espacio» */
+.ctk-wait, .peek-w { display: flex; align-items: flex-start; gap: 7px; font-size: 12.500px; line-height: 1.45; color: var(--text-2); overflow-wrap: anywhere; }
+.ctk-wait { margin: 0 0 8px; }
+.peek-w { margin-top: 5px; }
+.ctk-wait .ic, .peek-w .ic { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--warn); }
 
 .orq-msg { border-radius: 14px; border: 1px dashed var(--line-2); font-size: 13px; }
 .orq-msg summary { display: flex; align-items: baseline; gap: 8px; padding: 9px 12px; list-style: none; cursor: pointer; }

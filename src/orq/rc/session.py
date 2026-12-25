@@ -35,6 +35,41 @@ KEY_RETRY_S = 2.0
 #: after the relay did not take a declaration of the phones, how long until it is told again
 DECLARE_RETRY_S = 10.0
 
+#: at rest (no agent at work, no phone looking, nothing changed) how often the session plans and reads the tickets
+QUIET_S = 10.0
+#: after the last sign of activity, how long the loop keeps its normal pace
+LINGER_S = 10.0
+#: ``fleet.json`` with the same agents is written again only to renew its time, this often: ``orq status`` takes one
+#: older than 15 s for a session that is closed. A little under 10, so that a beat of the loop that comes a hair
+#: early does not put it off to the next one
+FLEET_BEAT_S = 9.5
+
+
+def write_fleet(state_dir: Path, agents: list[dict], now: float) -> None:
+    """``fleet.json``: what ``orq status`` reads from another terminal (``ts``: from when it is). It is left alone while
+    it says the same agents and its time is recent."""
+    path = state_dir / "fleet.json"
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if old["agents"] == agents and 0 <= now - old["ts"] < FLEET_BEAT_S:
+            return
+    except (OSError, ValueError, TypeError, KeyError):
+        pass                        # there is none, or it cannot be read: written now
+    try:
+        atomic_write_text(path, json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    """What tells that a file was saved again, or that a folder gained or lost a file (every save here is a new file
+    renamed over the old one, so the folder's time moves too). None: it is not there."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
 
 def session_id(pc: str, root: Path) -> str:
     """Stable for a computer and a project: reopening replaces the session instead of adding one."""
@@ -261,6 +296,12 @@ class Session:
         self._jobs: set[asyncio.Task] = set()
         self._stopping = asyncio.Event()
         self._gpu_reading = False
+        #: the loop's pace (``_step``): beats so far, until when it is the normal one, when it last planned, what the
+        #: files that tell of a change looked like, and when agy's quota and update were last asked for
+        self._ticks = 0
+        self._busy_until = self._planned_at = 0.0
+        self._seen: tuple | None = None
+        self._last_quota = self._last_agy_update = 0.0
         self.remote = Remote(self, spec)
         if maestro is not None:
             self._open(maestro, fresh=fresh, conversation=conversation)
@@ -338,7 +379,7 @@ class Session:
 
     def _watch_tickets(self) -> None:
         """Tell the Maestro when a ticket it created settles, as the interface does."""
-        for ticket in self.hub.mailbox.list():
+        for ticket in self.hub.mailbox.this_tick():
             before = self._states.get(ticket.id)
             self._states[ticket.id] = ticket.state
             if before is None or before == ticket.state or ticket.state not in SETTLED:
@@ -353,10 +394,7 @@ class Session:
             "model": v.model + (f" {v.effort}" if v.effort else ""), "ticket": v.ticket_id,
             "state": v.shown_state(now, stall), "activity": v.activity[:80],
         } for v in self.hub.fleet.ordered() if v.live or (v.ended and now - v.ended < 300) or v.conversation]
-        try:
-            atomic_write_text(self.hub.state_dir / "fleet.json", json.dumps({"ts": now, "agents": agents}, ensure_ascii=False))
-        except OSError:
-            pass
+        write_fleet(self.hub.state_dir, agents, now)
 
     async def _read_gpu(self) -> None:
         """Who took the graphics card while a local model works: read off the loop, it is slow."""
@@ -386,6 +424,60 @@ class Session:
 
     # -- running -----------------------------------------------------------------
 
+    def _changed(self) -> bool:
+        """Whether something was saved since the last beat: a ticket, a decision, a publication, a message from another
+        session, a paired or revoked phone. Told by the folders' and files' own stamps: nothing is opened."""
+        from ..core import artefactos, eventos
+
+        state = self.hub.state_dir
+        seen = tuple(_stamp(path) for path in (self.hub.mailbox.dir, self.hub.decisions.dir, artefactos.folder(state),
+                                               eventos.inbox(state), Book.path(), House.path()))
+        changed, self._seen = seen != self._seen, seen
+        return changed
+
+    def _at_work(self) -> bool:
+        """Whether an agent is at work here, or a phone is looking."""
+        session = self._session
+        return bool(self.remote.bridge.watchers or self.scheduler.active or self.scheduler.background
+                    or (session is not None and session.occupied)
+                    or any(view.live for view in self.hub.fleet.agents.values()))
+
+    def _step(self, now: float) -> None:
+        """One beat of the loop, about one a second. At rest (``_at_work`` is False and nothing changed for
+        ``LINGER_S``) what reads the tickets runs only every ``QUIET_S``; a change or a phone brings it back at once."""
+        self._ticks += 1
+        changed = self._changed()
+        if changed or self._at_work():
+            self._busy_until = now + LINGER_S
+        quiet = now >= self._busy_until
+        due = not quiet or now - self._planned_at >= QUIET_S
+        if due:
+            self._planned_at = now
+            try:
+                self.scheduler.tick()
+            except Exception as exc:   # one bad ticket must not stop the queue
+                self.hub.note(f"Error al planificar: {exc}")
+        look = due and (quiet or changed or self._ticks % 2 == 0)
+        if look:
+            self._watch_tickets()
+        # apart from the tickets: it comes from memory, and is only written when it changed or its time grows old
+        if changed or self._ticks % 2 == 0:
+            self._write_fleet_file(now)
+        if due and (quiet or self._ticks % 6 == 0) and not self._gpu_reading:
+            self._spawn(self._read_gpu())
+        if look and self._session is not None:
+            notice = self._session.context_notice()
+            if notice:
+                self.hub.note(notice)
+        if now - self._last_quota > 180:
+            self._last_quota = now
+            self._spawn(self.hub.refresh_agy_quota())
+        if now - self._last_agy_update > 3600:
+            self._last_agy_update = now
+            self._maybe_update_agy()
+        if due:
+            self.remote.tick()
+
     def stop(self) -> None:
         self._stopping.set()
 
@@ -396,33 +488,9 @@ class Session:
             self.hub.note("Tickets interrumpidos al cerrar la sesión anterior: " + ", ".join(interrupted)
                           + ". Devuélvelos a la cola si hacen falta.")
         self.remote.start()
-        last_quota = last_agy_update = 0.0
-        ticks = 0
         try:
             while not self._stopping.is_set():
-                now = time.time()
-                try:
-                    self.scheduler.tick()
-                except Exception as exc:   # one bad ticket must not stop the queue
-                    self.hub.note(f"Error al planificar: {exc}")
-                ticks += 1
-                if ticks % 2 == 0:
-                    self._watch_tickets()
-                    self._write_fleet_file(now)
-                if ticks % 6 == 0 and not self._gpu_reading:
-                    self._spawn(self._read_gpu())
-                if ticks % 2 == 0:
-                    if self._session is not None:
-                        notice = self._session.context_notice()
-                        if notice:
-                            self.hub.note(notice)
-                if now - last_quota > 180:
-                    last_quota = now
-                    self._spawn(self.hub.refresh_agy_quota())
-                if now - last_agy_update > 3600:
-                    last_agy_update = now
-                    self._maybe_update_agy()
-                self.remote.tick()
+                self._step(time.time())
                 try:
                     await asyncio.wait_for(self._stopping.wait(), timeout=1.0)
                 except asyncio.TimeoutError:

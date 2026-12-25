@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import os
+import pickle
 import subprocess
 import sys
 import time
@@ -10,9 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from orq.config import RcSpec, load_profile
 from orq.core import mailbox
+from orq.core import models as M
 from orq.core.mailbox import DecisionStore, Mailbox, MailboxError
 from orq.core.models import Decision, Ticket
+from orq.rc.session import Session
 
 KINDS = {
     "tickets": (Mailbox, lambda i, text: Ticket(id=i, title=text, gates=["pytest"])),
@@ -181,3 +187,229 @@ def test_a_half_written_file_is_not_replaced_by_what_it_said_before(store, work)
     store._path("X-001").write_bytes(whole)
     age(store._path("X-001"))
     assert len(store.list()) == 3
+
+
+# -- the copies ----------------------------------------------------------------
+
+
+def _full(i: str, state: str = M.DONE) -> Ticket:
+    """A ticket with something in every kind of container a ticket has."""
+    return Ticket(
+        id=i, title="lleno", state=state, author=M.AgentReq(model="claude-opus"), reviews=[M.ReviewReq(model="gemini-pro")],
+        scope=M.Scope(allowed_write_globs=["src/**"]), gates=["pytest"], diff={"files": 1, "paths": ["a.py"]},
+        verdicts=[{"reviewer": "g", "issues": [{"file": "a.py", "tags": ["x"]}]}],
+        runs=[M.RunRecord(agent_id="a", role="autor", engine="claude", model="claude-opus")],
+        history=[M.HistoryItem(state=state, note="nota")], after=["T-000"], wait=M.Wait(kind="seat", why="nadie"))
+
+
+def _filled(tmp_path, *tickets: Ticket) -> Mailbox:
+    box = Mailbox(tmp_path / "caja")
+    for ticket in tickets:
+        box._write(ticket.id, ticket)
+        age(box._path(ticket.id))
+    return box
+
+
+#: what somebody could do to a ticket they were given, at every depth
+CHANGES = {
+    "campo": lambda t: setattr(t, "title", "otro"),
+    "estado": lambda t: setattr(t, "state", M.QUEUED),
+    "waits_on": lambda t: setattr(t, "waits_on", ["T-009"]),
+    "lista": lambda t: t.gates.append("intruso"),
+    "lista +=": lambda t: t.gates.__iadd__(["intruso"]),
+    "lista vaciada": lambda t: t.after.clear(),
+    "dict": lambda t: t.diff.update(files=99),
+    "dict anidado": lambda t: t.verdicts[0]["issues"][0].__setitem__("file", "b.py"),
+    "lista anidada": lambda t: t.verdicts[0]["issues"][0]["tags"].append("y"),
+    "modelo": lambda t: setattr(t.author, "model", "otro"),
+    "modelo en lista": lambda t: setattr(t.history[0], "note", "otra"),
+    "lista de modelos": lambda t: t.runs.pop(),
+    "lista de un modelo": lambda t: t.scope.allowed_write_globs.append("**"),
+}
+
+
+def test_a_copy_says_the_same_as_the_file(tmp_path):
+    box = _filled(tmp_path, _full("T-001"))
+    fresh = Ticket.model_validate_json(box._path("T-001").read_text(encoding="utf-8"))
+    box.list()
+    for mine in (box.get("T-001"), box.list()[0]):
+        assert type(mine) is Ticket and mine == fresh
+        assert mine.model_fields_set == fresh.model_fields_set
+        assert mine.model_dump_json() == fresh.model_dump_json()
+        mine.state = M.QUEUED                           # the model's own rules still hold: the wait goes with the move
+        assert mine.wait is None
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+def test_changing_a_ticket_never_reaches_the_next_reader(tmp_path, change):
+    box = _filled(tmp_path, _full("T-001"), _full("T-002", M.QUEUED))
+    said_before = [t.model_dump_json() for t in box.list()]
+    for _ in range(2):                                  # what the first look gives, and what comes from memory
+        for ticket in (*box.list(), box.get("T-001")):
+            change(ticket)
+        assert [t.model_dump_json() for t in box.list()] == said_before
+        assert all(t.waits_on == [] for t in box.list())
+
+
+@pytest.mark.parametrize("change", CHANGES.values(), ids=CHANGES)
+def test_a_closed_ticket_shared_in_a_tick_refuses_to_change(tmp_path, change):
+    box = _filled(tmp_path, _full("T-001"), _full("T-002", M.QUEUED))
+    said_before = [t.model_dump_json() for t in box.list()]
+    with box.one_reading():
+        closed, is_open = box.this_tick()
+        assert isinstance(closed, Ticket) and closed.model_dump_json() == said_before[0]
+        with pytest.raises(TypeError, match="solo lectura"):
+            change(closed)
+        change(is_open)                                 # a copy of this tick
+    with box.one_reading():
+        assert box.this_tick()[0] is closed             # not made again while its file is the same
+        assert [t.model_dump_json() for t in box.this_tick()] == said_before
+    assert [t.model_dump_json() for t in box.list()] == said_before
+
+
+def test_a_copy_of_a_shared_ticket_can_be_changed_inside(tmp_path):
+    box = _filled(tmp_path, _full("T-001"))
+    with box.one_reading():
+        closed = box.this_tick()[0]
+        for copied in (copy.deepcopy(closed.verdicts), pickle.loads(pickle.dumps(closed.verdicts))):
+            copied[0]["issues"][0]["tags"].append("y")
+            assert type(copied) is list and type(copied[0]) is dict
+        assert closed.verdicts[0]["issues"][0]["tags"] == ["x"]
+
+
+COPIES = {
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    "model_copy": lambda t: t.model_copy(),
+    "model_copy deep": lambda t: t.model_copy(deep=True),
+    "model_copy update": lambda t: t.model_copy(update={"title": "lleno"}),
+    "pickle": lambda t: pickle.loads(pickle.dumps(t)),
+}
+
+
+@pytest.mark.parametrize("make", COPIES.values(), ids=COPIES)
+def test_a_copy_of_a_shared_ticket_is_a_plain_one(tmp_path, make):
+    box = _filled(tmp_path, _full("T-001"))
+    fresh = box.get("T-001")
+    with box.one_reading():
+        closed = box.this_tick()[0]
+        mine = make(closed)
+        assert type(mine) is Ticket and type(mine.author) is M.AgentReq and type(mine.history[0]) is M.HistoryItem
+        assert type(mine.gates) is list and type(mine.verdicts[0]["issues"][0]) is dict
+        assert mine == fresh and mine.model_fields_set == fresh.model_fields_set
+        for change in CHANGES.values():
+            change(make(closed))
+        mine.state = M.QUEUED
+        assert mine.wait is None                        # with the rules of its model
+        assert closed.model_dump_json() == fresh.model_dump_json()
+        with pytest.raises(TypeError, match="solo lectura"):
+            closed.title = "otro"
+    assert closed.model_copy(update={"title": "nuevo"}).title == "nuevo"
+
+
+def test_annotating_what_was_listed_stays_with_who_did_it(repo, tmp_path):
+    from orq.core import despues
+
+    waiting = Ticket(id="T-002", title="espera", after=["T-001"])
+    box = _filled(tmp_path, Ticket(id="T-001", title="antes"), waiting, _full("T-003"))
+    shown = despues.annotate(load_profile(repo), box, box.list())
+    assert {t.id: t.waits_on for t in shown} == {"T-001": [], "T-002": ["T-001"], "T-003": []}
+    assert all(t.waits_on == [] for t in box.list())
+
+
+# -- one reading per tick --------------------------------------------------------
+
+
+@pytest.fixture
+def readings(monkeypatch):
+    """How many times a mailbox of tickets went through its folder."""
+    done: list[str] = []
+    real = Mailbox._all
+
+    def counted(self, *args, **kwargs):
+        done.append(self.dir.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Mailbox, "_all", counted)
+    return done
+
+
+def _session(repo):
+    """The session without interface, with nothing launched or watched outside the mailbox."""
+    session = Session(load_profile(repo), RcSpec(url="https://127.0.0.1:9", token="prueba"), None)
+    session.scheduler._health = session.scheduler._clean_closed = session.scheduler._measure = lambda: None
+    session.scheduler._learn = lambda: None
+    return session
+
+
+def _put(box: Mailbox, ticket: Ticket) -> None:
+    box._write(ticket.id, ticket)
+    age(box._path(ticket.id))
+
+
+async def test_a_tick_of_the_session_reads_the_mailbox_once(repo, readings, work):
+    session = _session(repo)
+    box = session.hub.mailbox
+    for i in (1, 2, 3):
+        # without a wait: the first pass would take it off, writing the file
+        _put(box, _full(f"T-00{i}").model_copy(update={"wait": None}))
+    session.scheduler.tick(), session._watch_tickets()
+    asked = []
+    real = Mailbox.this_tick
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Mailbox, "this_tick", lambda self: asked.append(sys._getframe(1).f_code.co_name) or real(self))
+        for _ in range(3):
+            await asyncio.sleep(0)
+            session.scheduler._events_at = 0.0          # its look at the locks too, which goes every 10 s
+            readings.clear(), work.clear(), asked.clear()
+            session.scheduler.tick()
+            session._watch_tickets()
+            assert len(readings) == 1
+            assert not [w for w in work if w == "valida" or "T-" in w]      # nor opens or validates any ticket
+            # the queue, the quota, the reassignment (``tick`` twice), the locks and the session
+            assert sorted(asked) == ["_tell_maestro", "_tick", "_watch_tickets", "tick", "tick"]
+
+
+async def test_what_another_process_writes_is_seen_in_the_next_tick(repo):
+    session = _session(repo)
+    box = session.hub.mailbox
+    _put(box, _full("T-001"))
+    session.scheduler.tick(), session._watch_tickets()
+    assert session._states == {"T-001": M.DONE}
+    script = ("import sys; from pathlib import Path; from orq.core.mailbox import Mailbox\n"
+              "box = Mailbox(Path(sys.argv[1])); t = box.get('T-001'); t.state = 'AWAITING_HUMAN'; box._write(t.id, t)\n"
+              "box._write('T-002', t.model_copy(update={'id': 'T-002'}))")
+    done = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", script, str(box.dir)], timeout=60)
+    assert done.returncode == 0
+    # the session's look alone, with no pass of the queue before it: the reading of the last tick is over
+    session._watch_tickets()
+    assert session._states == {"T-001": M.AWAITING_HUMAN, "T-002": M.AWAITING_HUMAN}
+    box._path("T-002").unlink()
+    session.scheduler.tick()
+    assert [t.id for t in box.this_tick()] == ["T-001"]
+
+
+async def test_what_the_tick_itself_writes_is_seen_in_it(repo, readings):
+    box = Mailbox(repo / "caja")
+    _put(box, Ticket(id="T-001", title="uno"))
+    _put(box, _full("T-002"))
+    with box.one_reading():
+        assert {t.id: t.state for t in box.this_tick()} == {"T-001": M.QUEUED, "T-002": M.DONE}
+        Mailbox(box.dir).transition("T-001", M.CANCELLED)       # another store of the same folder, in this process
+        assert {t.id: t.state for t in box.this_tick()} == {"T-001": M.CANCELLED, "T-002": M.DONE}
+        box.this_tick()
+        assert len(readings) == 2
+    box.this_tick()                                     # what comes right after, before the loop goes on
+    assert len(readings) == 2
+    await asyncio.sleep(0)
+    box.this_tick(), box.this_tick()
+    assert len(readings) == 4
+
+
+def test_without_a_loop_the_reading_ends_with_the_tick(tmp_path, readings):
+    box = _filled(tmp_path, _full("T-001"))
+    with box.one_reading():
+        box.this_tick(), box.this_tick()
+    assert len(readings) == 1
+    box.this_tick()
+    assert len(readings) == 2

@@ -5,7 +5,7 @@ the project does not have yet stays waiting, approved, for ``orq ticket integrat
 taking it as it is means integrating it. The three doors show the same words (``Approval.text``, ``Refused``).
 
 Who may approve is each door's matter: the interface and the phone are the person's, and the command looks at who runs
-it (``cli.py``: a Maestro without full power does not approve what is being reviewed).
+it (``ordenes/ticket_ciclo.py``: a Maestro without full power does not approve what is being reviewed).
 """
 
 from __future__ import annotations

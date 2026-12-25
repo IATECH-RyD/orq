@@ -240,10 +240,12 @@ def _deep(wt: Path) -> Path:
 def test_a_tree_past_260_characters_goes_whole(repo, tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)     # no core.longpaths from whoever runs the tests
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    git(repo, "config", "--unset", "core.longpaths")        # nor from the repository the tests start with
     state = tmp_path / "estado"
     wt = state / "worktrees" / "T-001"
     asyncio.run(gitops.add_worktree(repo, wt, "orq/t-001", "HEAD"))
     assert git(wt, "config", "--get", "core.longpaths") == "true"
+    assert git(repo, "config", "--get", "extensions.worktreeConfig") == "true"
     assert "longpaths" not in (repo / ".git" / "config").read_text(encoding="utf-8")      # that worktree only
     real = tmp_path / "real"
     real.mkdir()

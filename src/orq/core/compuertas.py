@@ -26,11 +26,28 @@ the person goes through its author again. This asks for one pass of the ticket's
   round, no budget. Its notes wait for its author's next turn, and the ticket says how many.
 - Every history line of it starts with ``models.GATES_AGAIN_NOTE``, which the evaluation of models and the rescue of
   explored tickets skip.
+
+It also says **how a gate runs without choking the computer**:
+
+- **Which are heavy** (``heavy``) and how many run at once on the whole computer (``[limits] max_heavy_gates``). The
+  places are locks (core/locks.py): one numbered lock per place (``places``), tied to the process of the orq that runs
+  the gate, so those of a session that dies are free again. A lock is waited for by name and here any place will do,
+  so nobody waits for one: the queue is that of ``QUEUE``, a name nobody ever takes. Whoever is first in it takes a
+  free place (``Scheduler._ask_place``), together with the locks its gate declares, or none of them: nobody takes
+  a place while waiting for a lock, nor a declared lock while waiting for a place. Nor does it keep one from the
+  others meanwhile, until it has waited ``[locks] aging_min``: from then on it keeps its turn for all of them at once,
+  or with others always passing it would never find them free together.
+- **The git of their environment** (``git_first``).
 """
 
 from __future__ import annotations
 
+import functools
+import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from ..config import Profile
@@ -106,6 +123,101 @@ def usual_seconds(state_dir: Path, minimum: int = 3) -> dict[str, float]:
     except Exception:
         return {}
     return {name: sorted(v)[len(v) // 2] for name, v in seen.items() if len(v) >= minimum}
+
+
+#: the queue of the heavy gates: a lock everyone waits for and nobody takes
+QUEUE = "compuerta-pesada"
+_PLACE = re.compile(re.escape(QUEUE) + r"-\d+")
+#: how much a gate gives way outside Windows (``nice``)
+NICE = 10
+
+
+def heavy(name: str, profile: Profile) -> bool:
+    """Whether a gate waits for a place: what the profile says of it or, unsaid, that it usually takes more than
+    ``[limits] heavy_gate_min``. One without history is not, until it has it."""
+    gate, limits = profile.gates.get(name), profile.limits
+    if not limits.max_heavy_gates or gate is None:
+        return False
+    if gate.heavy is not None:
+        return gate.heavy
+    return bool(limits.heavy_gate_min) and \
+        usual_seconds(profile.state_dir).get(name, 0) > limits.heavy_gate_min * 60
+
+
+def _taken(holder: str, project: str) -> dict:
+    """The places others than ``holder`` have, and their holds."""
+    from . import locks
+
+    return {name: hold for name, hold in locks._holds(locks._look()).items()
+            if _PLACE.fullmatch(name) and not locks.same_holder(hold, holder, project)}
+
+
+def taken_places(holder: str, project: str) -> list[str]:
+    """The names of the places others than ``holder`` have. ``OSError`` when it cannot be known."""
+    return list(_taken(holder, project))
+
+
+def places(top: int, holder: str, project: str) -> tuple[list[str], list[str]]:
+    """``(the free places, who has the others)`` for ``holder``; no free one when as many as ``top`` are taken, whatever
+    their number: another project may have a higher top. ``OSError`` when it cannot be known."""
+    taken = _taken(holder, project)
+    free = [name for name in (f"{QUEUE}-{n}" for n in range(1, top + 1)) if name not in taken]
+    return free if len(taken) < top else [], [hold.purpose or hold.holder for hold in taken.values()]
+
+
+def low_priority(command: str) -> tuple[str, int]:
+    """``(command, creationflags)`` to launch a shell command below the normal priority. What it starts inherits it."""
+    if sys.platform == "win32":
+        return command, subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    import shlex
+
+    return (f"exec nice -n {NICE} /bin/sh -c {shlex.quote(command)}" if shutil.which("nice") else command), 0
+
+
+@functools.lru_cache(maxsize=8)
+def _git_folders(git: str) -> tuple[str, ...]:
+    """``mingw64/bin`` and ``usr/bin`` of the installation of that git.exe; nothing when it does not have both."""
+    def under(start: Path) -> tuple[str, ...]:
+        for root in list(start.parents)[:4]:
+            found = root / "mingw64" / "bin", root / "usr" / "bin"
+            if (found[0] / "git.exe").is_file() and (found[1] / "sh.exe").is_file():
+                return tuple(map(str, found))
+        return ()
+
+    here = under(Path(git))
+    if here:
+        return here
+    try:        # a launcher of another folder (scoop, winget): git itself says where it is
+        said = subprocess.run([git, "--exec-path"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=20, stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return under(Path(said.stdout.strip())) if said.returncode == 0 and said.stdout.strip() else ()
+
+
+def git_first(env: dict[str, str]) -> dict[str, str]:
+    """``env`` with the ``mingw64/bin`` of the git in use just before the folder of its ``PATH`` where git is found, on
+    Windows: the ``git.exe`` found otherwise is a launcher that starts the real one, up to a third of the processes of a
+    test suite. Not before the rest: it also has a ``curl`` and an ``openssl``, that would hide those of Windows or of
+    the project. And its ``usr/bin`` last: first, it would hide the ``find``, ``sort``, ``tar`` and ``link`` of Windows.
+    Both or none: with only ``mingw64/bin``, or without the ``sh`` of the other, git crashes (0xC0000005) in a push and
+    in the hooks."""
+    if sys.platform != "win32":
+        return env
+    key = next((k for k in env if k.upper() == "PATH"), "")
+    git = shutil.which("git", path=env[key]) if key and env[key] else None
+    folders = _git_folders(git) if git else ()
+    if not folders:
+        return env
+
+    def same(folder: str) -> str:
+        return os.path.normcase(os.path.normpath(folder))
+
+    entries, where = env[key].split(os.pathsep), same(os.path.dirname(git))
+    at = next((n for n, entry in enumerate(entries) if same(entry) == where), None)
+    if at is None:              # found in the current folder, not in the PATH: that one wins anyway
+        return env
+    return {**env, key: os.pathsep.join([*entries[:at], folders[0], *entries[at:], folders[1]])}
 
 
 def about(seconds: float) -> str:

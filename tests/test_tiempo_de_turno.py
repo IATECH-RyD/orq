@@ -12,6 +12,7 @@ from orq.core.hub import Hub
 from orq.core.mailbox import Mailbox
 from orq.core.models import AgentReq, ReviewReq, Ticket
 from orq.core.scheduler import Scheduler
+from orq.ordenes import comun, ticket_ajustes
 
 
 def _box(repo) -> Mailbox:
@@ -81,7 +82,8 @@ def test_with_full_power_it_is_written_in_its_trail(repo, monkeypatch):
     _ticket(repo)
     seen = []
     monkeypatch.setenv("ORQ_MODE", "maestro")
-    monkeypatch.setattr(cli, "_pleno_for", lambda args, who=None: {"id": "p"})
+    for module in (cli, comun, ticket_ajustes):
+        monkeypatch.setattr(module, "_pleno_for", lambda args, who=None: {"id": "p"})
     monkeypatch.setattr(pleno, "record", lambda *a, **kw: seen.append((a[3], kw)))
     assert _time(repo, "--min", "200", "--motivo", "tarda") == 0
     assert seen == [("orq ticket tiempo T-001 --min 200", {"motivo": "tarda", "ticket": "T-001"})]

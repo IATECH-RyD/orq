@@ -156,6 +156,7 @@ export const AGENT_STATE = {
   'PENSANDO': 'think',
   'HERRAMIENTA': 'tool',
   'ESPERA PROCESO': 'proc',
+  'DA VUELTAS': 'loop',        // the same call again and again (fleet.py LOOPING): a warning of its own
   'SUBAGENTE': 'sub',
   'REINTENTO': 'retry',
   'CORTADO POR CUOTA': 'quota',

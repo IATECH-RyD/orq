@@ -27,7 +27,7 @@ free, from whoever comes behind, until it has waited more than ``aging_min`` (``
 whoever already holds a lock and asks for another (a gate of an integration that holds ``main``) does not wait behind
 an entry that cannot move until it lets go (``_ahead``).
 
-**By launch** (``orq lock run --name unity -- <command>``, ``cli._lock_run``). A lock of ``[locks] per_launch`` is not
+**By launch** (``orq lock run --name unity -- <command>``, ``ordenes.cerrojos._lock_run``). A lock of ``[locks] per_launch`` is not
 taken by the ticket that names it but by each command that needs it, for as long as it runs. Every ``lock run`` is a
 holder of its own (``run``, tied to its process): two of the same ticket go one after the other like any others. What
 its ticket already has, or a ``lock run`` it runs inside of, it neither takes nor gives back (``inside``).

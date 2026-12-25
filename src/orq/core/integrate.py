@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING
 
 from ..adapters.base import MODE_AUTHOR
 from ..config import MaestroSpec, Profile
-from . import gitops, models as M, reintento, reuso, review, worktrees
+from . import gitops, models as M, reintento, retro, reuso, review, worktrees
 from .context import per_launch_rule
 from .events import shorten
 from .mailbox import Mailbox, MailboxError, atomic_write_text
@@ -50,6 +50,14 @@ _TRAILER = re.compile(r"^Co-Authored-By:\s*.+$", re.I | re.M)
 
 class Stop(Exception):
     """The integration cannot go on; the message is for the person."""
+
+
+class GateFailed(Stop):
+    """A gate failed: ``gate`` and the ``code`` it ended with."""
+
+    def __init__(self, text: str, gate: str, code: int) -> None:
+        super().__init__(text)
+        self.gate, self.code = gate, code
 
 
 class PlenoOver(Stop):
@@ -73,19 +81,31 @@ def left_out(profile: Profile, ticket: M.Ticket) -> bool | None:
     """Whether a ticket's branch exists and holds work its target branch does not have yet; None when git could not
     say, for whoever words it. A ticket that escalated before a reviewer approved it has no delivered commit, but its
     branch does (T-020)."""
+    return check_left_out(profile, ticket)[0]
+
+
+def check_left_out(profile: Profile, ticket: M.Ticket) -> tuple[bool | None, str]:
+    """``left_out``, with why it is not known (git's error, cut short; empty when it is)."""
     root = profile.root
     branch = branch_of(ticket)
-    exists = worktrees.branch_exists(root, branch)
+    exists, why = worktrees.check_branch(root, branch)
     if not exists:
-        return exists
-    code, tip = worktrees._git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
+        return exists, why
+    code, tip, why = worktrees._asked(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
     if code != 0 or not tip:
-        return None
+        return None, why or f"git no dijo en qué commit está {branch}"
     target = profile.integrate.branch or worktrees.current_branch(root) or "HEAD"
-    if (ticket.merged_commit and tip == ticket.delivered_commit
-            and worktrees._git(root, "merge-base", "--is-ancestor", ticket.merged_commit, target)[0] == 0):
-        return False            # it went in and has not grown, whatever the target changed since
-    return not worktrees.is_merged(root, branch, target)
+    went_in: bool | None = False
+    if ticket.merged_commit and tip == ticket.delivered_commit:
+        went_in, why = worktrees.check_ancestor(root, ticket.merged_commit, target)
+        if went_in:
+            return False, ""    # it went in and has not grown, whatever the target changed since
+    merged, merge_why = worktrees.check_merged(root, branch, target)
+    if merged:
+        return False, ""
+    if went_in is None:         # what it holds may differ only because the target changed after it went in
+        return None, why
+    return (None, merge_why) if merged is None else (True, "")
 
 
 def _closed_from(ticket: M.Ticket) -> str:
@@ -204,11 +224,12 @@ def _commit_msg_hook(root: Path, message: str) -> str:
 
 
 def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool = True,
-             tickets: list[M.Ticket] | None = None) -> str:
+             tickets: list[M.Ticket] | None = None, clashed: dict | None = None) -> str:
     """The cheap failures of an integration, told when it is asked for and not when its turn comes: the message the
     commit will have (``[integrate] subject_max`` and the project's commit-msg hook) and, with ``rehearse``, the merge
     itself, in git objects only. Returns why it would fail, or "". Only an early look: ``integrate`` checks again, and
-    whatever cannot be tried here is no refusal. Nothing is written in the project."""
+    whatever cannot be tried here is no refusal. Nothing is written in the project. ``clashed``: filled in with the
+    ``ours``, ``theirs`` and ``files`` of a merge that clashes."""
     from . import lote
 
     root, spec = profile.root, profile.integrate
@@ -217,8 +238,14 @@ def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool
     # the same commit `request` will ask for: what was delivered, or the new tip when that is accepted
     wanted = lote._commit(root, f"refs/heads/{branch}") or ticket.delivered_commit or ""
     before = lote._commit(root, f"refs/heads/{target}") if target else ""
-    if not wanted or not before or worktrees.is_merged(root, wanted, target):
-        return ""                       # nothing to try, or nothing left to commit (only closing steps)
+    if not wanted or not before:
+        return ""                       # nothing to try
+    merged, why = worktrees.check_merged(root, wanted, target)
+    if merged is None:                  # the integration would stop on it too: said now, to whoever asks
+        return (f"no se pudo comprobar si lo que trae {branch} ya está en {target} ({why}). No se ha pedido nada: "
+                f"repite la orden")
+    if merged:
+        return ""                       # nothing left to commit (only closing steps)
     # the very message the integration will compose, without the commits of the work the branch was built on
     code, log = lote._git(root, *_message_log(target, wanted, built_on(root, tickets or [], ticket, target, wanted)))
     if code == 0:
@@ -240,6 +267,8 @@ def precheck(profile: Profile, ticket: M.Ticket, message: str, *, rehearse: bool
         return ""                       # git could not rehearse it: the integration itself will say
     if code != 1:
         return ""
+    if clashed is not None:
+        clashed.update(ours=wanted, theirs=before, files=clash)
     where = ", ".join(clash) or "(no se pudo saber en qué archivos)"
     return f"{branch} choca con {target} en: {where}. No se ha pedido. {lote.clash_text(ticket.id, target, where)}"
 
@@ -268,7 +297,8 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
     without it); one of a batch whose integration did not end integrated first stops the rest of its batch.
 
     Before anything is written, ``precheck`` refuses a message the project would not take and a merge that would
-    clash. In a batch the merge is not tried here: the plan already did it, each one on top of the ones before."""
+    clash (which the ticket keeps, for its card: ``Ticket.clashes``). In a batch the merge is not tried here: the plan
+    already did it, each one on top of the ones before."""
     from . import pleno as P
 
     ticket = box.get(ticket_id)
@@ -277,10 +307,10 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
     # closed with its work left out: judged as it was when it was closed, and reopened only once all says yes
     closed = ticket.state == M.DONE
     if closed:
-        left = left_out(profile, ticket)
+        left, why = check_left_out(profile, ticket)
         if left is None:            # reopening it would claim work is left out, which nobody has seen
-            raise Stop(f"{ticket.id}: no se pudo comprobar la rama {branch_of(ticket)}: no se ha reabierto ni pedido "
-                       f"nada. Repite la orden")
+            raise Stop(f"{ticket.id}: no se pudo comprobar la rama {branch_of(ticket)} ({why}): no se ha reabierto ni "
+                       f"pedido nada. Repite la orden")
         if not left:
             why = ("ya está integrado" if ticket.merged_commit else "está HECHO") + (
                 f" y no tiene trabajo sin integrar en su rama {branch_of(ticket)}")
@@ -326,8 +356,12 @@ def request(profile: Profile, box: Mailbox, ticket_id: str, *, message: str = ""
         if accept_changes or not moved:
             # a closed one that clashes is not refused here: the way out is its queue, which a closed ticket does not
             # take. Its integration says so, moves nothing and leaves it waiting, where it does
+            clashed: dict = {}
             problem = precheck(profile, ticket, message or ticket.merge_message or "", rehearse=batch is None and not closed,
-                               tickets=box.list())
+                               tickets=box.list(), clashed=clashed)
+            if clashed:
+                failed = retro.clash(box, ticket.id, profile.root, where="integración", **clashed)
+                problem += f" (No se pudo anotar el choque en su ficha: {failed})" if failed else ""
             if problem:
                 raise Stop(problem)
     if pleno is not None and caller == "maestro":
@@ -575,16 +609,50 @@ async def _run_gates(sched: "Scheduler", ticket_id: str, names: list[str], where
             sched._said_retried(ticket_id, name, retried, "integración")
         if code not in gate.ok_exit:
             if retried and retried.get("refused"):
-                raise Stop(f"{label} «{name}» falló (código {code}). {reintento.refusal_text(retried)}\n"
-                           f"Últimas líneas:\n{tail[-1500:]}")
+                raise GateFailed(f"{label} «{name}» falló (código {code}). {reintento.refusal_text(retried)}\n"
+                                 f"Últimas líneas:\n{tail[-1500:]}", name, code)
             if retried:
-                raise Stop(f"{label} «{name}» falló (código {code}), también al reintentarla. Reintento:\n{tail[-900:]}\n"
-                           f"Primer intento (código {retried['code']}):\n{retried['tail'][-900:]}")
-            raise Stop(f"{label} «{name}» falló (código {code}). Últimas líneas:\n{tail[-1500:]}")
+                raise GateFailed(f"{label} «{name}» falló (código {code}), también al reintentarla. Reintento:\n"
+                                 f"{tail[-900:]}\nPrimer intento (código {retried['code']}):\n{retried['tail'][-900:]}",
+                                 name, code)
+            raise GateFailed(f"{label} «{name}» falló (código {code}). Últimas líneas:\n{tail[-1500:]}", name, code)
         if not retried:
             await sched._remember_pass(ticket_id, name, seen, where, "integración")
         elif steps is not None:
             steps.mark(key, "ok", reintento.step_detail(retried))
+
+
+async def _note_clash(sched: "Scheduler", ticket_id: str, ours: str, theirs: str, **what) -> None:
+    """``retro.clash`` from the integration; what goes wrong is only said."""
+    why = await asyncio.to_thread(retro.clash, sched.hub.mailbox, ticket_id, sched.hub.profile.root, ours, theirs,
+                                  where="integración", **what)
+    if why:
+        sched.hub.note(f"{ticket_id}: no se pudo anotar el choque en su ficha ({why})")
+
+
+def _failed_by_joining(ticket: M.Ticket, folder: Path, wanted: str, failed: GateFailed) -> bool:
+    """Whether an integration gate fails because of what both branches are together, and not on the branch alone: the
+    same gate passed on that very commit and the joined tree is another. Not when it cannot be told: one that ran out
+    of time, that has ever needed a retry, or that the ticket did not run on what is integrated."""
+    if failed.code == 124 or any(event.get("gate") == failed.gate for event in ticket.unstable):
+        return False
+    if not any(item.get("gate") == failed.gate and item.get("ok") and item.get("head") == wanted for item in ticket.evidence):
+        return False
+    code, out = worktrees._git(folder, "rev-parse", "HEAD^{tree}", f"{wanted}^{{tree}}", timeout=worktrees.CLASH_TIMEOUT_S)
+    trees = out.split()
+    return code == 0 and len(trees) == 2 and trees[0] != trees[1]
+
+
+async def _note_joined(sched: "Scheduler", ticket_id: str, folder: Path, wanted: str, before: str,
+                       failed: GateFailed) -> None:
+    try:
+        ticket = sched.hub.mailbox.get(ticket_id)
+        if not await asyncio.to_thread(_failed_by_joining, ticket, folder, wanted, failed):
+            return
+    except Exception as exc:            # only a measure: the integration goes on to say what failed
+        sched.hub.note(f"{ticket_id}: no se pudo saber si «{failed.gate}» falla solo al juntar ({exc})")
+        return
+    await _note_clash(sched, ticket_id, wanted, before, gate=failed.gate)
 
 
 def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: str, target: str) -> str:
@@ -595,7 +663,10 @@ def _cleanup(root: Path, state_dir: Path, box: Mailbox, ticket_id: str, branch: 
     exists = worktrees.branch_exists(root, branch)
     if exists is None:
         return f"no se pudo comprobar la rama {branch}: se queda, con su carpeta"
-    if exists and not worktrees.is_merged(root, branch, target):
+    merged, why = worktrees.check_merged(root, branch, target) if exists else (True, "")
+    if merged is None:
+        return f"no se pudo comprobar si la rama {branch} ya está en {target} ({why}): se queda, con su carpeta"
+    if not merged:
         return f"la rama {branch} tiene trabajo que no está en {target}: se queda, con su carpeta"
     if own.exists() and not worktrees.is_clean(own):
         return f"la carpeta de trabajo tiene cambios sin confirmar: se queda ({own})"
@@ -675,6 +746,9 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
     def remember(commit: str | None) -> None:
         now = hub.mailbox.get(ticket_id)
         now.merged_commit = commit
+        if commit:
+            retro.joined(now)
+            retro.settle(now)
         hub.mailbox.save(now)
 
     steps = Steps(hub.mailbox, ticket_id)
@@ -706,9 +780,24 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
         tip = await gitops.rev_parse(root, branch)
         shown = ticket.delivered_commit
         files: list[str] = []
-        already = bool(merged) and (await gitops.git(root, "merge-base", "--is-ancestor", merged or "", target))[0] == 0
-        if already and tip is not None and not await asyncio.to_thread(worktrees.is_merged, root, tip, target):
-            already = False             # the branch grew after that integration: what is new goes in too
+        already: bool | None = False
+        if merged:
+            already, why = await asyncio.to_thread(worktrees.check_ancestor, root, merged, target)
+            if already is None:         # neither integrated nor forgotten: the ticket keeps its commit
+                before_it, merged = merged[:7], None
+                raise Stop(f"no se pudo comprobar si {before_it}, con el que se integró antes, sigue en {target} ({why}). "
+                           f"No se ha tocado nada: repite la integración")
+        if tip is None:
+            exists, why = await asyncio.to_thread(worktrees.check_branch, root, branch)
+            if exists is not False:
+                raise Stop(f"no se pudo comprobar la rama {branch} ({why or 'git no dijo en qué commit está'}). No se ha "
+                           f"tocado nada: repite la integración")
+        if already and tip is not None:
+            whole, why = await asyncio.to_thread(worktrees.check_merged, root, tip, target)
+            if whole is None:
+                raise Stop(f"integrado en {target} como {(merged or '')[:7]}, pero no se pudo comprobar si {branch} trae "
+                           f"algo nuevo desde entonces ({why}). No se ha tocado nada: repite la integración")
+            already = whole             # the branch grew after that integration: what is new goes in too
         if merged and not already:
             merged = None
             remember(None)
@@ -732,7 +821,11 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                                                     wanted)
             if lost_to:
                 raise Stop(lote.loss_text(ticket_id, lost_to, lost, target))
-            if await asyncio.to_thread(worktrees.is_merged, root, wanted, target):
+            there, why = await asyncio.to_thread(worktrees.check_merged, root, wanted, target)
+            if there is None:
+                raise Stop(f"no se pudo comprobar si lo que trae {branch} ya está en {target} ({why}). No se ha fusionado "
+                           f"nada: repite la integración")
+            if there:
                 for key in skipped:
                     steps.mark(key, "skip", f"ya está en {target}")
                 hub.note(f"{ticket_id}: lo que trae {branch} ya está en {target}; no hay nada que fusionar")
@@ -753,6 +846,9 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                     _, clash, _ = await gitops.git(folder, "diff", "--name-only", "--diff-filter=U")
                     from .lote import clash_text
 
+                    clashing = await asyncio.to_thread(worktrees.unmerged_files, folder)
+                    if clashing:
+                        await _note_clash(sched, ticket_id, wanted, before, files=clashing)
                     where = ', '.join(clash.split()) or (err or out).strip()[:300]
                     raise Stop(f"{branch} choca con {target} en: {where}. {clash_text(ticket_id, target, where)}")
                 message = await squash_message(root, target, wanted, ticket.merge_message,
@@ -773,7 +869,11 @@ async def integrate(sched: "Scheduler", ticket_id: str) -> None:
                                f"Repite con otro mensaje: orq ticket integrate {ticket_id} --message \"tipo(ámbito): asunto\"")
                 files = await gitops.changed_files(folder, before)
                 steps.mark("squash", "ok")
-                await _run_gates(sched, ticket_id, spec.gates, folder, before, files, "la compuerta de integración", steps)
+                try:
+                    await _run_gates(sched, ticket_id, spec.gates, folder, before, files, "la compuerta de integración", steps)
+                except GateFailed as exc:
+                    await _note_joined(sched, ticket_id, folder, wanted, before, exc)
+                    raise
                 steps.run("advance")
                 commit = await gitops.rev_parse(folder, "HEAD")
                 # The gates may have taken long: the project folder must still be on the same branch, at the

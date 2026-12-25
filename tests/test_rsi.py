@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +14,7 @@ from orq.config import load_profile
 from orq.core import memory, models as M, rsi
 from orq.core.mailbox import DecisionStore, Mailbox
 from orq.core.models import Decision, Ticket
+from orq.core.scheduler import Scheduler
 
 
 @pytest.fixture
@@ -119,11 +121,105 @@ def test_only_lessons_of_tickets_closed_since_the_last_look(repo):
     assert _lessons(repo) == []
 
 
-def test_what_does_not_fit_in_one_pass_waits_for_the_next(repo):
+def _numbered(ticket: int, count: int) -> list[str]:
+    return [f"Lección número {n} del ticket {ticket}, con texto suficiente." for n in range(1, count + 1)]
+
+
+def _notes(repo) -> list[str]:
+    fresh, notes = rsi.analyse(load_profile(repo))
+    rsi.propose(load_profile(repo), fresh)
+    return [n for n in notes if "sin proponer" in n]
+
+
+def test_a_ticket_already_looked_at_gives_nothing_more(repo):
+    _closed(repo, "T-001", 2, *_numbered(1, 12))
+    assert len(_lessons(repo)) == 3                  # neither applied nor discarded: its other nine do not come either
+    assert _lessons(repo) == []
+    _closed(repo, "T-002", -0.001, NEW)
+    assert _lessons(repo) == [f"Lección de T-002: {NEW}"]
+
+
+def test_one_report_gives_three_lessons_and_says_how_many_were_left(repo):
+    _closed(repo, "T-001", 2, *_numbered(1, 12))
+    fresh, notes = rsi.analyse(load_profile(repo))
+    assert [p.memory for p in fresh] == [f"Lección de T-001: {t}" for t in _numbered(1, 3)]      # the first ones
+    assert "9 más sin proponer" in fresh[0].title and not any("sin proponer" in p.title for p in fresh[1:])
+    assert any(n.startswith("9 lección(es) quedaron sin proponer") for n in notes)
+
+
+def test_a_pass_has_a_top_too_shared_among_its_tickets(repo):
     for n in range(1, 9):
-        _closed(repo, f"T-{n:03d}", 9 - n, f"Lección número {n}, con texto suficiente para contar.")
-    first, second = _lessons(repo), _lessons(repo)
-    assert len(first) == rsi.MAX_LESSONS and len(second) == 2 and not set(first) & set(second)
+        _closed(repo, f"T-{n:03d}", 9 - n, *_numbered(n, 2))
+    fresh, notes = rsi.analyse(load_profile(repo))
+    # one of each before a second of any, the ticket closed last first
+    assert sorted(p.memory.split(":")[0] for p in fresh) == [f"Lección de T-{n:03d}" for n in range(3, 9)]
+    assert len(fresh) == rsi.MAX_LESSONS and any(n.startswith("10 lección(es)") for n in notes)
+    rsi.propose(load_profile(repo), fresh)
+    assert _lessons(repo) == []
+
+
+def test_the_notice_to_the_maestro_says_how_many_lessons_were_left(repo):
+    (repo / "orq.toml").write_text("[project]\nname = \"juego\"\n", encoding="utf-8")
+    for n in range(1, 6):
+        _closed(repo, f"T-{n:03d}", 6 - n, *_numbered(n, 4))
+    store = DecisionStore(load_profile(repo).state_dir / "decisions")
+    for n in range(rsi.PERMISSION_REPEATS):           # other proposals go first in the pass: the count is still said
+        for tool in ("sed", "awk", "jq", "rg"):
+            store.save(Decision(id=store.next_id("D"), question=f"autor de T-001 (claude:opus) pide usar Bash: {tool} -n {n}",
+                                options=["Permitir", "Rechazar"], kind="permiso", answer="Permitir", state="applied"))
+    notices = []
+    profile = load_profile(repo)
+    hub = SimpleNamespace(state_dir=profile.state_dir, profile=profile, note=notices.append,
+                          maestro_session=SimpleNamespace(run=object()),
+                          avisos=SimpleNamespace(add=lambda text, urgent: notices.append(text)))
+    Scheduler._learn(SimpleNamespace(hub=hub))
+    assert len(notices) == 2 and all("14 más sin proponer" in text for text in notices)
+
+
+KNOWN = "La cola de integración se prueba con dos tickets a la vez - nunca con uno."
+SAME = "la  cola de **integración** se prueba con dos tickets a la vez  -  nunca con uno"
+
+
+@pytest.mark.parametrize("how", ["propuesta", "aplicada", "descartada", "memoria"])
+def test_a_lesson_already_known_with_the_same_text_does_not_come_back(repo, how):
+    if how == "memoria":
+        memory.add(load_profile(repo), SAME)
+        _closed(repo, "T-001", 2, KNOWN)
+        assert _lessons(repo) == []
+    else:
+        _closed(repo, "T-001", 2, KNOWN)
+        assert len(_lessons(repo)) == 1
+        [proposal] = rsi.known(load_profile(repo))
+        if how == "aplicada":
+            rsi.apply(load_profile(repo), proposal.id, by="maestro")
+            memory.remove(load_profile(repo), 1)        # not even when its fact is no longer in the memory
+        elif how == "descartada":
+            rsi.discard(load_profile(repo), proposal.id)
+    _closed(repo, "T-002", -0.001, SAME, NEW)
+    assert _lessons(repo) == [f"Lección de T-002: {NEW}"]
+
+
+def test_a_mark_held_back_by_an_earlier_version_does_not_bring_the_old_tickets_back(repo):
+    """An earlier version left the mark at the first ticket whose lessons did not fit: the last look is when its latest
+    lessons were proposed."""
+    _closed(repo, "T-001", 9, *_numbered(1, 8))
+    _closed(repo, "T-002", 8, RECENT)
+    profile = load_profile(repo)
+    rsi.propose(profile, [rsi.Proposal("P-aaaaaa", "leccion", "A la memoria: «x»", "lección del informe del autor de T-001",
+                                       memory=f"Lección de T-001: {_numbered(1, 1)[0]}", state="descartada",
+                                       ts=time.time() - 5 * 86400)])
+    (profile.state_dir / "rsi-lecciones.json").write_text(json.dumps({"ts": time.time() - 9.5 * 86400}), encoding="utf-8")
+    _closed(repo, "T-003", 1, NEW)
+    assert _lessons(repo) == [f"Lección de T-003: {NEW}"]
+    assert [p.state for p in rsi.known(load_profile(repo))] == ["descartada", "abierta"]
+
+
+def test_a_rule_with_a_semicolon_is_one_rule(repo):
+    rule = "Los commits van en español y en una línea; el cuerpo solo cuando haga falta."
+    box = Mailbox(load_profile(repo).state_dir / "mailbox")
+    for n in range(rsi.RULE_REPEATS):
+        box.create(Ticket(id=f"T-00{n + 1}", title="x", brief=f"## Encargo\nHaz lo tuyo.\n- {rule}\n"))
+    assert [p.change["value"] for p in rsi.rule_proposals(load_profile(repo))] == [rule]
 
 
 @pytest.mark.parametrize("manual, profile", [

@@ -13,10 +13,11 @@ from orq.config import MaestroSpec, load_profile
 from orq.core import models as M
 from orq.core.hub import Hub
 from orq.core.models import AgentReq, Ticket
+from orq.ordenes import comun, remoto, version
 
 
 def test_a_claude_maestro_is_the_remote_session_itself_with_a_maestros_permissions(repo):
-    argv = cli.remote_command(load_profile(repo), MaestroSpec.parse("claude:fable@high"))
+    argv = remoto.remote_command(load_profile(repo), MaestroSpec.parse("claude:fable@high"))
     assert argv[1:6] == ["--remote-control", "orq · proyecto", "--model", "fable", "--effort"] and argv[6] == "high"
     system = argv[argv.index("--append-system-prompt") + 1]
     assert system.startswith("Eres el Maestro de un orquestador llamado orq") and "`orq wait <id>`" in system
@@ -28,14 +29,14 @@ def test_a_claude_maestro_is_the_remote_session_itself_with_a_maestros_permissio
 
 
 def test_a_maestro_of_another_laboratory_is_reached_through_a_small_relay(repo):
-    argv = cli.remote_command(load_profile(repo), MaestroSpec.parse("agy:gemini-4-neon@high"), name="mi juego")
+    argv = remoto.remote_command(load_profile(repo), MaestroSpec.parse("agy:gemini-4-neon@high"), name="mi juego")
     assert argv[1:5] == ["--remote-control", "mi juego", "--model", "haiku"] and "--effort" not in argv
     system = argv[argv.index("--append-system-prompt") + 1]
     import re
 
     mark = re.search(r"orq say --maestro agy:gemini-4-neon@high - <<'(ORQ_FIN_[0-9A-F]{8})'", system)
     assert mark and system.count(mark.group(1)) >= 2 and "No contestas tú" in system
-    other = cli.remote_command(load_profile(repo), MaestroSpec.parse("agy:gemini-4-neon@high"))
+    other = remoto.remote_command(load_profile(repo), MaestroSpec.parse("agy:gemini-4-neon@high"))
     assert mark.group(1) not in other[other.index("--append-system-prompt") + 1]      # a mark of its own each time
     assert argv[argv.index("--allowedTools") + 1:argv.index("--")] == ["Bash(orq *)", "PowerShell(orq *)"]
 
@@ -108,21 +109,21 @@ def test_piped_text_is_read_as_utf8_whatever_the_console_says(monkeypatch):
         buffer = io.BytesIO("¿Cómo va el ñandú? ✓\n".encode("utf-8"))
 
     monkeypatch.setattr(sys, "stdin", Piped())
-    assert cli._stdin_text() == "¿Cómo va el ñandú? ✓\n"
+    assert comun._stdin_text() == "¿Cómo va el ñandú? ✓\n"
     Piped.buffer = io.BytesIO("\ufeffcon BOM".encode("utf-8"))
-    assert cli._stdin_text() == "con BOM"
+    assert comun._stdin_text() == "con BOM"
 
 
 def test_update_replaces_only_the_package_in_the_environment_orq_runs_from(monkeypatch, capsys):
     import subprocess as sp
 
     calls: list[list[str]] = []
-    monkeypatch.setattr(cli, "install_source", lambda: ("C:/codigo/orq", False))
+    monkeypatch.setattr(version, "install_source", lambda: ("C:/codigo/orq", False))
     monkeypatch.setattr("shutil.which", lambda name: "uv" if name == "uv" else None)
     monkeypatch.setattr(sp, "run", lambda command, **kw: calls.append(command) or sp.CompletedProcess(command, 0))
     assert cli.main(["update"]) == 0
     assert calls == [["uv", "pip", "install", "--python", sys.executable, "--reinstall-package", "orq", "C:/codigo/orq"]]
     # an editable install already runs the folder's code
-    monkeypatch.setattr(cli, "install_source", lambda: ("C:/codigo/orq", True))
+    monkeypatch.setattr(version, "install_source", lambda: ("C:/codigo/orq", True))
     assert cli.main(["update"]) == 0 and len(calls) == 1
     assert "ya está al día" in capsys.readouterr().out
